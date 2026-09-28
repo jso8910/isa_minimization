@@ -111,8 +111,19 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
     }
 
     pub fn optimize(&mut self) {
-        let num_generations = 10_000;
+        self.run_generations(10_000, true);
+    }
+
+    /// Runs the same optimization loop for a configurable number of generations and returns
+    /// its highest-fitness candidate. The legacy `optimize` entrypoint keeps its netlist output.
+    pub fn optimize_generations(&mut self, num_generations: usize) -> ISACandidate {
+        self.run_generations(num_generations, false)
+    }
+
+    fn run_generations(&mut self, num_generations: usize, write_gatelist: bool) -> ISACandidate {
+        assert!(num_generations > 0, "generation count must be positive");
         self.set_initial_generation();
+        let mut best_candidate = None;
         for i in 0..num_generations {
             self.new_generation();
             println!(
@@ -129,13 +140,15 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                 .max_by(|(_, fitness_a), (_, fitness_b)| fitness_a.total_cmp(fitness_b))
                 .map(|(candidate, _)| candidate.clone())
                 .unwrap();
-            match self.write_top_candidate_gatelist(&candidate) {
-                Ok(commented_gate_count) => {
-                    println!(
-                        "Wrote {TOP_CANDIDATE_GATELIST_PATH} with {commented_gate_count} commented gates"
-                    );
+            if write_gatelist {
+                match self.write_top_candidate_gatelist(&candidate) {
+                    Ok(commented_gate_count) => {
+                        println!(
+                            "Wrote {TOP_CANDIDATE_GATELIST_PATH} with {commented_gate_count} commented gates"
+                        );
+                    }
+                    Err(err) => eprintln!("Failed to write {TOP_CANDIDATE_GATELIST_PATH}: {err}"),
                 }
-                Err(err) => eprintln!("Failed to write {TOP_CANDIDATE_GATELIST_PATH}: {err}"),
             }
             println!("{:#?}", candidate.valid_field_uses);
             println!("{:#?}", candidate.active_forms);
@@ -159,7 +172,9 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     // )
                 }
             }
+            best_candidate = Some(candidate);
         }
+        best_candidate.expect("positive generation count has a best candidate")
     }
 
     fn set_initial_generation(&mut self) {

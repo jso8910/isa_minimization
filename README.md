@@ -131,3 +131,46 @@ tests/arm32_rewrite_e2e.sh /tmp/arm32-rewrite-e2e
 
 This checks local rewrites and every decoded linked executable instruction against the
 candidate. It does not prove semantic equivalence of the entire linked program.
+
+## ARM32 ISA optimization output
+
+The optimizer command uses the ARM32 configuration in
+`tests/arm32_isa_optimization.rs` and writes its best candidate as JSON that
+`arm32_rewrite` can read. Its input is a text file with one 32-bit binary
+instruction per line, as in `examples/matdet_stdlib.bin`.
+
+```sh
+cargo run --example arm32_optimize -- examples/matdet_stdlib.bin \
+  --output /tmp/arm32-optimized.json --generations 10
+```
+
+The test configuration defaults to 10,000 generations, a population of 50,
+four elites, and seed `0xA32`. Use `--generations`, `--population`, `--elite`,
+`--seed`, `--netlist`, and `--stdcell` to change those settings. This command
+writes candidate JSON; the existing `optimize()` entrypoint keeps its gate
+netlist output behavior.
+
+For an Embench `matmult-int` example, the rewrite command needs one C
+translation unit. With the local Embench checkout, create a wrapper and
+rewrite it as follows:
+
+```sh
+EMBENCH=/home/jason/Research/cores/riscv/third_party/embench-iot
+cat > /tmp/embench-matmult.c <<EOF2
+#define GLOBAL_SCALE_FACTOR 1
+#include "$EMBENCH/src/matmult-int/matmult-int.c"
+int main(void) {
+    initialise_benchmark();
+    int result = benchmark();
+    return !verify_benchmark(result);
+}
+EOF2
+cargo run --example arm32_rewrite -- --emit-max-candidate /tmp/arm32-max.json
+CPATH="$EMBENCH/support" cargo run --example arm32_rewrite -- \
+  /tmp/embench-matmult.c --candidate /tmp/arm32-max.json \
+  --workdir /tmp/embench-matmult-rewrite --rewrite-instructions 4
+```
+
+The command prints the resulting ELF path. The maximal candidate exercises
+compilation, linking, and final instruction decoding. An optimized candidate
+may require scratch or GreenThumb rewrites and must pass their checks.
