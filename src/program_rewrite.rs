@@ -78,6 +78,8 @@ pub trait ProgramRewriteUtil {
 
     /// Returns the loadable text and initialized-data size of a linked binary.
     fn linked_image_size(&self, elf_file: &PathBuf) -> u64;
+    /// Save the original ELF before later assemble/link passes reuse its path.
+    fn preserve_baseline_elf(&self, _elf_file: &PathBuf) {}
 
     /// Returns the mapped source text for a decoded instruction's assembly_line identifier.
     fn source_line(&self, line_id: usize) -> String;
@@ -128,6 +130,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
 
     let mut elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
     let original_binary_size = rewrite_util.linked_image_size(&elf_file_prerewrite);
+    rewrite_util.preserve_baseline_elf(&elf_file_prerewrite);
     let mut program = rewrite_util.read_elf(&elf_file_prerewrite, isa);
 
     let mut seen_scratch_programs = HashSet::new();

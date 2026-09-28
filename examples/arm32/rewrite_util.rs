@@ -456,6 +456,11 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         final_elf
     }
 
+    fn preserve_baseline_elf(&self, elf_file: &PathBuf) {
+        fs::copy(elf_file, self.workdir.join("out/main.baseline.elf"))
+            .expect("preserve baseline ARM32 ELF for cycle comparison");
+    }
+
     fn linked_image_size(&self, elf_file: &PathBuf) -> u64 {
         let output = run_checked(
             Command::new("arm-none-eabi-size").arg("-B").arg(elf_file),

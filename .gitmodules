@@ -4,3 +4,6 @@
 [submodule "newlib"]
 	path = examples/arm32/newlib
 	url = https://github.com/cygwin/cygwin
+[submodule "examples/arm32/arm32_single_cycle"]
+	path = examples/arm32/arm32_single_cycle
+	url = https://github.com/jso8910/arm32_single_cycle
