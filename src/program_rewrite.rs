@@ -76,6 +76,9 @@ pub trait ProgramRewriteUtil {
     /// Assembles and links the main program and library files, returning the resulting final ELF file.
     fn assemble_and_link(&self, program_asm: &PathBuf, library_files: &Vec<PathBuf>) -> PathBuf;
 
+    /// Returns the loadable text and initialized-data size of a linked binary.
+    fn linked_image_size(&self, elf_file: &PathBuf) -> u64;
+
     /// Returns the mapped source text for a decoded instruction's assembly_line identifier.
     fn source_line(&self, line_id: usize) -> String;
 
@@ -124,6 +127,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
     rewrite_util.asm_preproc(&assembly_path, &library_files);
 
     let mut elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
+    let original_binary_size = rewrite_util.linked_image_size(&elf_file_prerewrite);
     let mut program = rewrite_util.read_elf(&elf_file_prerewrite, isa);
 
     let mut seen_scratch_programs = HashSet::new();
@@ -328,6 +332,16 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
             rewrite_util.source_location(instruction.assembly_line)
         );
     }
+    let final_binary_size = rewrite_util.linked_image_size(&final_elf);
+    let change = i128::from(final_binary_size) - i128::from(original_binary_size);
+    let percent = if original_binary_size == 0 {
+        0.0
+    } else {
+        change as f64 * 100.0 / original_binary_size as f64
+    };
+    println!(
+        "Linked binary size (text+data): {original_binary_size} -> {final_binary_size} bytes ({change:+} bytes, {percent:+.2}%)"
+    );
     final_elf
 }
 

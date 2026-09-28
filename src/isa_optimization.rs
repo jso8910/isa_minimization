@@ -392,6 +392,15 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
     }
 
     fn write_top_candidate_gatelist(&mut self, candidate: &ISACandidate) -> Result<usize, String> {
+        self.write_candidate_gatelist(candidate, TOP_CANDIDATE_GATELIST_PATH)
+    }
+
+    /// Writes the netlist implied by an ISA candidate, commenting out unused gates.
+    pub fn write_candidate_gatelist(
+        &mut self,
+        candidate: &ISACandidate,
+        output_path: &str,
+    ) -> Result<usize, String> {
         let valid_encodings = self
             .valid_encodings(candidate)
             .map_err(|err| format!("candidate is invalid: {err:?}"))?;
@@ -411,7 +420,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
 
         write_commented_gatelist(
             &self.netlist_file,
-            TOP_CANDIDATE_GATELIST_PATH,
+            output_path,
             &gates_to_comment,
             &optimization.assignments,
         )
@@ -1532,7 +1541,10 @@ pub fn write_commented_gatelist(
     let mut optimized_verilog = optimized_lines.join("\n");
     optimized_verilog.push('\n');
 
-    if let Some(parent) = Path::new(output_path).parent() {
+    if let Some(parent) = Path::new(output_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
     fs::write(output_path, optimized_verilog)?;

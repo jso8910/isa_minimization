@@ -23,7 +23,7 @@ fn usage() -> ! {
     eprintln!(
         "Usage: cargo run --example arm32_optimize -- <program.bin> --output <candidate.json> \
          [--generations N] [--population N] [--elite N] [--seed N] \
-         [--netlist FILE] [--stdcell FILE]\n       \
+         [--netlist FILE] [--stdcell FILE] [--netlist-output FILE]\n       \
          cargo run --example arm32_optimize -- --source <program.c> --workdir <directory> \
          --output <candidate.json> [same options]"
     );
@@ -48,6 +48,7 @@ fn main() {
     let mut source = None;
     let mut workdir = None;
     let mut output = None;
+    let mut netlist_output = None;
     let mut generations = 10_000;
     let mut population = 50;
     let mut elite = 4;
@@ -69,6 +70,10 @@ fn main() {
             "--output" => {
                 index += 1;
                 output = Some(PathBuf::from(args.get(index).unwrap_or_else(|| usage())));
+            }
+            "--netlist-output" => {
+                index += 1;
+                netlist_output = Some(PathBuf::from(args.get(index).unwrap_or_else(|| usage())));
             }
             "--generations" => {
                 index += 1;
@@ -110,6 +115,10 @@ fn main() {
         usage();
     }
     let output = output.unwrap_or_else(|| usage());
+    let netlist_output = netlist_output.unwrap_or_else(|| output.with_extension("v"));
+    if netlist_output == output || netlist_output == netlist {
+        usage();
+    }
     let isa = ISA {
         registers: arm32::registers(),
         instructions: arm32::instructions(),
@@ -195,5 +204,17 @@ fn main() {
     }
     write_candidate(&output, &candidate).unwrap_or_else(|err| panic!("{err}"));
     read_candidate(&output, &isa).unwrap_or_else(|err| panic!("invalid output candidate: {err}"));
+    let commented_gates = manager
+        .write_candidate_gatelist(
+            &candidate,
+            netlist_output
+                .to_str()
+                .expect("netlist output path must be UTF-8"),
+        )
+        .unwrap_or_else(|err| panic!("write optimized netlist: {err}"));
+    println!(
+        "Optimized netlist: {} ({commented_gates} gates commented out)",
+        netlist_output.display()
+    );
     println!("{}", output.display());
 }

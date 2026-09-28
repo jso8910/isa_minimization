@@ -446,6 +446,29 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         final_elf
     }
 
+    fn linked_image_size(&self, elf_file: &PathBuf) -> u64 {
+        let output = run_checked(
+            Command::new("arm-none-eabi-size").arg("-B").arg(elf_file),
+            "measure linked ARM32 binary",
+        );
+        let report = String::from_utf8_lossy(&output);
+        let values = report
+            .lines()
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing ARM32 size values for {}", elf_file.display()));
+        let mut columns = values.split_whitespace();
+        let text = columns
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("invalid text size for {}: {values}", elf_file.display()));
+        let data = columns
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("invalid data size for {}: {values}", elf_file.display()));
+        text.checked_add(data)
+            .expect("linked ARM32 image size overflow")
+    }
+
     fn adjust_analysis(
         &self,
         analysis: &mut isa_minimization::program_analysis::ProgramAnalysis<'_>,

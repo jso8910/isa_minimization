@@ -149,8 +149,9 @@ cargo run --example arm32_optimize -- examples/matdet_stdlib.bin \
 The test configuration defaults to 10,000 generations, a population of 50,
 four elites, and seed `0xA32`. Use `--generations`, `--population`, `--elite`,
 `--seed`, `--netlist`, and `--stdcell` to change those settings. This command
-writes candidate JSON; the existing `optimize()` entrypoint keeps its gate
-netlist output behavior.
+writes candidate JSON and a commented optimized netlist beside it (`.v`). Use
+`--netlist-output FILE` to choose another netlist path. The existing `optimize()`
+entrypoint keeps its gate netlist output behavior.
 
 For an Embench `matmult-int` example, the rewrite command needs one C
 translation unit. With the local Embench checkout, create a wrapper and
@@ -176,7 +177,9 @@ CPATH="$EMBENCH/support" cargo run --example arm32_rewrite -- \
   --workdir /tmp/embench-matmult-work --rewrite-instructions 4
 ```
 
-The first command writes the candidate before the second starts rewriting.
-This one-generation run is a quick example; increase `--generations` and
-`--population` for a longer search. The rewrite command prints the resulting
-ELF path and checks it against the candidate.
+The first command writes the candidate JSON and commented netlist before the
+second starts rewriting. This one-generation run is a quick example; increase
+`--generations` and `--population` for a longer search. The rewrite command
+reports the baseline and final linked `text + data` size, including byte and
+percentage change. Its last line is the resulting ELF path, and it checks that
+ELF against the candidate.
