@@ -1,10 +1,21 @@
 use std::{
-    collections::{HashMap, HashSet}, fs::{self, File}, path::PathBuf, process::{Command, Stdio},
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    path::PathBuf,
+    process::{Command, Stdio},
 };
 
+#[allow(dead_code)]
+#[path = "scratch_replacements.rs"]
+pub mod scratch_replacements;
+
+use self::scratch_replacements::ScratchReplacementProcessor;
 use colored::*;
-use glob::{glob_with, MatchOptions};
-use isa_minimization::{isa_specification::ArchitecturalRegister, program_rewrite::{LabelAllocator, ProgramRewriteUtil}};
+use glob::{MatchOptions, glob_with};
+use isa_minimization::{
+    isa_specification::ArchitecturalRegister,
+    program_rewrite::{LabelAllocator, ProgramRewriteUtil},
+};
 
 struct FileLocation {
     pub file: PathBuf,
@@ -13,6 +24,7 @@ struct FileLocation {
 
 pub struct Arm32Rewrite {
     label_allocator: LabelAllocator,
+    scratch_processor: ScratchReplacementProcessor,
     stdlib_source: PathBuf,
     labels: HashMap<String, FileLocation>,
     workdir: PathBuf,
@@ -22,6 +34,8 @@ impl Arm32Rewrite {
     pub fn new(stdlib_source: impl Into<PathBuf>, workdir: impl Into<PathBuf>) -> Self {
         Self {
             label_allocator: LabelAllocator::new("tailor"),
+            scratch_processor: ScratchReplacementProcessor::load_default()
+                .expect("failed to load ARM32 scratch replacement templates"),
             stdlib_source: stdlib_source.into(),
             labels: HashMap::new(),
             workdir: workdir.into(),
@@ -203,15 +217,11 @@ impl ProgramRewriteUtil for Arm32Rewrite {
     fn scratch_replacement(
         &mut self,
         instruction: &isa_minimization::isa_specification::DecodedInstruction,
-        candidate: &isa_minimization::isa_optimization::ISACandidate,
-        scratchable_regs: &HashSet<ArchitecturalRegister>
+        _candidate: &isa_minimization::isa_optimization::ISACandidate,
+        scratchable_regs: &HashSet<ArchitecturalRegister>,
     ) -> Option<String> {
-        match (instruction.name.as_str(), instruction.form.name.as_str()) {
-            ("multiply_ops_mul", "base") => {},
-            ("multiply_ops_mull", "base") => {},
-            _ => return None
-        }
-        return None
+        self.scratch_processor
+            .replacement(instruction, scratchable_regs, &mut self.label_allocator)
     }
 
     fn replace_assembly(

@@ -1,0 +1,19 @@
+@ scratch-template: v1
+@ family: dproc_rsr
+@ op: variable_shift_barrel_ge32_fixup
+@ algorithm: lsl-lsr-register-ge32-exact-carry
+@ flags: exact_logical_s_nzcv
+@ kind: fragment
+@ temps: t0,t1,t2
+@ inputs: %rm,%t0,%t1
+@ outputs: %t0,nzcv
+@ placeholders: %amount32_carry_shift,%Ldone_shift
+@ notes: For exactly 32, C is selected from the original endpoint bit; for greater than 32, result and C are zero.
+
+tst %t1, #224
+beq %Ldone_shift
+mov %t0, #0
+tst %t1, #223
+movne %t2, #0
+moveq %t2, %rm
+movs %t2, %t2, %amount32_carry_shift

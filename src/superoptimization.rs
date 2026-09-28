@@ -583,6 +583,7 @@ impl<'a> SuperoptimizationCtx<'a> {
                 branch_instruction: selected_instruction.branch_instruction.clone(),
                 mem_addr: 0,
                 static_instruction: false,
+                scratch_rewriteable: false,
                 assembly_line: 0,
             };
 
@@ -1951,6 +1952,7 @@ mod tests {
             branch_instruction: None,
             mem_addr: 0,
             static_instruction: false,
+            scratch_rewriteable: false,
             assembly_line: 0,
         };
 
@@ -1993,6 +1995,7 @@ mod tests {
             branch_instruction: None,
             mem_addr: 0,
             static_instruction: false,
+            scratch_rewriteable: false,
             assembly_line: 0,
         };
 
@@ -2041,6 +2044,7 @@ mod tests {
             branch_instruction: None,
             mem_addr: 0,
             static_instruction: false,
+            scratch_rewriteable: false,
             assembly_line: 0,
         };
 

@@ -4,7 +4,7 @@
 @ algorithm: umull-plus-branchless-add64
 @ flags: preserve_nzcv
 @ kind: whole
-@ temps: t0,t1,t2,t3,t4
+@ temps: t0,t1,t2,t3
 @ inputs: %rm,%rs,%rdlo,%rdhi
 @ outputs: %rdlo,%rdhi
 @ placeholders: %umull
@@ -19,8 +19,8 @@ mov %t2, %rdlo
 add %rdlo, %rdlo, %t0
 and %t3, %t2, %t0
 orr %t2, %t2, %t0
-mvn %t4, %rdlo
-and %t2, %t2, %t4
+mvn %t0, %rdlo
+and %t2, %t2, %t0
 orr %t3, %t3, %t2
 mov %t3, %t3, lsr #31
 add %rdhi, %rdhi, %t1

@@ -6,9 +6,9 @@ use std::{
 
 use itertools::Itertools;
 use rand::{
-    distr::{weighted::WeightedIndex, Distribution},
-    seq::{IndexedRandom, IteratorRandom},
     Rng, RngExt,
+    distr::{Distribution, weighted::WeightedIndex},
+    seq::{IndexedRandom, IteratorRandom},
 };
 use rayon::prelude::*;
 
@@ -19,7 +19,7 @@ use crate::{
     },
     instruction_semantics::FieldName,
     isa_specification::{
-        instruction_valid_under_field_uses, DecodedInstruction, FieldUses, MergeMode, ISA,
+        DecodedInstruction, FieldUses, ISA, MergeMode, instruction_valid_under_field_uses,
     },
     simulator::{GateOutputAssignment, OptimizationWorkspace, Simulator},
 };
@@ -36,13 +36,8 @@ pub struct IsaOptimizationManager<'a, R: Rng> {
     /// which must have at least one valid encoding. If the key exists but the set is empty, that
     /// means at least one form (but not specified which one) for that instruction must have a valid encoding.
     mandatory_forms: HashMap<String, HashSet<String>>,
-    /// Instruction forms which must have ALL instructions in the form remain valid - ie none
-    /// removed by the new ISA. Intended for branch instructions, which are incredibly difficult if
-    /// not impossible to replace with a superoptimizer, as well as the fact that their encoding may
-    /// change after superoptimization.
-    unrestricted_forms: HashMap<String, HashSet<String>>,
     /// Field uses which candidates must preserve exactly. Used for field-level requirements that
-    /// should not force entire forms to be unrestricted.
+    /// should not force entire forms to be unrestrictable.
     fixed_field_uses: HashMap<FieldName, FieldUses>,
 
     /// Copy of maximal ISA candidate
@@ -71,7 +66,6 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         isa: &'a ISA,
         rng: R,
         mandatory_forms: HashMap<String, HashSet<String>>,
-        unrestricted_forms: HashMap<String, HashSet<String>>,
         netlist_file: &str,
         standard_cell_file: &str,
         program: Vec<DecodedInstruction>,
@@ -93,7 +87,6 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             candidate_fitnesses: vec![],
             rng,
             mandatory_forms,
-            unrestricted_forms,
             fixed_field_uses: HashMap::new(),
             max_isa_candidate,
             netlist_file: netlist_file.to_string(),
@@ -209,7 +202,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
     fn minimum_isa_features_for_program(&self) -> ISACandidate {
         let mut candidate = ISACandidate::from_program(self.isa, &self.program);
         self.repair_mandatory_forms(&mut candidate);
-        self.restore_unrestricted_features(&mut candidate);
+        self.restore_unrestrictable_features(&mut candidate);
         self.restore_unmutatable_fields(&mut candidate);
         println!("{:#?}", candidate.valid_field_uses);
         println!("{:#?}", candidate.active_forms);
@@ -415,7 +408,6 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         &self,
         candidate: &ISACandidate,
     ) -> Result<HashSet<BitPattern>, ISACandidateError> {
-        self.validate_static_instructions(candidate)?;
         self.validate_fixed_field_uses(candidate)?;
 
         let mut valid_encodings = HashSet::new();
@@ -430,10 +422,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     .get(&instr.name)
                     .is_some_and(|forms| forms.contains(&form.name));
 
-                let form_must_not_restrict_encodings = self
-                    .unrestricted_forms
-                    .get(&instr.name)
-                    .is_some_and(|forms| forms.contains(&form.name));
+                let form_must_not_restrict_encodings = Self::form_is_unrestrictable(form);
                 // We only want to get the encodings for the form if this form actually is used in the
                 // candidate
                 if !candidate
@@ -442,7 +431,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     .is_some_and(|forms| forms.contains(&form.name))
                 {
                     if form_must_not_restrict_encodings {
-                        return Err(ISACandidateError::UnrestrictedFormsError);
+                        return Err(ISACandidateError::UnrestrictableFormsError);
                     }
                     if form_must_have_encoding {
                         return Err(ISACandidateError::MandatoryFormsError);
@@ -463,7 +452,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     if Self::normalize_encoding_patterns(unmodified_encodings, instr.width)
                         != Self::normalize_encoding_patterns(encodings.clone(), instr.width)
                     {
-                        return Err(ISACandidateError::UnrestrictedFormsError);
+                        return Err(ISACandidateError::UnrestrictableFormsError);
                     }
                 }
                 valid_encodings.extend(encodings);
@@ -486,22 +475,6 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             }
         }
 
-        Ok(())
-    }
-
-    fn validate_static_instructions(
-        &self,
-        candidate: &ISACandidate,
-    ) -> Result<(), ISACandidateError> {
-        for instruction in self
-            .program
-            .iter()
-            .filter(|instruction| instruction.static_instruction)
-        {
-            if !candidate.supports_instruction(instruction) {
-                return Err(ISACandidateError::StaticInstructionError);
-            }
-        }
         Ok(())
     }
 
@@ -701,25 +674,27 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         }
     }
 
-    fn unrestricted_field_names(&self) -> HashSet<FieldName> {
+    fn form_is_unrestrictable(form: &crate::isa_specification::InstructionForm) -> bool {
+        form.unrestrictable
+    }
+
+    fn unrestrictable_field_names(&self) -> HashSet<FieldName> {
         self.isa
             .instructions
             .iter()
             .flat_map(|instruction| {
-                instruction.forms.iter().filter_map(|form| {
-                    self.unrestricted_forms
-                        .get(&instruction.name)
-                        .is_some_and(|forms| forms.contains(&form.name))
-                        .then_some(form)
-                })
+                instruction
+                    .forms
+                    .iter()
+                    .filter(|form| Self::form_is_unrestrictable(form))
             })
             .flat_map(|form| form.fields.iter())
             .filter_map(|field| field.name.clone())
             .collect()
     }
 
-    fn restore_unrestricted_features(&self, candidate: &mut ISACandidate) {
-        for field_name in self.unrestricted_field_names() {
+    fn restore_unrestrictable_features(&self, candidate: &mut ISACandidate) {
+        for field_name in self.unrestrictable_field_names() {
             let Some(max_uses) = self.max_isa_candidate.valid_field_uses.get(&field_name) else {
                 continue;
             };
@@ -728,17 +703,22 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                 .insert(field_name, max_uses.clone());
         }
 
-        for (instruction_name, unrestricted_forms) in &self.unrestricted_forms {
+        for instruction in &self.isa.instructions {
+            let unrestrictable_forms = instruction
+                .forms
+                .iter()
+                .filter(|form| Self::form_is_unrestrictable(form))
+                .map(|form| form.name.clone());
             candidate
                 .active_forms
-                .entry(instruction_name.clone())
+                .entry(instruction.name.clone())
                 .or_default()
-                .extend(unrestricted_forms.iter().cloned());
+                .extend(unrestrictable_forms);
         }
     }
 
     fn random_isa_candidate(&mut self) -> ISACandidate {
-        let protected_fields = self.unrestricted_field_names();
+        let protected_fields = self.unrestrictable_field_names();
         let fixed_field_uses = protected_fields
             .into_iter()
             .filter_map(|field_name| {
@@ -749,13 +729,9 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     .map(|field_uses| (field_name, field_uses))
             })
             .collect::<HashMap<_, _>>();
-        let mut candidate = ISACandidate::random_isa_with_fixed_fields(
-            self.isa,
-            &mut self.rng,
-            &fixed_field_uses,
-            &self.unrestricted_forms,
-        );
-        self.restore_unrestricted_features(&mut candidate);
+        let mut candidate =
+            ISACandidate::random_isa_with_fixed_fields(self.isa, &mut self.rng, &fixed_field_uses);
+        self.restore_unrestrictable_features(&mut candidate);
         self.restore_unmutatable_fields(&mut candidate);
         candidate
     }
@@ -765,7 +741,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
     /// Register operand selectors, such as ARM `Rn`, `Rm`, `Rd`, and `Rs`, are
     /// deliberately excluded from GA field selection when their
     /// `InstructionField` is marked `is_register_read` or `is_register_write`.
-    /// Fields that occur in unrestricted forms are also excluded, since those
+    /// Fields that occur in unrestrictable forms are also excluded, since those
     /// forms must preserve their full original encoding space.
     fn field_selectable_for_ga_restriction(&self, field_name: &str) -> bool {
         let is_register_operand = self
@@ -779,7 +755,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
                     && (field.is_register_read || field.is_register_write)
             });
 
-        !is_register_operand && !self.unrestricted_field_names().contains(field_name)
+        !is_register_operand && !self.unrestrictable_field_names().contains(field_name)
     }
 
     /// Finds fields which are not field_selectable_for_ga_restriction in a candidate, and ensures
@@ -865,8 +841,8 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             mem::swap(c1_forms, c2_forms);
         }
 
-        self.restore_unrestricted_features(&mut child1);
-        self.restore_unrestricted_features(&mut child2);
+        self.restore_unrestrictable_features(&mut child1);
+        self.restore_unrestrictable_features(&mut child2);
 
         (child1, child2)
     }
@@ -912,7 +888,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             candidate.active_forms.insert(inst_name.clone(), new_forms);
         }
 
-        self.restore_unrestricted_features(&mut candidate);
+        self.restore_unrestrictable_features(&mut candidate);
 
         candidate
     }
@@ -931,31 +907,25 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             .find(|i| i.name == instruction_name)
             .expect("instruction_name must be a valid instruction in the ISA");
         let num_forms = instruction.forms.len();
-        let unrestricted_forms = self
-            .unrestricted_forms
-            .get(instruction_name)
-            .cloned()
-            .unwrap_or_default();
-
         let forms = &instruction.forms;
-        let unrestricted_forms_in_instr: Vec<_> = forms
+        let unrestrictable_forms_in_instr: Vec<_> = forms
             .iter()
-            .filter(|f| unrestricted_forms.contains(&f.name))
+            .filter(|form| Self::form_is_unrestrictable(form))
             .collect();
 
-        let non_unrestricted_forms_in_instr: Vec<_> = forms
+        let restrictable_forms_in_instr: Vec<_> = forms
             .iter()
-            .filter(|f| !unrestricted_forms.contains(&f.name))
+            .filter(|form| !Self::form_is_unrestrictable(form))
             .collect();
 
         let num_forms_to_include = self
             .rng
-            .random_range(0..=(num_forms - unrestricted_forms_in_instr.len()));
+            .random_range(0..=(num_forms - unrestrictable_forms_in_instr.len()));
 
-        let new_forms = unrestricted_forms_in_instr
+        let new_forms = unrestrictable_forms_in_instr
             .into_iter()
             .chain(
-                non_unrestricted_forms_in_instr
+                restrictable_forms_in_instr
                     .into_iter()
                     .sample(&mut self.rng, num_forms_to_include),
             )
@@ -966,7 +936,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
 
         // let num_active_forms = active_forms.len();
         // let removable_forms = active_forms
-        //     .difference(&unrestricted_forms)
+        //     .difference(&unrestrictable_forms)
         //     .cloned()
         //     .collect::<Vec<_>>();
 
@@ -1190,9 +1160,8 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ISACandidateError {
     MandatoryFormsError,
-    UnrestrictedFormsError,
+    UnrestrictableFormsError,
     FixedFieldUsesError,
-    StaticInstructionError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1339,14 +1308,13 @@ impl ISACandidate {
     /// Generates a random ISACandidate with the same field names, field widths, and instruction
     /// keys as the ISA.
     pub fn random_isa<R: Rng>(isa: &ISA, rng: &mut R) -> Self {
-        Self::random_isa_with_fixed_fields(isa, rng, &HashMap::new(), &HashMap::new())
+        Self::random_isa_with_fixed_fields(isa, rng, &HashMap::new())
     }
 
     fn random_isa_with_fixed_fields<R: Rng>(
         isa: &ISA,
         rng: &mut R,
         fixed_field_uses: &HashMap<FieldName, FieldUses>,
-        required_active_forms: &HashMap<String, HashSet<String>>,
     ) -> Self {
         let mut valid_field_uses = HashMap::new();
         let mut active_forms = HashMap::new();
@@ -1358,11 +1326,7 @@ impl ISACandidate {
                 .expect("Just added item to hashmap, but it isn't there!");
 
             for form in instruction.forms.iter() {
-                if rng.random()
-                    || required_active_forms
-                        .get(&instruction.name)
-                        .is_some_and(|forms| forms.contains(&form.name))
-                {
+                if rng.random() {
                     instr_forms.insert(form.name.clone());
                 }
 
@@ -1477,11 +1441,7 @@ impl ISACandidate {
 
 fn choose_random_bit<R: Rng>(rng: &mut R) -> Bit {
     let bit = rng.random_range(0..=1);
-    if bit == 0 {
-        Bit::Low
-    } else {
-        Bit::High
-    }
+    if bit == 0 { Bit::Low } else { Bit::High }
 }
 
 fn instance_name_on_line(line: &str) -> Option<&str> {
@@ -1572,7 +1532,7 @@ mod tests {
         ArchitecturalRegister, Instruction, InstructionField, InstructionForm, StackDirection,
         StackPointer,
     };
-    use rand::{rngs::StdRng, SeedableRng};
+    use rand::{SeedableRng, rngs::StdRng};
     use std::{
         fs,
         path::PathBuf,
@@ -1637,6 +1597,15 @@ mod tests {
         )
     }
 
+    fn unrestrictable_one_field_instruction() -> Instruction {
+        Instruction::new("INST", 2).form(
+            InstructionForm::new("base")
+                .field(InstructionField::constant("1"))
+                .field(InstructionField::variable("bit", 1))
+                .unrestrictable(),
+        )
+    }
+
     fn two_form_instruction() -> Instruction {
         Instruction::new("INST", 2)
             .form(
@@ -1659,21 +1628,32 @@ mod tests {
         )
     }
 
+    fn unrestrictable_uses_field_instruction() -> Instruction {
+        Instruction::new("USES", 3).form(
+            InstructionForm::new("base")
+                .field(InstructionField::constant("1"))
+                .field(InstructionField::variable("opcode", 2).merge_mode_uses())
+                .unrestrictable(),
+        )
+    }
+
     fn two_uses_field_instruction() -> Instruction {
         Instruction::new("USES2", 5).form(
             InstructionForm::new("base")
                 .field(InstructionField::constant("1"))
                 .field(InstructionField::variable("left", 2).merge_mode_uses())
-                .field(InstructionField::variable("right", 2).merge_mode_uses()),
+                .field(InstructionField::variable("right", 2).merge_mode_uses())
+                .unrestrictable(),
         )
     }
 
-    fn unrestricted_field_instruction() -> Instruction {
+    fn unrestrictable_field_instruction() -> Instruction {
         Instruction::new("UNRES", 3)
             .form(
                 InstructionForm::new("base")
                     .field(InstructionField::constant("1"))
-                    .field(InstructionField::variable("opcode", 2).merge_mode_uses()),
+                    .field(InstructionField::variable("opcode", 2).merge_mode_uses())
+                    .unrestrictable(),
             )
             .form(
                 InstructionForm::new("inactive")
@@ -1702,19 +1682,12 @@ mod tests {
         decoded.into_iter().next().unwrap()
     }
 
-    fn static_decode_one(isa: &ISA, bits: &str) -> DecodedInstruction {
-        let mut decoded = decode_one(isa, bits);
-        decoded.static_instruction = true;
-        decoded
-    }
-
     fn manager(rng: StdRng) -> IsaOptimizationManager<'static, StdRng> {
         let isa = Box::leak(Box::new(test_isa()));
         let netlist_path = test_netlist_path();
         IsaOptimizationManager::new(
             isa,
             rng,
-            HashMap::new(),
             HashMap::new(),
             &netlist_path,
             "examples/NangateOpenCellLibrary_typical.lib",
@@ -1734,23 +1707,12 @@ mod tests {
         mandatory_forms: HashMap<String, HashSet<String>>,
         program: Vec<DecodedInstruction>,
     ) -> IsaOptimizationManager<'static, StdRng> {
-        manager_with_forms(isa, rng, mandatory_forms, HashMap::new(), program)
-    }
-
-    fn manager_with_forms(
-        isa: ISA,
-        rng: StdRng,
-        mandatory_forms: HashMap<String, HashSet<String>>,
-        unrestricted_forms: HashMap<String, HashSet<String>>,
-        program: Vec<DecodedInstruction>,
-    ) -> IsaOptimizationManager<'static, StdRng> {
         let isa = Box::leak(Box::new(isa));
         let netlist_path = test_netlist_path();
         IsaOptimizationManager::new(
             isa,
             rng,
             mandatory_forms,
-            unrestricted_forms,
             &netlist_path,
             "examples/NangateOpenCellLibrary_typical.lib",
             program,
@@ -1890,14 +1852,11 @@ mod tests {
             Err(ISACandidateError::MandatoryFormsError) => {
                 panic!("valid_encodings unexpectedly rejected mandatory forms")
             }
-            Err(ISACandidateError::UnrestrictedFormsError) => {
-                panic!("valid_encodings unexpectedly rejected unrestricted forms")
+            Err(ISACandidateError::UnrestrictableFormsError) => {
+                panic!("valid_encodings unexpectedly rejected unrestrictable forms")
             }
             Err(ISACandidateError::FixedFieldUsesError) => {
                 panic!("valid_encodings unexpectedly rejected fixed field uses")
-            }
-            Err(ISACandidateError::StaticInstructionError) => {
-                panic!("valid_encodings unexpectedly rejected static instructions")
             }
         }
     }
@@ -1928,11 +1887,13 @@ mod tests {
 
     #[test]
     fn random_isa_preserves_instruction_keys_field_modes_and_widths() {
-        let isa = isa_with_instructions(vec![Instruction::new("INST", 4).form(
-            InstructionForm::new("base")
-                .field(InstructionField::variable("var", 2))
-                .field(InstructionField::variable("uses", 2).merge_mode_uses()),
-        )]);
+        let isa = isa_with_instructions(vec![
+            Instruction::new("INST", 4).form(
+                InstructionForm::new("base")
+                    .field(InstructionField::variable("var", 2))
+                    .field(InstructionField::variable("uses", 2).merge_mode_uses()),
+            ),
+        ]);
         let mut rng = StdRng::seed_from_u64(0x5100);
 
         let candidate = ISACandidate::random_isa(&isa, &mut rng);
@@ -2096,17 +2057,19 @@ mod tests {
 
     #[test]
     fn minimum_isa_mandatory_repair_merges_with_program_fields() {
-        let isa = isa_with_instructions(vec![Instruction::new("INST", 2)
-            .form(
-                InstructionForm::new("program")
-                    .field(InstructionField::constant("1"))
-                    .field(InstructionField::variable("mode", 1)),
-            )
-            .form(
-                InstructionForm::new("mandatory")
-                    .field(InstructionField::constant("0"))
-                    .field(InstructionField::variable("mode", 1)),
-            )]);
+        let isa = isa_with_instructions(vec![
+            Instruction::new("INST", 2)
+                .form(
+                    InstructionForm::new("program")
+                        .field(InstructionField::constant("1"))
+                        .field(InstructionField::variable("mode", 1)),
+                )
+                .form(
+                    InstructionForm::new("mandatory")
+                        .field(InstructionField::constant("0"))
+                        .field(InstructionField::variable("mode", 1)),
+                ),
+        ]);
         let program = vec![decode_one(&isa, "11")];
         let mandatory_forms =
             HashMap::from([("INST".to_string(), HashSet::from(["mandatory".to_string()]))]);
@@ -2188,12 +2151,11 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_form_fields_are_not_selectable_ga_genes() {
-        let manager = manager_with_forms(
-            isa_with_instructions(vec![unrestricted_field_instruction()]),
+    fn unrestrictable_form_fields_are_not_selectable_ga_genes() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_field_instruction()]),
             StdRng::seed_from_u64(0x5106),
             HashMap::new(),
-            HashMap::from([("UNRES".to_string(), HashSet::from(["base".to_string()]))]),
             vec![],
         );
 
@@ -2202,12 +2164,11 @@ mod tests {
     }
 
     #[test]
-    fn unrestricted_form_validation_is_encoding_order_insensitive() {
-        let manager = manager_with_forms(
+    fn unrestrictable_form_validation_is_encoding_order_insensitive() {
+        let manager = manager_with(
             isa_with_instructions(vec![two_uses_field_instruction()]),
             StdRng::seed_from_u64(0x510A),
             HashMap::new(),
-            HashMap::from([("USES2".to_string(), HashSet::from(["base".to_string()]))]),
             vec![],
         );
         let candidate = candidate_with_active_forms(
@@ -2277,12 +2238,11 @@ mod tests {
     }
 
     #[test]
-    fn random_isa_candidate_preserves_unrestricted_form_fields_and_active_forms() {
-        let mut manager = manager_with_forms(
-            isa_with_instructions(vec![unrestricted_field_instruction()]),
+    fn random_isa_candidate_preserves_unrestrictable_form_fields_and_active_forms() {
+        let mut manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_field_instruction()]),
             StdRng::seed_from_u64(0x5107),
             HashMap::new(),
-            HashMap::from([("UNRES".to_string(), HashSet::from(["base".to_string()]))]),
             vec![],
         );
 
@@ -2299,18 +2259,17 @@ mod tests {
                     .active_forms
                     .get("UNRES")
                     .is_some_and(|forms| forms.contains("base")),
-                "unrestricted form should be active in random candidate"
+                "unrestrictable form should be active in random candidate"
             );
         }
     }
 
     #[test]
-    fn mutate_preserves_unrestricted_form_fields_and_active_forms() {
-        let mut manager = manager_with_forms(
-            isa_with_instructions(vec![unrestricted_field_instruction()]),
+    fn mutate_preserves_unrestrictable_form_fields_and_active_forms() {
+        let mut manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_field_instruction()]),
             StdRng::seed_from_u64(0x5108),
             HashMap::new(),
-            HashMap::from([("UNRES".to_string(), HashSet::from(["base".to_string()]))]),
             vec![],
         );
         manager.mutate_field_rate = 1.0;
@@ -2336,21 +2295,15 @@ mod tests {
                     .active_forms
                     .get("UNRES")
                     .is_some_and(|forms| forms.contains("base")),
-                "unrestricted form should remain active after mutation"
+                "unrestrictable form should remain active after mutation"
             );
         }
     }
 
     #[test]
-    fn children_do_not_swap_or_drop_unrestricted_form_fields() {
-        let isa = isa_with_instructions(vec![unrestricted_field_instruction()]);
-        let mut manager = manager_with_forms(
-            isa,
-            StdRng::seed_from_u64(0x5109),
-            HashMap::new(),
-            HashMap::from([("UNRES".to_string(), HashSet::from(["base".to_string()]))]),
-            vec![],
-        );
+    fn children_do_not_swap_or_drop_unrestrictable_form_fields() {
+        let isa = isa_with_instructions(vec![unrestrictable_field_instruction()]);
+        let mut manager = manager_with(isa, StdRng::seed_from_u64(0x5109), HashMap::new(), vec![]);
         manager.crossover_rate = 1.0;
         manager.crossover_gene_rate = 1.0;
         let parent1 = candidate_with_active_forms(
@@ -2380,7 +2333,7 @@ mod tests {
                     .active_forms
                     .get("UNRES")
                     .is_some_and(|forms| forms.contains("base")),
-                "unrestricted form should remain active after crossover"
+                "unrestrictable form should remain active after crossover"
             );
         }
     }
@@ -2424,7 +2377,6 @@ mod tests {
             isa,
             StdRng::seed_from_u64(0x5A5A),
             mandatory_forms.clone(),
-            HashMap::new(),
             &netlist_path,
             "examples/NangateOpenCellLibrary_typical.lib",
             program.clone(),
@@ -2446,11 +2398,13 @@ mod tests {
         assert_eq!(manager.crossover_gene_rate, 0.5);
         assert_eq!(manager.mutate_field_rate, 0.75);
         assert_eq!(manager.mutate_form_rate, 0.125);
-        assert!(manager
-            .simulator
-            .input_wire_names()
-            .iter()
-            .any(|name| name == "inst[0]"));
+        assert!(
+            manager
+                .simulator
+                .input_wire_names()
+                .iter()
+                .any(|name| name == "inst[0]")
+        );
     }
 
     #[test]
@@ -2650,14 +2604,11 @@ mod tests {
     }
 
     #[test]
-    fn valid_encodings_accepts_unrestricted_active_unconstrained_form() {
-        let unrestricted_forms =
-            HashMap::from([("INST".to_string(), HashSet::from(["base".to_string()]))]);
-        let manager = manager_with_forms(
-            isa_with_instructions(vec![one_field_instruction()]),
+    fn valid_encodings_accepts_unrestrictable_active_unconstrained_form() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
             StdRng::seed_from_u64(0x7105),
             HashMap::new(),
-            unrestricted_forms,
             vec![],
         );
         let candidate = candidate_with_active_forms(
@@ -2669,33 +2620,27 @@ mod tests {
     }
 
     #[test]
-    fn valid_encodings_errors_when_unrestricted_form_is_inactive() {
-        let unrestricted_forms =
-            HashMap::from([("INST".to_string(), HashSet::from(["base".to_string()]))]);
-        let manager = manager_with_forms(
-            isa_with_instructions(vec![one_field_instruction()]),
+    fn valid_encodings_errors_when_unrestrictable_form_is_inactive() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
             StdRng::seed_from_u64(0x7106),
             HashMap::new(),
-            unrestricted_forms,
             vec![],
         );
         let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
 
         assert!(matches!(
             manager.valid_encodings(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
     }
 
     #[test]
-    fn valid_encodings_errors_when_unrestricted_variable_bits_field_is_restricted() {
-        let unrestricted_forms =
-            HashMap::from([("INST".to_string(), HashSet::from(["base".to_string()]))]);
-        let manager = manager_with_forms(
-            isa_with_instructions(vec![one_field_instruction()]),
+    fn valid_encodings_errors_when_unrestrictable_variable_bits_field_is_restricted() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
             StdRng::seed_from_u64(0x7107),
             HashMap::new(),
-            unrestricted_forms,
             vec![],
         );
         let candidate = candidate_with_active_forms(
@@ -2705,19 +2650,16 @@ mod tests {
 
         assert!(matches!(
             manager.valid_encodings(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
     }
 
     #[test]
-    fn valid_encodings_errors_when_unrestricted_uses_field_is_restricted() {
-        let unrestricted_forms =
-            HashMap::from([("USES".to_string(), HashSet::from(["base".to_string()]))]);
-        let manager = manager_with_forms(
-            isa_with_instructions(vec![uses_field_instruction()]),
+    fn valid_encodings_errors_when_unrestrictable_uses_field_is_restricted() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_uses_field_instruction()]),
             StdRng::seed_from_u64(0x7108),
             HashMap::new(),
-            unrestricted_forms,
             vec![],
         );
         let candidate =
@@ -2725,28 +2667,34 @@ mod tests {
 
         assert!(matches!(
             manager.valid_encodings(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
     }
 
     #[test]
-    fn valid_encodings_errors_when_static_instruction_form_is_inactive() {
-        let isa = isa_with_instructions(vec![one_field_instruction()]);
-        let program = vec![static_decode_one(&isa, "10")];
-        let manager = manager_with(isa, StdRng::seed_from_u64(0x7109), HashMap::new(), program);
+    fn valid_encodings_errors_when_unrestrictable_form_metadata_is_inactive() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
+            StdRng::seed_from_u64(0x7109),
+            HashMap::new(),
+            vec![],
+        );
         let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
 
         assert!(matches!(
             manager.valid_encodings(&candidate),
-            Err(ISACandidateError::StaticInstructionError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
     }
 
     #[test]
-    fn valid_encodings_errors_when_static_instruction_field_is_restricted() {
-        let isa = isa_with_instructions(vec![one_field_instruction()]);
-        let program = vec![static_decode_one(&isa, "10")];
-        let manager = manager_with(isa, StdRng::seed_from_u64(0x7110), HashMap::new(), program);
+    fn valid_encodings_errors_when_unrestrictable_form_metadata_field_is_restricted() {
+        let manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
+            StdRng::seed_from_u64(0x7110),
+            HashMap::new(),
+            vec![],
+        );
         let candidate = candidate_with_active_forms(
             &[("bit", variable_bits_field("1"))],
             &[("INST", &["base"])],
@@ -2754,8 +2702,41 @@ mod tests {
 
         assert!(matches!(
             manager.valid_encodings(&candidate),
-            Err(ISACandidateError::StaticInstructionError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
+    }
+
+    #[test]
+    fn valid_encodings_allows_scratch_rewriteable_static_form_to_be_inactive() {
+        let isa = isa_with_instructions(vec![
+            Instruction::new("INST", 2).form(
+                InstructionForm::new("base")
+                    .field(InstructionField::constant("1"))
+                    .field(InstructionField::variable("bit", 1))
+                    .static_instruction()
+                    .scratch_rewriteable(),
+            ),
+        ]);
+        let manager = manager_with(isa, StdRng::seed_from_u64(0x7111), HashMap::new(), vec![]);
+        let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
+
+        assert!(matches!(manager.valid_encodings(&candidate), Ok(_)));
+    }
+
+    #[test]
+    fn valid_encodings_allows_static_non_scratch_form_when_not_unrestrictable() {
+        let isa = isa_with_instructions(vec![
+            Instruction::new("INST", 2).form(
+                InstructionForm::new("base")
+                    .field(InstructionField::constant("1"))
+                    .field(InstructionField::variable("bit", 1))
+                    .static_instruction(),
+            ),
+        ]);
+        let manager = manager_with(isa, StdRng::seed_from_u64(0x7112), HashMap::new(), vec![]);
+        let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
+
+        assert!(matches!(manager.valid_encodings(&candidate), Ok(_)));
     }
 
     #[test]
@@ -2894,14 +2875,11 @@ mod tests {
     }
 
     #[test]
-    fn gate_area_and_fitness_propagate_unrestricted_form_errors() {
-        let unrestricted_forms =
-            HashMap::from([("INST".to_string(), HashSet::from(["base".to_string()]))]);
-        let mut manager = manager_with_forms(
-            isa_with_instructions(vec![one_field_instruction()]),
+    fn gate_area_and_fitness_propagate_unrestrictable_form_errors() {
+        let mut manager = manager_with(
+            isa_with_instructions(vec![unrestrictable_one_field_instruction()]),
             StdRng::seed_from_u64(0x7302),
             HashMap::new(),
-            unrestricted_forms,
             vec![],
         );
         let candidate = candidate_with_active_forms(
@@ -2911,15 +2889,15 @@ mod tests {
 
         assert!(matches!(
             manager.gate_removal_count(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
         assert!(matches!(
             manager.core_area_reduction_frac(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
         assert!(matches!(
             manager.candidate_fitness(&candidate),
-            Err(ISACandidateError::UnrestrictedFormsError)
+            Err(ISACandidateError::UnrestrictableFormsError)
         ));
     }
 
@@ -2943,16 +2921,20 @@ mod tests {
         assert_eq!(manager.candidate_fitnesses.len(), 4);
         assert_eq!(manager.candidates.first(), Some(&max_candidate));
         assert_eq!(manager.candidates.get(1), Some(&min_candidate));
-        assert!(manager
-            .candidate_fitnesses
-            .iter()
-            .all(|fitness| *fitness != 999.0));
+        assert!(
+            manager
+                .candidate_fitnesses
+                .iter()
+                .all(|fitness| *fitness != 999.0)
+        );
         let candidates = manager.candidates.clone();
         let fitnesses = manager.candidate_fitnesses.clone();
-        assert!(candidates
-            .iter()
-            .zip(fitnesses)
-            .all(|(candidate, fitness)| manager.candidate_fitness(candidate) == Ok(fitness)));
+        assert!(
+            candidates
+                .iter()
+                .zip(fitnesses)
+                .all(|(candidate, fitness)| manager.candidate_fitness(candidate) == Ok(fitness))
+        );
     }
 
     #[test]
@@ -2978,10 +2960,12 @@ mod tests {
 
         assert_eq!(manager.candidates.len(), 3);
         assert_eq!(manager.candidate_fitnesses.len(), 3);
-        assert!(manager
-            .candidates
-            .iter()
-            .all(|candidate| candidate == &parent));
+        assert!(
+            manager
+                .candidates
+                .iter()
+                .all(|candidate| candidate == &parent)
+        );
     }
 
     #[test]
@@ -3114,10 +3098,12 @@ mod tests {
         manager.new_generation();
 
         assert_eq!(manager.candidates.len(), 4);
-        assert!(manager
-            .candidates
-            .iter()
-            .all(|candidate| candidate == &selected_parent));
+        assert!(
+            manager
+                .candidates
+                .iter()
+                .all(|candidate| candidate == &selected_parent)
+        );
     }
 
     #[test]

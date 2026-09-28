@@ -170,7 +170,8 @@ impl Instruction {
                 fields: Vec::new(),
                 branch_instruction: self.branch_instruction.clone(),
                 mem_addr: 0,
-                static_instruction: self.branch_instruction.is_some(),
+                static_instruction: self.branch_instruction.is_some() || form.static_instruction,
+                scratch_rewriteable: form.scratch_rewriteable,
                 assembly_line: 0,
             };
             let mut matches = true;
@@ -220,10 +221,13 @@ pub struct DecodedInstruction {
     pub fields: Vec<DecodedField>,
     pub branch_instruction: Option<BranchOffset>,
     pub mem_addr: usize,
-    /// Instruction must not be included in any rewrites. Usually because it includes some symbolic
-    /// element (eg b label, eg ldr r0, label). We also consider a basic block boundary to occur at
-    /// these instructions.
+    /// Instruction must not be included in GreenThumb basic-block rewrites. Usually because it
+    /// includes some symbolic element (eg b label, eg ldr r0, label). We also consider a basic
+    /// block boundary to occur at these instructions.
     pub static_instruction: bool,
+    /// Static instruction can be expanded by the architecture-specific scratch replacement path if
+    /// it is removed from a candidate ISA.
+    pub scratch_rewriteable: bool,
     /// The line number in the assembly file which corresponds with this instruction. If the
     /// instruction is not set as `static_instruction`, this should be a valid input to greenthumb
     /// (ie without references to labels, etc)
@@ -359,6 +363,14 @@ pub struct InstructionForm {
 
     /// Derived values for this instruction form for semantics (eg defining a certain "operand2 = Rm << Rs")
     pub derived_values: Vec<DerivedValue>,
+
+    /// Instructions decoded with this form must not be included in GreenThumb basic-block rewrites,
+    /// even when the whole instruction family is not branch-like.
+    pub static_instruction: bool,
+    /// Static forms with scratch replacements may still be removed by ISA minimization.
+    pub scratch_rewriteable: bool,
+    /// Candidate ISAs must keep this form active with its full original encoding space.
+    pub unrestrictable: bool,
 }
 
 impl InstructionForm {
@@ -368,6 +380,9 @@ impl InstructionForm {
             fields: Vec::new(),
             when: Predicate::Always,
             derived_values: Vec::new(),
+            static_instruction: false,
+            scratch_rewriteable: false,
+            unrestrictable: false,
         }
     }
 
@@ -388,6 +403,21 @@ impl InstructionForm {
 
     pub fn derived_value(mut self, derived_value: DerivedValue) -> Self {
         self.derived_values.push(derived_value);
+        self
+    }
+
+    pub fn static_instruction(mut self) -> Self {
+        self.static_instruction = true;
+        self
+    }
+
+    pub fn scratch_rewriteable(mut self) -> Self {
+        self.scratch_rewriteable = true;
+        self
+    }
+
+    pub fn unrestrictable(mut self) -> Self {
+        self.unrestrictable = true;
         self
     }
 
@@ -1027,6 +1057,28 @@ mod tests {
         assert!(decoded.static_instruction);
     }
 
+    #[test]
+    fn find_match_marks_static_instruction_forms_static() {
+        let instruction = Instruction::new("LOAD", 2)
+            .form(InstructionForm::new("normal").field(InstructionField::constant("00")))
+            .form(
+                InstructionForm::new("pc_relative")
+                    .field(InstructionField::constant("01"))
+                    .static_instruction(),
+            );
+
+        let normal = instruction
+            .find_match(&BitPattern::parse("00").bits)
+            .expect("normal form should decode");
+        let pc_relative = instruction
+            .find_match(&BitPattern::parse("01").bits)
+            .expect("static form should decode");
+
+        assert!(!normal.static_instruction);
+        assert!(pc_relative.branch_instruction.is_none());
+        assert!(pc_relative.static_instruction);
+    }
+
     fn decoded_with_form(form: InstructionForm, fields: Vec<DecodedField>) -> DecodedInstruction {
         DecodedInstruction {
             name: "TEST".to_string(),
@@ -1036,6 +1088,7 @@ mod tests {
             branch_instruction: None,
             mem_addr: 0,
             static_instruction: false,
+            scratch_rewriteable: false,
             assembly_line: 0,
         }
     }

@@ -27,7 +27,8 @@ orr %t5, %t5, %t6
 mvn %t6, %t8
 and %t5, %t5, %t6
 orr %t9, %t9, %t5
-mov %t9, %t9, lsr #15
+mov %t9, %t9, lsr #31
+mov %t9, %t9, lsl #16
 mov %t5, %t8, lsl #16
 add %rdlo, %t4, %t5
 and %t6, %t4, %t5

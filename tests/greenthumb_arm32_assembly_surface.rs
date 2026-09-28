@@ -14,6 +14,7 @@ use std::{
 
 use isa_minimization::{
     bit::{Bit, BitPattern},
+    constants::{GREENTHUMB_PERFORMANCE_COST_OPT, GREENTHUMB_PERFORMANCE_COST_SYN},
     isa_specification::{
         DecodedField, DecodedInstruction, FieldUses, ISA, Instruction, InstructionField,
         InstructionForm, MergeMode, StackDirection, StackPointer,
@@ -415,7 +416,9 @@ fn greenthumb_arm32_optimizer_output_assembles_smoke() {
 
     let output_dir = dir.join("out");
     let command = format!(
-        "source greenthumb/source.sh && racket greenthumb/arm/optimize.rkt --stoch -s -c 1 -t 5 -d {} {}",
+        "source greenthumb/source.sh && racket greenthumb/arm/optimize.rkt --stoch -s -c 1 -t 5 --performance-cost-syn {} --performance-cost-opt {} -d {} {}",
+        GREENTHUMB_PERFORMANCE_COST_SYN,
+        GREENTHUMB_PERFORMANCE_COST_OPT,
         shell_quote(output_dir.to_str().expect("output dir should be utf8")),
         shell_quote(program.to_str().expect("program path should be utf8"))
     );

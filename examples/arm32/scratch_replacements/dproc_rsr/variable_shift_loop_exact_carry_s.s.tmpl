@@ -1,0 +1,28 @@
+@ scratch-template: v1
+@ family: dproc_rsr
+@ op: register_shifted_register_logical_s
+@ algorithm: loop-last-one-bit-shift-sets-carry
+@ flags: exact_logical_s_nzcv
+@ kind: whole
+@ temps: t0,t1
+@ inputs: %rm,%rs,%rn
+@ outputs: %rd,nzcv
+@ placeholders: %shift,%logical_s_line,%Lshift_loop,%Lcheck_shift,%Ldone_shift
+@ predication: wrap guards/predicated_branch_guard.s.tmpl
+@ notes: t0 accumulates operand2; t1 is the remaining shift count. TST with an unshifted register preserves C/V, and the final unshifted S op preserves the exact C produced by MOVS.
+
+mov %t0, %rm
+and %t1, %rs, #255
+tst %t1, %t1
+beq %Ldone_shift
+sub %t1, %t1, #1
+b %Lcheck_shift
+%Lshift_loop:
+mov %t0, %t0, %shift #1
+sub %t1, %t1, #1
+%Lcheck_shift:
+tst %t1, %t1
+bne %Lshift_loop
+movs %t0, %t0, %shift #1
+%Ldone_shift:
+%logical_s_line

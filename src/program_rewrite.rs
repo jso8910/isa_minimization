@@ -2,8 +2,9 @@ use std::{collections::HashSet, env, ffi::OsString, fs, path::PathBuf, process::
 
 use crate::{
     constants::{
-        GREENTHUMB_CANDIDATE_SIZE, GREENTHUMB_CORES, GREENTHUMB_REWRITE_MODE_FLAG,
-        GREENTHUMB_SEARCH_MODE_FLAG, GREENTHUMB_TIMEOUT_SECONDS,
+        GREENTHUMB_CANDIDATE_SIZE, GREENTHUMB_CORES, GREENTHUMB_MIN_SCRATCH_REGS,
+        GREENTHUMB_PERFORMANCE_COST_OPT, GREENTHUMB_PERFORMANCE_COST_SYN,
+        GREENTHUMB_REWRITE_MODE_FLAG, GREENTHUMB_SEARCH_MODE_FLAG, GREENTHUMB_TIMEOUT_SECONDS,
     },
     greenthumb_restrictions::{GreenthumbRestrictionOptions, GreenthumbRestrictionSet},
     isa_optimization::ISACandidate,
@@ -48,7 +49,7 @@ pub trait ProgramRewriteUtil {
         &mut self,
         instruction: &DecodedInstruction,
         candidate: &ISACandidate,
-        scratchable_regs: &HashSet<ArchitecturalRegister>
+        scratchable_regs: &HashSet<ArchitecturalRegister>,
     ) -> Option<String>;
 
     /// Replaces a basic block with its rewrite. The rewrite should
@@ -66,18 +67,14 @@ pub trait ProgramRewriteUtil {
     fn assembly_postprocess(&self, assembly_path: &PathBuf);
 
     /// Assembles and links the main program and library files, returning the resulting final ELF file.
-    fn assemble_and_link(
-        &self,
-        program_asm: &PathBuf,
-        library_files: &Vec<PathBuf>,
-    ) -> PathBuf;
+    fn assemble_and_link(&self, program_asm: &PathBuf, library_files: &Vec<PathBuf>) -> PathBuf;
 
     /// Reads ELF file to Vec<DecodedInstruction>
     fn read_elf(&self, elf_file: &PathBuf) -> Vec<DecodedInstruction>;
 }
 
 /// Compiles and rewrites a program for a given ISA modification, outputting the final ELF file.
-/// 
+///
 /// # Arguments
 /// * `build_script` - A partially formed Command for a build script which takes one additional
 ///   argument (the workdir where the files will be outputted). This script should place an assembly
@@ -98,8 +95,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
 
     rewrite_util.asm_preproc(&assembly_path, &library_files);
 
-    let mut elf_file_prerewrite =
-        rewrite_util.assemble_and_link(&assembly_path, &library_files);
+    let mut elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
     let mut program = rewrite_util.read_elf(&elf_file_prerewrite);
 
     // Scratch replacements can be recursive, potentially, so we want to keep running until there
@@ -150,8 +146,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         // Re-run preprocessing so newly inserted scratch assembly receives line labels before the
         // next decode pass.
         rewrite_util.asm_preproc(&assembly_path, &library_files);
-        elf_file_prerewrite =
-            rewrite_util.assemble_and_link(&assembly_path, &library_files);
+        elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
         program = rewrite_util.read_elf(&elf_file_prerewrite);
     }
 
@@ -165,7 +160,8 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         .collect::<Vec<_>>();
 
     for block in program_analysis.program {
-        // Static instructions may not be rewritten so we skip them
+        // Static instructions may not be included in GreenThumb block rewrites. Unsupported
+        // scratch-rewriteable static instructions should already have been expanded above.
         if block
             .instructions
             .iter()
@@ -175,10 +171,12 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
             assert_eq!(block.instructions.len(), 1);
 
             // The block should also not need a rewrite
-            assert!(block
-                .instructions
-                .iter()
-                .all(|instr| candidate.supports_instruction(instr)));
+            assert!(
+                block
+                    .instructions
+                    .iter()
+                    .all(|instr| candidate.supports_instruction(instr))
+            );
 
             continue;
         }
@@ -192,7 +190,9 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
             continue;
         }
 
-        let case_dir = rewrite_util.workdir().join(format!("block_{}", block.start_instruction_idx));
+        let case_dir = rewrite_util
+            .workdir()
+            .join(format!("block_{}", block.start_instruction_idx));
         let input_s = case_dir.join("input.s");
         let info = case_dir.join("input.s.info");
         let restrict = case_dir.join("restrict.rkt");
@@ -215,6 +215,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         let restrictions = GreenthumbRestrictionSet::from_candidate(
             isa,
             &candidate,
+            // TODO: set these options
             &GreenthumbRestrictionOptions {
                 exclude_branches: true,
                 ..Default::default()
@@ -284,6 +285,12 @@ pub fn run_greenthumb(
         .arg(isa.sp.stack_size.to_string())
         .arg("--stack-direction")
         .arg(stack_direction)
+        .arg("--min-scratch-regs")
+        .arg(GREENTHUMB_MIN_SCRATCH_REGS.to_string())
+        .arg("--performance-cost-syn")
+        .arg(GREENTHUMB_PERFORMANCE_COST_SYN.to_string())
+        .arg("--performance-cost-opt")
+        .arg(GREENTHUMB_PERFORMANCE_COST_OPT.to_string())
         .arg(&input_s)
         .output()
         .unwrap_or_else(|err| panic!("failed to run GreenThumb optimizer: {err}"));

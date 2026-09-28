@@ -50,14 +50,6 @@ fn generate_cases(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let isa = arm32_isa();
     let base_candidate = ISACandidate::max_isa(&isa);
-    let options = GreenthumbRestrictionOptions {
-        exclude_branches: true,
-        exclude_multiplies: true,
-        exclude_extension_ops: true,
-    };
-    let base_restrictions =
-        GreenthumbRestrictionSet::from_candidate(&isa, &base_candidate, &options);
-
     for case in cases() {
         let case_dir = out_dir.join(case.name);
         fs::create_dir_all(&case_dir)?;
@@ -70,13 +62,22 @@ fn generate_cases(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => return Err(Box::new(err)),
         }
 
+        let options = GreenthumbRestrictionOptions {
+            exclude_branches: true,
+            exclude_multiplies: true,
+            exclude_extension_ops: true,
+        };
+        let base_restrictions =
+            GreenthumbRestrictionSet::from_candidate(&isa, &base_candidate, &options);
         let restrictions = base_restrictions
             .clone()
             .with_deny_patterns(case.denies.iter().map(|pattern| (*pattern).to_string()));
-        fs::write(
-            case_dir.join("restrict.rkt"),
-            restrictions.to_racket_default_deny(),
-        )?;
+        let restrict_rkt = if case.name == "34_push_lr_calculations_unrestricted" {
+            "((default allow)\n)\n".to_string()
+        } else {
+            restrictions.to_racket_default_deny()
+        };
+        fs::write(case_dir.join("restrict.rkt"), restrict_rkt)?;
         fs::write(case_dir.join("expected.rkt"), expected_metadata(&case))?;
     }
 
@@ -479,8 +480,13 @@ fn cases() -> Vec<Case> {
             name: "23_word_load_from_bytes",
             input: "ldr r0, [r1, #0]",
             live_out: "0",
-            denies: vec![direct_word_transfer(true)],
-            forbidden_opcodes: vec!["ldr"],
+            denies: vec![
+                direct_word_transfer(true),
+                halfword_transfer(),
+                block_transfer(),
+                swap(),
+            ],
+            forbidden_opcodes: vec!["ldr", "ldrh", "ldrsb", "ldrsh", "ldm", "swp", "swpb"],
             expected_shape: "four ldrb operations plus shifts and orr to rebuild r0",
             size: 8,
             timeout: 300,
@@ -493,8 +499,13 @@ fn cases() -> Vec<Case> {
             name: "24_word_store_from_bytes",
             input: "str r0, [r1, #0]",
             live_out: "",
-            denies: vec![direct_word_transfer(false)],
-            forbidden_opcodes: vec!["str"],
+            denies: vec![
+                direct_word_transfer(false),
+                halfword_transfer(),
+                block_transfer(),
+                swap(),
+            ],
+            forbidden_opcodes: vec!["str", "strh", "stm", "swp", "swpb"],
             expected_shape: "four strb operations with shifts to write each byte",
             size: 8,
             timeout: 300,
@@ -623,6 +634,48 @@ eor r6, r6, r7",
             mode: "syn",
             stack_scratch: None,
         },
+        Case {
+            name: "33_push_lr_calculations_without_bic",
+            input: "add r4, r0, r1
+eor r5, r2, r3
+orr r6, r4, r5
+add r4, r6, r1
+eor r5, r4, r2
+and r6, r5, r3
+orr r4, r6, r0
+bic r0, r4, r2",
+            live_out: "0",
+            denies: vec![dp_opcode("1110")],
+            forbidden_opcodes: vec!["bic"],
+            expected_shape: "eight straight-line ALU instructions; replace bic with mvn tmp, r2; and r0, r4, tmp",
+            size: 9,
+            timeout: 180,
+            hard: true,
+            require_discovered: false,
+            mode: "syn",
+            stack_scratch: None,
+        },
+        Case {
+            name: "34_push_lr_calculations_unrestricted",
+            input: "add r4, r0, r1
+eor r5, r2, r3
+orr r6, r4, r5
+add r4, r6, r1
+eor r5, r4, r2
+and r6, r5, r3
+orr r4, r6, r0
+bic r0, r4, r2",
+            live_out: "0",
+            denies: vec![],
+            forbidden_opcodes: vec![],
+            expected_shape: "original eight-instruction sequence is allowed, including bic",
+            size: 8,
+            timeout: 60,
+            hard: false,
+            require_discovered: false,
+            mode: "syn",
+            stack_scratch: None,
+        },
     ]
 }
 
@@ -668,6 +721,10 @@ fn direct_word_transfer(load: bool) -> &'static str {
 
 fn halfword_transfer_immediate(load: bool) -> &'static str {
     Box::leak(format!("xxxx000xx1x{}xxxxxxxxxxxx1xx1xxxx", bit(load)).into_boxed_str())
+}
+
+fn halfword_transfer() -> &'static str {
+    Box::leak(format!("xxxx000{}1xx1xxxx", "x".repeat(17)).into_boxed_str())
 }
 
 fn swap() -> &'static str {

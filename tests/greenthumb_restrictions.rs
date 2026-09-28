@@ -80,7 +80,11 @@ fn generated_restriction_superopt_fixtures_are_well_formed() {
 
         let restrict = fs::read_to_string(path.join("restrict.rkt"))
             .expect("restriction file should be readable");
-        assert!(restrict.starts_with("((default deny)\n"));
+        assert!(
+            restrict.starts_with("((default deny)\n") || restrict.starts_with("((default allow)\n"),
+            "{}: unexpected restriction default",
+            path.display()
+        );
         for line in restrict.lines() {
             if !(line.contains("(allow ") || line.contains("(deny ")) {
                 continue;
@@ -102,10 +106,12 @@ fn generated_restriction_superopt_fixtures_are_well_formed() {
         assert!(expected.contains("(workers 4)"));
     }
 
-    assert_eq!(cases.len(), 32);
+    assert_eq!(cases.len(), 34);
     assert!(cases.contains("23_word_load_from_bytes"));
     assert!(cases.contains("24_word_store_from_bytes"));
     assert!(cases.contains("29_stack_scratch_store"));
     assert!(cases.contains("31_pc_read_middle_of_independent_sequence"));
     assert!(cases.contains("32_pop_pc_without_pop"));
+    assert!(cases.contains("33_push_lr_calculations_without_bic"));
+    assert!(cases.contains("34_push_lr_calculations_unrestricted"));
 }

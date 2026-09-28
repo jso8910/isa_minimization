@@ -583,10 +583,12 @@ mod tests {
 
         assert_eq!(block_starts(&analysis), vec![0, 1, 2]);
         assert_eq!(block_successors(&analysis), vec![vec![1], vec![2], vec![]]);
-        assert!(analysis
-            .program
-            .iter()
-            .all(|block| block.instructions.len() == 1));
+        assert!(
+            analysis
+                .program
+                .iter()
+                .all(|block| block.instructions.len() == 1)
+        );
         assert_eq!(
             block_live_ins(&analysis),
             vec![register_set(&[1]), register_set(&[0]), register_set(&[1])]

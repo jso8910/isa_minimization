@@ -1,0 +1,14 @@
+@ scratch-template: v1
+@ family: dproc_rsr
+@ op: variable_shift_barrel_ror_mod0_fixup
+@ algorithm: ror-register-nonzero-mod32-zero-exact-carry
+@ flags: exact_logical_s_nzcv
+@ kind: fragment
+@ temps: t0,t1,t2
+@ inputs: %t0,%t1
+@ outputs: nzcv
+@ placeholders: %Ldone_shift
+@ notes: Amount zero has already branched away. For nonzero multiples of 32, ROR leaves the value unchanged and sets C to bit31.
+
+tst %t1, #31
+moveqs %t2, %t0, lsl #1

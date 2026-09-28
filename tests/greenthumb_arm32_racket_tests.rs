@@ -91,6 +91,12 @@ fn greenthumb_arm32_stack_scratch_racket_tests_pass() {
 }
 
 #[test]
+#[ignore = "scratch replacement semantic oracle scaffold; expand and run opt-in during scratch work"]
+fn greenthumb_arm32_scratch_replacement_oracle_tests_pass() {
+    run_racket_test("greenthumb/arm/tests/test-scratch-replacements.rkt", &[]);
+}
+
+#[test]
 fn greenthumb_arm32_stochastic_flags_racket_tests_pass() {
     run_racket_test("greenthumb/arm/tests/test-stochastic-flags.rkt", &[]);
 }
