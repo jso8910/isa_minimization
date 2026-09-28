@@ -65,7 +65,12 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         println!("{}", "Building newlib".green());
         fs::create_dir_all(&self.workdir).expect("create rewrite workdir");
         let build_dir = self.workdir.join("build-newlib");
-        if !build_dir.join("arm-none-eabi/newlib/libc.a").is_file() {
+        let baseline_dir = self.workdir.join("newlib-assembly-baseline");
+        let cached_archive = build_dir.join("arm-none-eabi/newlib/libc.a");
+        let legacy_dirty_cache = cached_archive.is_file()
+            && !baseline_dir.is_dir()
+            && library_assembly_has_source_markers(&build_dir);
+        if !cached_archive.is_file() || legacy_dirty_cache {
             let newlib_dir = self.workdir.join("newlib");
             if !newlib_dir.exists() {
                 run_checked(
@@ -146,6 +151,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             .map(|entry| entry.expect("read generated newlib assembly path"))
             .collect::<Vec<_>>();
         files.sort();
+        restore_or_snapshot_library_assembly(&build_dir, &baseline_dir, &files);
         println!("{}", "Newlib successfully built!".green());
         files
     }
@@ -300,11 +306,15 @@ impl ProgramRewriteUtil for Arm32Rewrite {
     fn scratch_replacement(
         &mut self,
         instruction: &isa_minimization::isa_specification::DecodedInstruction,
-        _candidate: &isa_minimization::isa_optimization::ISACandidate,
+        candidate: &isa_minimization::isa_optimization::ISACandidate,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
     ) -> Option<String> {
-        self.scratch_processor
-            .replacement(instruction, scratchable_regs, &mut self.label_allocator)
+        self.scratch_processor.replacement(
+            instruction,
+            scratchable_regs,
+            candidate,
+            &mut self.label_allocator,
+        )
     }
 
     fn replace_assembly(
@@ -615,6 +625,63 @@ impl Arm32Rewrite {
         self.locations
             .get(line_id)
             .unwrap_or_else(|| panic!("unknown assembly source identifier {line_id}"))
+    }
+}
+fn library_assembly_has_source_markers(build_dir: &Path) -> bool {
+    let options = MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    glob_with(&format!("{}/**/*.s", build_dir.display()), options)
+        .expect("glob cached newlib assembly")
+        .any(|entry| {
+            let path = entry.expect("read cached newlib assembly path");
+            fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+                .contains("__tailor_src_")
+        })
+}
+
+pub(crate) fn restore_or_snapshot_library_assembly(
+    build_dir: &Path,
+    baseline_dir: &Path,
+    files: &[PathBuf],
+) {
+    let restoring = baseline_dir.is_dir();
+    let staging = baseline_dir.with_extension("snapshot-in-progress");
+    if !restoring {
+        if staging.exists() {
+            fs::remove_dir_all(&staging).expect("remove incomplete newlib assembly snapshot");
+        }
+        fs::create_dir_all(&staging).expect("create newlib assembly snapshot");
+    }
+    for file in files {
+        let relative = file
+            .strip_prefix(build_dir)
+            .expect("newlib assembly must be in build directory");
+        let saved = if restoring {
+            baseline_dir.join(relative)
+        } else {
+            staging.join(relative)
+        };
+        if restoring {
+            assert!(
+                saved.is_file(),
+                "missing pristine newlib assembly {}",
+                saved.display()
+            );
+            fs::copy(&saved, file)
+                .unwrap_or_else(|err| panic!("restore {}: {err}", file.display()));
+        } else {
+            fs::create_dir_all(saved.parent().expect("saved assembly has parent"))
+                .expect("create newlib assembly snapshot directory");
+            fs::copy(file, &saved)
+                .unwrap_or_else(|err| panic!("snapshot {}: {err}", file.display()));
+        }
+    }
+    if !restoring {
+        fs::rename(&staging, baseline_dir).expect("publish newlib assembly snapshot");
     }
 }
 

@@ -5,6 +5,7 @@ use std::{
 };
 
 use isa_minimization::{
+    isa_optimization::ISACandidate,
     isa_specification::{ArchitecturalRegister, DecodedInstruction},
     program_rewrite::LabelAllocator,
 };
@@ -40,6 +41,7 @@ impl ScratchReplacementProcessor {
         &self,
         instruction: &DecodedInstruction,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
+        candidate: &ISACandidate,
         labels: &mut LabelAllocator,
     ) -> Option<String> {
         let cond = Cond::from_bits(field_u8(instruction, "cond")?)?;
@@ -59,7 +61,7 @@ impl ScratchReplacementProcessor {
                 .name
                 .ends_with("_register_shifted_register") =>
             {
-                self.rewrite_dproc_rsr(instruction, scratchable_regs, labels)?
+                self.rewrite_dproc_rsr(instruction, scratchable_regs, candidate, labels)?
             }
             _ => return None,
         };
@@ -345,6 +347,7 @@ impl ScratchReplacementProcessor {
         &self,
         instruction: &DecodedInstruction,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
+        candidate: &ISACandidate,
         labels: &mut LabelAllocator,
     ) -> Option<String> {
         let rd = field_u8(instruction, "rd_addr")?;
@@ -373,6 +376,7 @@ impl ScratchReplacementProcessor {
             if op.has_exact_arithmetic_flags() {
                 return self.rewrite_dproc_rsr_via_materialized_operand(
                     scratchable_regs,
+                    candidate,
                     &forbidden,
                     op,
                     rd,
@@ -423,17 +427,19 @@ impl ScratchReplacementProcessor {
             let mut program = ScratchProgram::new();
             self.append_variable_shift(
                 &mut program,
+                candidate,
                 shift,
                 rm,
                 rs,
                 &op.result_line(rd, rn, temp_marker_placeholder(0), false)?,
                 flags_must_survive_to_final,
             )?;
-            return program.finish(scratchable_regs, &forbidden);
+            return program.finish_with_stack_spills(scratchable_regs, &forbidden);
         }
 
         self.rewrite_dproc_rsr_via_materialized_operand(
             scratchable_regs,
+            candidate,
             &forbidden,
             op,
             rd,
@@ -449,6 +455,7 @@ impl ScratchReplacementProcessor {
     fn rewrite_dproc_rsr_via_materialized_operand(
         &self,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
+        candidate: &ISACandidate,
         forbidden: &HashSet<u8>,
         op: DprocOp,
         rd: u8,
@@ -460,23 +467,17 @@ impl ScratchReplacementProcessor {
         preserve_materialization_flags: bool,
     ) -> Option<String> {
         let mut program = ScratchProgram::new();
-        let operand2 = program.new_temp();
-        let result_line = op.result_line(rd, rn, operand2.marker(), final_sets_flags)?;
-        let template = if preserve_materialization_flags {
-            "dproc_rsr/materialize_operand2_preserve_nzcv.s.tmpl"
-        } else {
-            "dproc_rsr/materialize_operand2_clobber_nzcv.s.tmpl"
-        };
-        let mut bindings = Bindings::new();
-        bindings.insert("rm", reg_name(rm));
-        bindings.insert("rs", reg_name(rs));
-        bindings.insert("rn", reg_name(rn));
-        bindings.insert("rd", reg_name(rd));
-        bindings.insert("shift", shift.mnemonic());
-        bindings.insert("dproc_result_line", result_line);
-        bindings.insert_temp("t0", operand2);
-        program.append_rendered(self.catalog.render(template, &bindings)?)?;
-        program.finish(scratchable_regs, forbidden)
+        let result_line = op.result_line(rd, rn, temp_marker_placeholder(0), final_sets_flags)?;
+        self.append_variable_shift(
+            &mut program,
+            candidate,
+            shift,
+            rm,
+            rs,
+            &result_line,
+            preserve_materialization_flags,
+        )?;
+        program.finish_with_stack_spills(scratchable_regs, forbidden)
     }
 
     fn rewrite_dproc_logical_s_rsr(
@@ -575,7 +576,7 @@ impl ScratchReplacementProcessor {
             "dproc_rsr/variable_shift_barrel_exact_carry_s.s.tmpl",
             &bindings,
         )?)?;
-        program.finish(scratchable_regs, forbidden)
+        program.finish_with_stack_spills(scratchable_regs, forbidden)
     }
 
     fn barrel_exact_carry_edge_fixup(
@@ -649,7 +650,7 @@ impl ScratchReplacementProcessor {
             "dproc_rsr/variable_shift_loop_exact_carry_s.s.tmpl",
             &bindings,
         )?)?;
-        program.finish(scratchable_regs, forbidden)
+        program.finish_with_stack_spills(scratchable_regs, forbidden)
     }
 
     fn rewrite_block_transfer(
@@ -814,6 +815,7 @@ impl ScratchReplacementProcessor {
     fn append_variable_shift(
         &self,
         program: &mut ScratchProgram,
+        candidate: &ISACandidate,
         shift: ShiftKind,
         rm: u8,
         rs: u8,
@@ -824,6 +826,18 @@ impl ScratchReplacementProcessor {
         let t1 = program.new_temp();
         let t2 = preserve_flags.then(|| program.new_temp());
         let t3 = preserve_flags.then(|| program.new_temp());
+
+        let register_and_available = candidate.active_forms.is_empty()
+            || candidate
+                .active_forms
+                .get("logical_s0_reg_op2")
+                .is_some_and(|forms| forms.contains("and_register_immediate_shift"));
+        let use_mul_mask = preserve_flags
+            && !register_and_available
+            && candidate
+                .active_forms
+                .get("multiply_ops_mul")
+                .is_some_and(|forms| forms.contains("base"));
 
         let mut result_line = result_line_template.to_string();
         result_line = result_line.replace(&temp_marker_placeholder(0), &t0.marker());
@@ -849,7 +863,9 @@ impl ScratchReplacementProcessor {
             if let Some(t3) = t3 {
                 bindings.insert_temp("t3", t3);
             }
-            let template = if preserve_flags {
+            let template = if use_mul_mask {
+                "dproc_rsr/variable_shift_step_preserve_nzcv_mul.s.tmpl"
+            } else if preserve_flags {
                 "dproc_rsr/variable_shift_step_preserve_nzcv.s.tmpl"
             } else {
                 "dproc_rsr/variable_shift_step_clobber_nzcv.s.tmpl"
@@ -857,7 +873,9 @@ impl ScratchReplacementProcessor {
             step_lines.push(self.catalog.render(template, &bindings)?);
         }
 
-        let overflow_fixup = if preserve_flags {
+        let overflow_fixup = if use_mul_mask {
+            self.multiply_shift_overflow_fixup(shift, rm, t0, t1, t2?, t3?)
+        } else if preserve_flags {
             self.preserve_shift_overflow_fixup(shift, rm, t0, t1, t2?, t3?)
         } else {
             self.clobber_shift_overflow_fixup(shift, rm, t0, t1)
@@ -937,6 +955,43 @@ impl ScratchReplacementProcessor {
                 format!("and {}, {}, {}", t3.marker(), t3.marker(), t2.marker()),
                 format!("mvn {}, {}", t2.marker(), t2.marker()),
                 format!("and {}, {}, {}", t0.marker(), t0.marker(), t2.marker()),
+                format!("orr {}, {}, {}", t0.marker(), t0.marker(), t3.marker()),
+            ]
+            .join("\n"),
+            ShiftKind::Ror => String::new(),
+        }
+    }
+
+    /// Select a 0/1 mask with MUL when the candidate has no register AND form.
+    /// ARM7TDMI MUL must have a different destination and first source register.
+    fn multiply_shift_overflow_fixup(
+        &self,
+        shift: ShiftKind,
+        rm: u8,
+        t0: LogicalTemp,
+        t1: LogicalTemp,
+        t2: LogicalTemp,
+        t3: LogicalTemp,
+    ) -> String {
+        match shift {
+            ShiftKind::Lsl | ShiftKind::Lsr => [
+                format!("mov {}, {}, lsr #5", t2.marker(), t1.marker()),
+                format!("rsb {}, {}, #0", t3.marker(), t2.marker()),
+                format!("orr {}, {}, {}", t2.marker(), t2.marker(), t3.marker()),
+                format!("mov {}, {}, lsr #31", t2.marker(), t2.marker()),
+                format!("rsb {}, {}, #1", t2.marker(), t2.marker()),
+                format!("mul {}, {}, {}", t0.marker(), t2.marker(), t0.marker()),
+            ]
+            .join("\n"),
+            ShiftKind::Asr => [
+                format!("mov {}, {}, lsr #5", t2.marker(), t1.marker()),
+                format!("rsb {}, {}, #0", t3.marker(), t2.marker()),
+                format!("orr {}, {}, {}", t2.marker(), t2.marker(), t3.marker()),
+                format!("mov {}, {}, lsr #31", t2.marker(), t2.marker()),
+                format!("mov {}, {}, asr #31", t3.marker(), reg_name(rm)),
+                format!("mul {}, {}, {}", t3.marker(), t2.marker(), t3.marker()),
+                format!("rsb {}, {}, #1", t2.marker(), t2.marker()),
+                format!("mul {}, {}, {}", t0.marker(), t2.marker(), t0.marker()),
                 format!("orr {}, {}, {}", t0.marker(), t0.marker(), t3.marker()),
             ]
             .join("\n"),
@@ -1068,6 +1123,63 @@ impl ScratchProgram {
                 .map(str::to_string),
         );
         Some(())
+    }
+
+    /// RSR expansions need several simultaneous temporaries. If liveness leaves too few
+    /// registers free, borrow other GPRs and preserve their values on the ARM stack.
+    /// The caller excludes every original operand, including sp if the instruction uses it.
+    fn finish_with_stack_spills(
+        self,
+        scratchable_regs: &HashSet<ArchitecturalRegister>,
+        forbidden_regs: &HashSet<u8>,
+    ) -> Option<String> {
+        if let Some(rendered) = self.clone().finish(scratchable_regs, forbidden_regs) {
+            return Some(rendered);
+        }
+        if forbidden_regs.contains(&13) {
+            return None;
+        }
+
+        let mut augmented_regs = scratchable_regs.clone();
+        let mut allocation = None;
+        for identifier in (0..=14).rev() {
+            if identifier == 13
+                || forbidden_regs.contains(&identifier)
+                || scratchable_gpr(scratchable_regs, identifier)
+            {
+                continue;
+            }
+            augmented_regs.insert(ArchitecturalRegister {
+                identifier,
+                identifier_width: 4,
+                width: 32,
+            });
+            allocation =
+                allocate_temps(&self.lines, self.next_temp, &augmented_regs, forbidden_regs);
+            if allocation.is_some() {
+                break;
+            }
+        }
+        let allocation = allocation?;
+        let mut spilled = allocation
+            .values()
+            .copied()
+            .filter(|reg| !scratchable_gpr(scratchable_regs, *reg))
+            .collect::<Vec<_>>();
+        spilled.sort_unstable();
+        spilled.dedup();
+        let rendered = self.finish(&augmented_regs, forbidden_regs)?;
+        if spilled.is_empty() {
+            return Some(rendered);
+        }
+        let register_list = spilled
+            .into_iter()
+            .map(reg_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "stmdb sp!, {{{register_list}}}\n{rendered}\nldmia sp!, {{{register_list}}}"
+        ))
     }
 
     fn finish(
@@ -1472,6 +1584,7 @@ fn sorted_scratch_gprs(
             (register.identifier_width == 4
                 && register.width == 32
                 && register.identifier < 15
+                && register.identifier != 13
                 && !forbidden_regs.contains(&register.identifier))
             .then_some(register.identifier)
         })

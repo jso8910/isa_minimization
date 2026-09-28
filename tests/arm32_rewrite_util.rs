@@ -19,6 +19,25 @@ use isa_minimization::{
     program_rewrite::ProgramRewriteUtil,
 };
 use rewrite_util::Arm32Rewrite;
+#[test]
+fn pristine_newlib_assembly_is_restored_between_rewrite_runs() {
+    let temp_root = temp_dir("arm32-pristine-newlib-assembly");
+    let build_dir = temp_root.join("build-newlib");
+    let assembly = build_dir.join("arm-none-eabi/newlib/libc/example.s");
+    fs::create_dir_all(assembly.parent().unwrap()).expect("create assembly directory");
+    fs::write(&assembly, "mov r0, #0\n").expect("write pristine assembly");
+    let baseline = temp_root.join("newlib-assembly-baseline");
+
+    rewrite_util::restore_or_snapshot_library_assembly(&build_dir, &baseline, &[assembly.clone()]);
+    fs::write(&assembly, "__tailor_src_1:\nmov r0, #1\n").expect("simulate failed rewrite run");
+    rewrite_util::restore_or_snapshot_library_assembly(&build_dir, &baseline, &[assembly.clone()]);
+
+    assert_eq!(fs::read_to_string(&assembly).unwrap(), "mov r0, #0\n");
+    assert_eq!(
+        fs::read_to_string(baseline.join("arm-none-eabi/newlib/libc/example.s")).unwrap(),
+        "mov r0, #0\n"
+    );
+}
 
 #[test]
 fn compile_program_to_asm_runs_build_script_and_returns_main_assembly() {
@@ -324,6 +343,137 @@ fn scratch_replacement_rewrites_move_rsr_to_variable_shift_for_progress() {
     assert!(assembly.contains("movne r3, r3, lsl #1"));
     assert!(assembly.contains("mov r0, r3"));
     assert!(!assembly.contains("mov r3, r1, lsl r2"));
+}
+
+#[test]
+fn scratch_replacement_spills_live_registers_for_rsr_with_no_free_gprs() {
+    let temp_root = temp_dir("arm32-scratch-rsr-spill");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "move_s0_reg_op2",
+        "mov_register_shifted_register",
+        &[
+            ("cond", 14, 4),
+            ("set_flags", 0, 1),
+            ("rd_addr", 2, 4),
+            ("rn_addr", 0, 4),
+            ("rm_addr", 0, 4),
+            ("rs_addr", 14, 4),
+            ("op2_shift_type", 0, 2),
+        ],
+    );
+
+    let assembly = rewrite
+        .scratch_replacement(&instruction, &empty_candidate(), &HashSet::new())
+        .expect("RSR should borrow registers even when every register and flag is live");
+
+    assert_rendered_clean("no-free-register RSR", &assembly);
+    assert!(assembly.starts_with("stmdb sp!, {"));
+    assert!(assembly.contains("mov r2, "));
+    assert!(assembly.lines().last().unwrap().starts_with("ldmia sp!, {"));
+    assert!(!assembly.contains("lsl r2, r0, r14"));
+    if command_available("arm-none-eabi-as") {
+        assemble_scratch(&temp_root, &assembly);
+    }
+}
+
+#[test]
+fn scratch_replacement_uses_mul_mask_when_register_and_is_excluded() {
+    let temp_root = temp_dir("arm32-scratch-rsr-mul-mask");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "move_s0_reg_op2",
+        "mov_register_shifted_register",
+        &[
+            ("cond", 14, 4),
+            ("set_flags", 0, 1),
+            ("rd_addr", 2, 4),
+            ("rn_addr", 0, 4),
+            ("rm_addr", 0, 4),
+            ("rs_addr", 14, 4),
+            ("op2_shift_type", 0, 2),
+        ],
+    );
+    let mut candidate = empty_candidate();
+    candidate.active_forms.insert(
+        "multiply_ops_mul".to_string(),
+        HashSet::from(["base".to_string()]),
+    );
+
+    let assembly = rewrite
+        .scratch_replacement(&instruction, &candidate, &HashSet::new())
+        .expect("RSR should use the supported multiply mask");
+    assert_rendered_clean("multiply-mask RSR", &assembly);
+    assert!(assembly.contains("mul "));
+    assert!(assembly.contains("rsb "));
+    assert!(
+        assembly
+            .lines()
+            .filter(|line| line.starts_with("and "))
+            .all(|line| line.contains('#'))
+    );
+    assert!(assembly.starts_with("stmdb sp!, {"));
+    if command_available("arm-none-eabi-as") {
+        assemble_scratch(&temp_root, &assembly);
+    }
+}
+
+#[test]
+fn scratch_replacement_materializes_non_move_rsr_without_another_rsr() {
+    let temp_root = temp_dir("arm32-scratch-add-rsr");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "arithmetic_s0_reg_op2",
+        "add_register_shifted_register",
+        &[
+            ("cond", 14, 4),
+            ("set_flags", 0, 1),
+            ("rd_addr", 4, 4),
+            ("rn_addr", 1, 4),
+            ("rm_addr", 2, 4),
+            ("rs_addr", 3, 4),
+            ("op2_shift_type", 0, 2),
+        ],
+    );
+
+    let assembly = rewrite
+        .scratch_replacement(
+            &instruction,
+            &empty_candidate(),
+            &scratchable_regs([5, 6, 7, 8], false),
+        )
+        .expect("ADD with a register shift should be fully lowered");
+    assert_rendered_clean("ADD RSR", &assembly);
+    assert!(assembly.contains("add r4, r1, "));
+    assert!(!assembly.contains(", lsl r3"));
+    if command_available("arm-none-eabi-as") {
+        assemble_scratch(&temp_root, &assembly);
+    }
+}
+
+#[test]
+fn scratch_replacement_does_not_spill_when_rsr_uses_sp() {
+    let temp_root = temp_dir("arm32-scratch-rsr-sp-input");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "move_s0_reg_op2",
+        "mov_register_shifted_register",
+        &[
+            ("cond", 14, 4),
+            ("set_flags", 0, 1),
+            ("rd_addr", 2, 4),
+            ("rn_addr", 0, 4),
+            ("rm_addr", 13, 4),
+            ("rs_addr", 14, 4),
+            ("op2_shift_type", 0, 2),
+        ],
+    );
+
+    assert!(
+        rewrite
+            .scratch_replacement(&instruction, &empty_candidate(), &HashSet::new())
+            .is_none()
+    );
 }
 
 #[test]
@@ -983,8 +1133,10 @@ fn scratch_replacement_rsr_matrix_covers_ops_shifts_flags_and_budgets() {
                     if case.needs_exact_logical_s_carry() && profile.has_live_flags() && budget == 1
                     {
                         assert!(
-                            assembly.is_none(),
-                            "one temp cannot synthesize exact logical/test/move RSR carry for {}",
+                            assembly
+                                .as_ref()
+                                .is_some_and(|text| text.contains("stmdb sp!")),
+                            "one free register should spill a second temporary for {}",
                             case.form_name
                         );
                     }
