@@ -2,6 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 
 pub mod bit;
+pub mod candidate_io;
 pub mod constants;
 pub mod greenthumb_restrictions;
 pub mod instruction_semantics;

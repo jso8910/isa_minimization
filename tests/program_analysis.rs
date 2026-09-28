@@ -237,3 +237,54 @@ fn arm32_compute_liveliness_handles_loop_program() {
         ]
     );
 }
+
+#[test]
+fn instruction_windows_include_short_tail() {
+    let isa = arm32_isa();
+    let words = vec!["11100011101000000000000000000001"; 9];
+    let program = decode_program(&words, &isa);
+    let analysis = ProgramAnalysis::from_program_in_windows(program, &isa, 4, HashSet::new());
+    assert_eq!(block_starts(&analysis), vec![0, 4, 8]);
+    assert_eq!(
+        analysis
+            .program
+            .iter()
+            .map(|block| block.instructions.len())
+            .collect::<Vec<_>>(),
+        vec![4, 4, 1]
+    );
+}
+
+#[test]
+fn instruction_windows_stop_at_static_and_source_boundaries() {
+    let isa = arm32_isa();
+    let words = vec!["11100011101000000000000000000001"; 9];
+    let mut program = decode_program(&words, &isa);
+    program[3].static_instruction = true;
+    let analysis = ProgramAnalysis::from_program_in_windows(program, &isa, 4, HashSet::from([6]));
+    assert_eq!(block_starts(&analysis), vec![0, 3, 4, 6]);
+    assert_eq!(
+        analysis
+            .program
+            .iter()
+            .map(|block| block.instructions.len())
+            .collect::<Vec<_>>(),
+        vec![3, 1, 2, 3]
+    );
+}
+
+#[test]
+fn instruction_window_boundary_preserves_live_out() {
+    let isa = arm32_isa();
+    let program = decode_program(
+        &[
+            "11100010100000000001000000000010", // add r1, r0, #2
+            "11100010100000010010000000000011", // add r2, r1, #3
+        ],
+        &isa,
+    );
+    let mut analysis = ProgramAnalysis::from_program_in_windows(program, &isa, 1, HashSet::new());
+    analysis.compute_liveliness();
+    assert_eq!(block_starts(&analysis), vec![0, 1]);
+    assert!(analysis.program[0].live_out_regs.contains(&arm32::gpr(1)));
+}

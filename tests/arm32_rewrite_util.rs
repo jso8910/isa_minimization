@@ -1731,3 +1731,64 @@ fn bit_pattern(value: u128, width: usize) -> BitPattern {
             .collect(),
     )
 }
+
+#[test]
+fn assembly_preprocessing_is_idempotent_and_line_replacement_uses_source_ids() {
+    let root = temp_dir("arm32-source-markers");
+    let assembly = root.join("main.s");
+    fs::write(&assembly, ".text\nentry:\n\tmov r0, #1\n\tadd r0, r0, #2\n").expect("write fixture");
+    let mut rewrite = Arm32Rewrite::new(root.join("newlib"), &root);
+    rewrite.asm_preproc(&assembly, &vec![]);
+    let first = fs::read_to_string(&assembly).unwrap();
+    assert_eq!(first.matches(".global __tailor_src_").count(), 2);
+    assert!(rewrite.source_line(0).contains("mov r0, #1"));
+    rewrite.asm_preproc(&assembly, &vec![]);
+    let second = fs::read_to_string(&assembly).unwrap();
+    assert_eq!(first, second);
+    rewrite.replace_assembly_line(0, "mov r0, #9".into(), &assembly);
+    let changed = fs::read_to_string(&assembly).unwrap();
+    assert!(changed.contains("entry:\n"));
+    assert!(changed.contains("mov r0, #9"));
+    assert!(!changed.contains("mov r0, #1"));
+}
+
+#[test]
+fn block_replacement_preserves_labels_and_directives_between_instructions() {
+    use isa_minimization::program_analysis::BasicBlock;
+    let root = temp_dir("arm32-block-edit");
+    let assembly = root.join("main.s");
+    fs::write(
+        &assembly,
+        ".text\nentry:\n\tmov r0, #1\n\t.p2align 2\n\tadd r0, r0, #2\n",
+    )
+    .expect("write fixture");
+    let mut rewrite = Arm32Rewrite::new(root.join("newlib"), &root);
+    rewrite.asm_preproc(&assembly, &vec![]);
+    let mut first = decoded_instruction("move", "base", &[]);
+    first.assembly_line = 0;
+    let mut second = decoded_instruction("add", "base", &[]);
+    second.assembly_line = 1;
+    let block = BasicBlock {
+        start_instruction_idx: 0,
+        live_in_regs: HashSet::new(),
+        read_regs: HashSet::new(),
+        consumed_registers: HashSet::new(),
+        live_out_regs: HashSet::new(),
+        next_blocks: vec![],
+        instructions: vec![first, second],
+    };
+    rewrite.replace_assembly(&block, "mov r0, #3".into(), &assembly);
+    let changed = fs::read_to_string(&assembly).unwrap();
+    assert!(changed.contains("entry:\n"));
+    assert!(changed.contains(".p2align 2"));
+    assert!(changed.contains("mov r0, #3"));
+    assert!(!changed.contains("add r0, r0, #2"));
+    rewrite.asm_preproc(&assembly, &vec![]);
+    assert_eq!(
+        fs::read_to_string(&assembly)
+            .unwrap()
+            .matches(".global __tailor_src_")
+            .count(),
+        1
+    );
+}

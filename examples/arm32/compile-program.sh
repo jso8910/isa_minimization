@@ -43,6 +43,8 @@ COMMON_CFLAGS=(
     -target arm-none-eabi
     -mcpu=arm7tdmi
     -mfloat-abi=soft
+    -fshort-enums
+    -fno-addrsig
     -marm
     -ffunction-sections
     -fdata-sections

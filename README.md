@@ -91,3 +91,43 @@ ISA notes: superoptimization must reject instructions which modify the PC (ie br
 other similar operations). It must, however, also not be affected by the program counter being a
 live-out register (the only concern is, if the semantic effect of the modification to the PC is
 encoded by each)
+## ARM32 prototype rewrite
+
+The rewrite command needs `clang`, the `arm-none-eabi` tools, Racket, and Z3. It builds a
+workdir copy of newlib if `build-newlib` is absent there. The repository's newlib source
+and patch are only read. The workdir contains the generated assembly, rebuilt archives,
+GreenThumb cases, and final ELF. The workdir build passes
+`--disable-newlib-supplied-syscalls`; `libnosys` provides placeholder system calls,
+so this prototype does not provide host I/O.
+
+```sh
+cargo run --example arm32_rewrite -- --emit-max-candidate /tmp/arm32-max.json
+cargo run --example arm32_rewrite -- program.c \
+  --candidate /tmp/arm32-max.json --workdir /tmp/arm32-rewrite
+cargo run --example arm32_rewrite -- program.c \
+  --candidate /tmp/arm32-max.json --workdir /tmp/arm32-rewrite \
+  --rewrite-instructions 4
+```
+
+The default rewrites whole basic blocks. `--rewrite-instructions N` partitions eligible
+runs within each basic block into nonoverlapping groups of at most `N` instructions. The
+last group can be shorter. Immutable instructions and source-file boundaries always end a
+group. `N` must be positive. The command prints the final ELF path.
+
+The candidate JSON has `active_forms`, mapping every ISA instruction name to its active
+form names, and `field_uses`, mapping every field name to either
+`{"kind":"uses","patterns":["...", ...]}` or
+`{"kind":"variable_bits","pattern":"..."}`. The latter pattern can also be `null`.
+Patterns have the field's width and use `0`, `1`, and `x`. Edit a generated maximal
+candidate to remove forms or narrow field patterns; the command validates the complete
+file before compiling.
+
+To exercise both grouping modes, a scratch replacement, and a GreenThumb rewrite with
+proof metadata and final ELF candidate checks, run:
+
+```sh
+tests/arm32_rewrite_e2e.sh /tmp/arm32-rewrite-e2e
+```
+
+This checks local rewrites and every decoded linked executable instruction against the
+candidate. It does not prove semantic equivalence of the entire linked program.

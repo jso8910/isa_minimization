@@ -1,4 +1,11 @@
-use std::{collections::HashSet, env, ffi::OsString, fs, path::PathBuf, process::Command};
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    fs,
+    path::{Component, PathBuf},
+    process::Command,
+};
 
 use crate::{
     constants::{
@@ -69,8 +76,28 @@ pub trait ProgramRewriteUtil {
     /// Assembles and links the main program and library files, returning the resulting final ELF file.
     fn assemble_and_link(&self, program_asm: &PathBuf, library_files: &Vec<PathBuf>) -> PathBuf;
 
-    /// Reads ELF file to Vec<DecodedInstruction>
-    fn read_elf(&self, elf_file: &PathBuf) -> Vec<DecodedInstruction>;
+    /// Returns the mapped source text for a decoded instruction's assembly_line identifier.
+    fn source_line(&self, line_id: usize) -> String;
+
+    /// Returns the assembly file and zero-based line for a source identifier.
+    fn source_location(&self, line_id: usize) -> (PathBuf, usize);
+
+    /// ISA-specific control-flow and calling-convention adjustment before liveness propagation.
+    fn adjust_analysis(&self, _analysis: &mut ProgramAnalysis<'_>) {}
+
+    /// Checks that the optimizer's text can be assembled for the target architecture.
+    fn validate_rewrite(&self, _rewrite: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reads every linked executable instruction, including pulled-in library code.
+    fn read_elf(&self, elf_file: &PathBuf, isa: &ISA) -> Vec<DecodedInstruction>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteGrouping {
+    BasicBlocks,
+    Instructions(usize),
 }
 
 /// Compiles and rewrites a program for a given ISA modification, outputting the final ELF file.
@@ -89,6 +116,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
     candidate: ISACandidate,
     isa: &'a ISA,
     mut rewrite_util: T,
+    grouping: RewriteGrouping,
 ) -> PathBuf {
     let library_files = rewrite_util.library_files();
     let assembly_path = rewrite_util.compile_program_to_asm(build_script);
@@ -96,15 +124,26 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
     rewrite_util.asm_preproc(&assembly_path, &library_files);
 
     let mut elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
-    let mut program = rewrite_util.read_elf(&elf_file_prerewrite);
+    let mut program = rewrite_util.read_elf(&elf_file_prerewrite, isa);
 
+    let mut seen_scratch_programs = HashSet::new();
     // Scratch replacements can be recursive, potentially, so we want to keep running until there
     // are no longer any relevant scratch replacements.
     loop {
+        let signature = program
+            .iter()
+            .map(|instruction| instruction.bits.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            seen_scratch_programs.insert(signature),
+            "scratch replacements did not make progress near ELF address {:?}",
+            program.first().map(|instruction| instruction.mem_addr)
+        );
         // Scratch replacements can expand to assembly which itself needs a scratch replacement, so
         // keep assembling and decoding until the current program has no scratchable instructions.
         let mut scratch_analysis =
             ProgramAnalysis::from_program_split_every_instruction(program.clone(), isa);
+        rewrite_util.adjust_analysis(&mut scratch_analysis);
         scratch_analysis.compute_liveliness();
 
         let mut replacements = Vec::new();
@@ -147,17 +186,34 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         // next decode pass.
         rewrite_util.asm_preproc(&assembly_path, &library_files);
         elf_file_prerewrite = rewrite_util.assemble_and_link(&assembly_path, &library_files);
-        program = rewrite_util.read_elf(&elf_file_prerewrite);
+        program = rewrite_util.read_elf(&elf_file_prerewrite, isa);
     }
 
-    let mut program_analysis = ProgramAnalysis::from_program(program, isa);
+    // Linked functions and archive members may be adjacent in address space but reside in
+    // different source files. Never submit or replace a span across that boundary.
+    let mut source_boundaries = HashSet::new();
+    for index in 1..program.len() {
+        let previous = rewrite_util.source_location(program[index - 1].assembly_line);
+        let current = rewrite_util.source_location(program[index].assembly_line);
+        if previous.0 != current.0
+            || previous.1 >= current.1
+            || program[index - 1].mem_addr + program[index - 1].bits.len().div_ceil(8)
+                != program[index].mem_addr
+        {
+            source_boundaries.insert(index);
+        }
+    }
+    let mut program_analysis = match grouping {
+        RewriteGrouping::BasicBlocks => {
+            ProgramAnalysis::from_program_with_extra_boundaries(program, isa, source_boundaries)
+        }
+        RewriteGrouping::Instructions(max_len) => {
+            ProgramAnalysis::from_program_in_windows(program, isa, max_len, source_boundaries)
+        }
+    };
+    rewrite_util.adjust_analysis(&mut program_analysis);
     program_analysis.compute_liveliness();
-
-    let assembly_lines = fs::read_to_string(&assembly_path)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .lines()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let mut block_replacements = Vec::new();
 
     for block in program_analysis.program {
         // Static instructions may not be included in GreenThumb block rewrites. Unsupported
@@ -175,7 +231,12 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
                 block
                     .instructions
                     .iter()
-                    .all(|instr| candidate.supports_instruction(instr))
+                    .all(|instr| candidate.supports_instruction(instr)),
+                "unsupported immutable instruction {} / {} at {:#x}, source {:?}",
+                block.instructions[0].name,
+                block.instructions[0].form.name,
+                block.instructions[0].mem_addr,
+                rewrite_util.source_location(block.instructions[0].assembly_line)
             );
 
             continue;
@@ -204,7 +265,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         let block_asm = block
             .instructions
             .iter()
-            .map(|instr| assembly_lines[instr.assembly_line].as_str())
+            .map(|instr| rewrite_util.source_line(instr.assembly_line))
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -215,7 +276,6 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         let restrictions = GreenthumbRestrictionSet::from_candidate(
             isa,
             &candidate,
-            // TODO: set these options
             &GreenthumbRestrictionOptions {
                 exclude_branches: true,
                 ..Default::default()
@@ -223,17 +283,52 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil>(
         );
         fs::write(&restrict, restrictions.to_racket_default_deny())
             .unwrap_or_else(|err| panic!("failed to write restriction file {restrict:?}: {err}"));
-
-        let rewrite_path = run_greenthumb(isa, &input_s, &restrict, &output_dir);
+        let search_size = block
+            .instructions
+            .len()
+            .saturating_mul(2)
+            .clamp(2, GREENTHUMB_CANDIDATE_SIZE);
+        let origin = rewrite_util.source_location(block.instructions[0].assembly_line);
+        let rewrite_path =
+            run_greenthumb(isa, &input_s, &restrict, &output_dir, search_size, &origin);
         let rewrite = fs::read_to_string(&rewrite_path)
             .unwrap_or_else(|err| panic!("failed to read rewrite {rewrite_path:?}: {err}"));
+        rewrite_util
+            .validate_rewrite(&rewrite)
+            .unwrap_or_else(|reason| {
+                panic!(
+                    "GreenThumb rewrite at {}:{} cannot assemble for the target: {reason}",
+                    origin.0.display(),
+                    origin.1 + 1
+                )
+            });
 
+        block_replacements.push((block, rewrite));
+    }
+
+    block_replacements.sort_by(|(left, _), (right, _)| {
+        let left = rewrite_util.source_location(left.instructions[0].assembly_line);
+        let right = rewrite_util.source_location(right.instructions[0].assembly_line);
+        left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1))
+    });
+    for (block, rewrite) in block_replacements {
         rewrite_util.replace_assembly(&block, rewrite, &assembly_path);
     }
 
     rewrite_util.assembly_postprocess(&assembly_path);
-
-    rewrite_util.assemble_and_link(&assembly_path, &library_files)
+    rewrite_util.asm_preproc(&assembly_path, &library_files);
+    let final_elf = rewrite_util.assemble_and_link(&assembly_path, &library_files);
+    for instruction in rewrite_util.read_elf(&final_elf, isa) {
+        assert!(
+            candidate.supports_instruction(&instruction),
+            "final ELF contains excluded instruction {} / {} at {:#x}, source {:?}",
+            instruction.name,
+            instruction.form.name,
+            instruction.mem_addr,
+            rewrite_util.source_location(instruction.assembly_line)
+        );
+    }
+    final_elf
 }
 
 pub fn run_greenthumb(
@@ -241,7 +336,14 @@ pub fn run_greenthumb(
     input_s: &PathBuf,
     restrict: &PathBuf,
     output_dir: &PathBuf,
+    search_size: usize,
+    origin: &(PathBuf, usize),
 ) -> PathBuf {
+    if output_dir.exists() {
+        fs::remove_dir_all(output_dir).unwrap_or_else(|err| {
+            panic!("failed to clear prior GreenThumb output dir {output_dir:?}: {err}")
+        });
+    }
     fs::create_dir_all(output_dir).unwrap_or_else(|err| {
         panic!("failed to create GreenThumb output dir {output_dir:?}: {err}")
     });
@@ -255,6 +357,18 @@ pub fn run_greenthumb(
     let output_dir = output_dir.canonicalize().unwrap_or_else(|err| {
         panic!("failed to resolve GreenThumb output dir {output_dir:?}: {err}")
     });
+
+    // GreenThumb stat% derives its metadata directory by splitting a path on "/";
+    // an absolute path loses the root component. Supply a path relative to our cwd.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut greenthumb_output = PathBuf::new();
+    for _ in manifest_dir
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+    {
+        greenthumb_output.push("..");
+    }
+    greenthumb_output.push(output_dir.strip_prefix("/").expect("absolute output dir"));
 
     let stack_direction = match isa.sp.direction {
         StackDirection::Upwards => "upwards",
@@ -274,9 +388,9 @@ pub fn run_greenthumb(
         .arg("-t")
         .arg(GREENTHUMB_TIMEOUT_SECONDS.to_string())
         .arg("-n")
-        .arg(GREENTHUMB_CANDIDATE_SIZE.to_string())
+        .arg(search_size.to_string())
         .arg("-d")
-        .arg(&output_dir)
+        .arg(&greenthumb_output)
         .arg("--restrict")
         .arg(&restrict)
         .arg("--stack-pointer-reg")
@@ -297,7 +411,9 @@ pub fn run_greenthumb(
 
     if !output.status.success() {
         panic!(
-            "GreenThumb optimizer failed with status {}\nstdout:\n{}\nstderr:\n{}",
+            "GreenThumb optimizer failed for {}:{} with status {}\nstdout:\n{}\nstderr:\n{}",
+            origin.0.display(),
+            origin.1 + 1,
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -307,7 +423,9 @@ pub fn run_greenthumb(
     let best_s = output_dir.join("best.s");
     if !best_s.exists() {
         panic!(
-            "GreenThumb optimizer completed but did not produce {best_s:?}\nstdout:\n{}\nstderr:\n{}",
+            "GreenThumb optimizer completed for {}:{} but did not produce {best_s:?}\nstdout:\n{}\nstderr:\n{}",
+            origin.0.display(),
+            origin.1 + 1,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -318,14 +436,24 @@ pub fn run_greenthumb(
     // `update-best-correct`, which is the point where the search has identified a correct candidate.
     // For program rewriting we require that stronger signal; replacing assembly with fallback output
     // would silently leave an invalid block in place under the restricted ISA.
-    let best_info = output_dir.join("best.info");
-    let best_info_contents = fs::read_to_string(&best_info).unwrap_or_else(|err| {
-        panic!(
-            "GreenThumb optimizer produced {best_s:?}, but no rewrite was identified at {best_info:?}: {err}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
+    let proof_files: Vec<_> = fs::read_dir(&output_dir)
+        .unwrap_or_else(|err| panic!("failed to list GreenThumb output {output_dir:?}: {err}"))
+        .map(|entry| entry.expect("GreenThumb output entry").path())
+        .filter(|path| path.is_dir())
+        .map(|path| path.join("best.info"))
+        .filter(|path| path.is_file())
+        .collect();
+    assert!(
+        !proof_files.is_empty(),
+        "GreenThumb produced {best_s:?} for {}:{}, but no worker wrote best.info; no proven rewrite was found\nstdout:\n{}\nstderr:\n{}",
+        origin.0.display(),
+        origin.1 + 1,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let best_info = &proof_files[0];
+    let best_info_contents = fs::read_to_string(best_info)
+        .unwrap_or_else(|err| panic!("failed to read GreenThumb proof {best_info:?}: {err}"));
 
     let mut lines = best_info_contents.lines();
     let cost = lines.next().and_then(|line| line.parse::<u64>().ok());

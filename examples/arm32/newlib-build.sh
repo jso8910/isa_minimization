@@ -78,6 +78,7 @@ CFLAGS_FOR_TARGET="$TARGET_CFLAGS" \
     --target=arm-none-eabi \
     --prefix="$INSTALL" \
     --with-newlib \
+    --disable-newlib-supplied-syscalls \
     --disable-multilib \
     --disable-nls
 

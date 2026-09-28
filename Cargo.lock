@@ -607,6 +607,8 @@ dependencies = [
  "rayon",
  "regex",
  "rhai",
+ "serde",
+ "serde_json",
  "thiserror",
  "z3",
 ]

@@ -58,6 +58,16 @@ pub struct BasicBlock {
 
 impl<'a> ProgramAnalysis<'a> {
     pub fn from_program(program: Vec<DecodedInstruction>, isa: &'a ISA) -> Self {
+        Self::from_program_with_extra_boundaries(program, isa, HashSet::new())
+    }
+
+    /// Keeps the ordinary control-flow boundaries and adds boundaries required by the rewrite
+    /// source layout (for example, a change of assembly file).
+    pub fn from_program_with_extra_boundaries(
+        program: Vec<DecodedInstruction>,
+        isa: &'a ISA,
+        extra_boundaries: HashSet<usize>,
+    ) -> Self {
         // Indices of every instruction which starts a new basic block.
         // We need to also put a basic block boundary at the end of the program, so when we pair up
         // the basic block boundaries, the last basic block goes to the end of the program.
@@ -114,7 +124,31 @@ impl<'a> ProgramAnalysis<'a> {
             }
         }
 
+        assert!(extra_boundaries.iter().all(|index| *index <= program.len()));
+        basic_block_boundaries.extend(extra_boundaries);
         Self::from_program_with_boundaries(program, isa, basic_block_boundaries)
+    }
+
+    /// Partitions each ordinary basic block into nonoverlapping groups of at most `max_len`.
+    /// Extra boundaries prevent a group from spanning two assembly source files.
+    pub fn from_program_in_windows(
+        program: Vec<DecodedInstruction>,
+        isa: &'a ISA,
+        max_len: usize,
+        mut extra_boundaries: HashSet<usize>,
+    ) -> Self {
+        assert!(max_len > 0, "rewrite instruction count must be positive");
+        let base = Self::from_program_with_extra_boundaries(
+            program.clone(),
+            isa,
+            extra_boundaries.clone(),
+        );
+        for block in &base.program {
+            for offset in (max_len..block.instructions.len()).step_by(max_len) {
+                extra_boundaries.insert(block.start_instruction_idx + offset);
+            }
+        }
+        Self::from_program_with_extra_boundaries(program, isa, extra_boundaries)
     }
 
     pub fn from_program_split_every_instruction(
