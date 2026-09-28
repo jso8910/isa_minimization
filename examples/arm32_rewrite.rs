@@ -144,6 +144,9 @@ fn main() {
             .validate()
             .unwrap_or_else(|err| panic!("{err}"));
     }
+    if measure_cycles {
+        eprintln!("Cycle profiling enabled; Verilog runs follow the rewrite.");
+    }
     let newlib_source = repo.join("examples/arm32/newlib");
     assert_ne!(
         workdir.join("newlib"),

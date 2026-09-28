@@ -88,9 +88,20 @@ impl CycleConfig {
             params.replace("`define AWIDTH 8", "`define AWIDTH 32"),
         )
         .map_err(|err| format!("write full-address params.vh: {err}"))?;
+        eprintln!("Cycle profiling: compiling Verilog harness with Verilator...");
         self.compile(&sim_dir)?;
+        eprintln!("Cycle profiling: running original ELF...");
         let baseline = self.run_elf(baseline_elf, &sim_dir, "baseline")?;
+        eprintln!(
+            "Cycle profiling: original ELF completed in {} cycles",
+            baseline.0
+        );
+        eprintln!("Cycle profiling: running rewritten ELF...");
         let rewritten = self.run_elf(final_elf, &sim_dir, "rewritten")?;
+        eprintln!(
+            "Cycle profiling: rewritten ELF completed in {} cycles",
+            rewritten.0
+        );
         if baseline.1 != rewritten.1 {
             return Err(format!(
                 "cycle simulations returned different r0 values: baseline {:#010x}, rewritten {:#010x}",

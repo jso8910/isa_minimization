@@ -1,6 +1,7 @@
 # ARM32 cycle measurement
 
 Add `--measure-cycles` to `arm32_rewrite` to run the original and rewritten linked ELFs on the same single-cycle Verilog RTL core. The command prints both cycle counts, their difference, and the final ELF path. It saves the original ELF as `WORKDIR/out/main.baseline.elf` and the simulator inputs under `WORKDIR/cycle-sim/`.
+Progress messages indicate when Verilator compiles the harness and when each ELF runs and finishes.
 
 ```sh
 CPATH=/home/jason/Research/cores/riscv/third_party/embench-iot/support \
