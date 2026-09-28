@@ -1,10 +1,13 @@
 #[path = "arm32/isa.rs"]
 mod arm32;
+#[path = "arm32/rewrite_util.rs"]
+mod rewrite_util;
 
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
     path::PathBuf,
+    process::Command,
 };
 
 use isa_minimization::{
@@ -12,6 +15,7 @@ use isa_minimization::{
     candidate_io::{read_candidate, write_candidate},
     isa_optimization::IsaOptimizationManager,
     isa_specification::{DecodedInstruction, FieldUses, ISA, StackDirection, StackPointer},
+    program_rewrite::ProgramRewriteUtil,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -19,7 +23,9 @@ fn usage() -> ! {
     eprintln!(
         "Usage: cargo run --example arm32_optimize -- <program.bin> --output <candidate.json> \
          [--generations N] [--population N] [--elite N] [--seed N] \
-         [--netlist FILE] [--stdcell FILE]"
+         [--netlist FILE] [--stdcell FILE]\n       \
+         cargo run --example arm32_optimize -- --source <program.c> --workdir <directory> \
+         --output <candidate.json> [same options]"
     );
     eprintln!("program.bin is text with one 32-bit binary instruction per line");
     std::process::exit(2)
@@ -39,6 +45,8 @@ fn positive_usize(value: Option<&String>) -> usize {
 fn main() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut program = None;
+    let mut source = None;
+    let mut workdir = None;
     let mut output = None;
     let mut generations = 10_000;
     let mut population = 50;
@@ -50,6 +58,14 @@ fn main() {
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--source" => {
+                index += 1;
+                source = Some(PathBuf::from(args.get(index).unwrap_or_else(|| usage())));
+            }
+            "--workdir" => {
+                index += 1;
+                workdir = Some(PathBuf::from(args.get(index).unwrap_or_else(|| usage())));
+            }
             "--output" => {
                 index += 1;
                 output = Some(PathBuf::from(args.get(index).unwrap_or_else(|| usage())));
@@ -93,7 +109,6 @@ fn main() {
     if population < 3 || elite > population {
         usage();
     }
-    let program = program.unwrap_or_else(|| usage());
     let output = output.unwrap_or_else(|| usage());
     let isa = ISA {
         registers: arm32::registers(),
@@ -105,11 +120,36 @@ fn main() {
         },
         pc: arm32::gpr(15),
     };
-    let decoded_program = DecodedInstruction::decode_program(
-        program.to_str().expect("program path must be UTF-8"),
-        &isa,
-    )
-    .unwrap_or_else(|err| panic!("read {}: {err}", program.display()));
+    let decoded_program = match (program, source, workdir) {
+        (Some(program), None, None) => DecodedInstruction::decode_program(
+            program.to_str().expect("program path must be UTF-8"),
+            &isa,
+        )
+        .unwrap_or_else(|err| panic!("read {}: {err}", program.display())),
+        (None, Some(source), Some(workdir)) => {
+            fs::create_dir_all(&workdir)
+                .unwrap_or_else(|err| panic!("create {}: {err}", workdir.display()));
+            let workdir = workdir
+                .canonicalize()
+                .expect("resolve optimization workdir");
+            let source = source.canonicalize().expect("resolve C source");
+            let newlib_source = repo.join("examples/arm32/newlib");
+            assert_ne!(
+                workdir.join("newlib"),
+                newlib_source,
+                "optimization workdir must not be the repository's ARM32 example directory"
+            );
+            let mut util = rewrite_util::Arm32Rewrite::new(newlib_source, &workdir);
+            let mut build_script = Command::new(repo.join("examples/arm32/compile-program.sh"));
+            build_script.arg(source);
+            let library_files = util.library_files();
+            let assembly = util.compile_program_to_asm(build_script);
+            util.asm_preproc(&assembly, &library_files);
+            let elf = util.assemble_and_link(&assembly, &library_files);
+            util.read_elf(&elf, &isa)
+        }
+        _ => usage(),
+    };
     assert!(!decoded_program.is_empty(), "program input is empty");
     let mandatory_forms = HashMap::from([
         ("load_ops".to_string(), HashSet::new()),

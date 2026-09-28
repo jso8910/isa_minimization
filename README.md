@@ -136,8 +136,10 @@ candidate. It does not prove semantic equivalence of the entire linked program.
 
 The optimizer command uses the ARM32 configuration in
 `tests/arm32_isa_optimization.rs` and writes its best candidate as JSON that
-`arm32_rewrite` can read. Its input is a text file with one 32-bit binary
-instruction per line, as in `examples/matdet_stdlib.bin`.
+`arm32_rewrite` can read. It accepts either a text file with one 32-bit
+binary instruction per line, as in `examples/matdet_stdlib.bin`, or a C source.
+For C input it compiles and links the source with newlib in the specified
+workdir and optimizes the decoded linked instructions before any rewrite.
 
 ```sh
 cargo run --example arm32_optimize -- examples/matdet_stdlib.bin \
@@ -165,12 +167,16 @@ int main(void) {
     return !verify_benchmark(result);
 }
 EOF2
-cargo run --example arm32_rewrite -- --emit-max-candidate /tmp/arm32-max.json
+CPATH="$EMBENCH/support" cargo run --example arm32_optimize -- \
+  --source /tmp/embench-matmult.c --workdir /tmp/embench-matmult-work \
+  --output /tmp/embench-matmult-candidate.json \
+  --generations 1 --population 3 --elite 1
 CPATH="$EMBENCH/support" cargo run --example arm32_rewrite -- \
-  /tmp/embench-matmult.c --candidate /tmp/arm32-max.json \
-  --workdir /tmp/embench-matmult-rewrite --rewrite-instructions 4
+  /tmp/embench-matmult.c --candidate /tmp/embench-matmult-candidate.json \
+  --workdir /tmp/embench-matmult-work --rewrite-instructions 4
 ```
 
-The command prints the resulting ELF path. The maximal candidate exercises
-compilation, linking, and final instruction decoding. An optimized candidate
-may require scratch or GreenThumb rewrites and must pass their checks.
+The first command writes the candidate before the second starts rewriting.
+This one-generation run is a quick example; increase `--generations` and
+`--population` for a longer search. The rewrite command prints the resulting
+ELF path and checks it against the candidate.
