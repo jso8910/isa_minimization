@@ -111,6 +111,28 @@ impl ScratchReplacementProcessor {
         }
 
         if accumulate {
+            // A distinct destination can hold the product until the accumulator is added.
+            // This form needs no free register, which matters in register-dense code.
+            if rd != rn && rd != rm && rd != rs {
+                let mut program = ScratchProgram::new();
+                let mut bindings = Bindings::new();
+                bindings.insert("rd", reg_name(rd));
+                bindings.insert("rn", reg_name(rn));
+                bindings.insert("rm", reg_name(rm));
+                bindings.insert("rs", reg_name(rs));
+                bindings.insert("mul", "mul");
+                program.append_rendered(self.catalog.render(
+                    "mul/mla_via_mul_add_inplace_preserve_nzcv.s.tmpl",
+                    &bindings,
+                )?)?;
+                if set_flags && flags_live {
+                    self.append_mul32_flag_suffix(&mut program, rd)?;
+                }
+                if let Some(rendered) = program.finish(scratchable_regs, &forbidden) {
+                    return Some(rendered);
+                }
+            }
+
             let alternatives = if flags_live {
                 vec![TemplateAlternative {
                     path: "mul/mla_via_mul_add_preserve_nzcv.s.tmpl",

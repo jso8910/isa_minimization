@@ -699,6 +699,34 @@ fn scratch_replacement_lowers_ldm_to_scalar_loads_with_writeback() {
 }
 
 #[test]
+fn scratch_replacement_rewrites_mla_without_free_registers() {
+    let temp_root = temp_dir("arm32-scratch-mla-inplace");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "multiply_ops_mul",
+        "base",
+        &[
+            ("cond", 14, 4),
+            ("do_mul_accum", 1, 1),
+            ("set_flags", 0, 1),
+            ("rd_addr", 6, 4),
+            ("rn_addr", 8, 4),
+            ("rs_addr", 10, 4),
+            ("rm_addr", 1, 4),
+        ],
+    );
+
+    let assembly = rewrite
+        .scratch_replacement(
+            &instruction,
+            &empty_candidate(),
+            &scratchable_regs([], false),
+        )
+        .expect("MLA should use its distinct destination without a temporary");
+    assert_eq!(assembly, "mul r6, r1, r10\nadd r6, r6, r8");
+}
+
+#[test]
 fn scratch_replacement_mul_matrix_covers_flags_predicates_and_budgets() {
     let temp_root = temp_dir("arm32-scratch-mul-matrix");
     let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
