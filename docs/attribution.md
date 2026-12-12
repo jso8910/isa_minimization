@@ -1,0 +1,288 @@
+# Sources and attribution
+
+## Code and data used directly
+
+- Jason Rosenzweig, [TAILOR](https://github.com/jso8910/isa_minimization), local branch `prototype/rewrite-integration` at `c20425a5fa94536d9e762ad15731ce02f46ab860`, including the changes saved in local snapshot `218760d548b2255ee9e14cb131d0d008031039fe` on 12 December 2026. The branch keeps the Rust ISA, effects, solver, assembly utilities, register templates, liveness and fixtures. It replaces the search and proof subprocesses, removes the GreenThumb submodule and adds a separate linked-image path. No root license was found. Preserve upstream notices.
+- Jason proposed application-specific genetic search, arbitrary field restrictions, symbolic gate removal, profiling, program rewriting with a programmable subset, and scheduling searches from similar past cases. He selected ARM, Rust, Embench, newlib and STOKE.
+- OpenAI Codex, local isaopt workspace, 12 December 2026. Direct ports include `src/bdd.rs`, ARM lowering, interpreter, liveness, ELF handling, `isa/`, runtime startup, board, linker script, rules, predicate, GA, estimator, netlist and verification code in `src/bin/tailor/`. Here they share the TAILOR solver, consume both policy formats, support cache feedback, flag guards, gate simulation and capped selection. The frozen arraysum fixture was produced by TAILOR's ARM optimizer from `examples/arraysum.bin` and previously saved as `scripts/comparison/arraysum-worktree.json` in isaopt. The SHA restriction reproduces isaopt's bit-6 experiment. No separate license was supplied.
+- Codex wrote the new Rust walk, ARM binding, field compiler, persistent database, adapters, tests, scripts and documentation for this branch. No GreenThumb or STOKE implementation code or learned replacements were imported.
+- Advanced RISC Machines Ltd, [ARM7TDMI Data Sheet, ARM DDI 0029E](../../ARM7TDMI-Manual-1995.pdf), August 1995, copyright 1995 ARM. Chapters 3–4 inform the ARM programmer's model, encodings, operands, shifts, flags, branches and memory behavior in `isa/arm.json` and the ARM Rust modules. The supplied copy carries the publisher's notice.
+- The designer supplied [arm32_core_syn.v](../examples/arm32_core_syn.v). The header identifies Cadence Genus 18.14-s037_1 as the synthesis tool. It does not name the RTL author or provide a license. Generated commented cores, synthesis outputs and proof miters derive from this netlist. Ownership and redistribution terms are unspecified here.
+- Nangate Inc., [Nangate Open Cell Library, typical corner](../examples/NangateOpenCellLibrary_typical.lib), revision 1.0, 10 February 2011, copyright 2004–2011. The gate model and area estimates use the file's Boolean functions and cell areas. ABC uses the same library. Its header refers to a separate license agreement.
+
+- Jason Rosenzweig, [arm32_single_cycle cf97b016](https://github.com/jso8910/arm32_single_cycle/tree/cf97b016cbd29c2e504b18aca382324c587b2378). Its README credits [TaylorEssien/forecast](https://github.com/TaylorEssien/forecast) for module interfaces. No root RTL license found. `runtime/cycle_tb.v` adapts TAILOR's cycle harness to the linked memory map and UART, checks globals/heap and uses the original register file. `runtime/model.sh` adjusts address width in the build directory and generates cell models from Liberty.
+- The optional assembly path uses [Cygwin/newlib c2ccfae9](https://github.com/cygwin/cygwin/tree/c2ccfae99752ce1f52806efd1b06bbb2cc60b849) with the designer's local `libgloss/arm/crt0.S` edit for NO_MODE_STACK_INIT. The existing patch captures that change. See COPYING.NEWLIB and COPYING.LIBGLOSS. The precise build provenance of the copied assembly cache is unknown. The default GCC path links the installed newlib.
+
+## STOKE and local changes
+
+- Eric Schkufza, Rahul Sharma and Alex Aiken, [Stochastic Superoptimization](https://theory.stanford.edu/~aiken/publications/papers/asplos13.pdf), ASPLOS 2013, © ACM. Sections 3.2 and 4.1–4.6 inform `src/stoke.rs` and `src/arm32/stoke_arm.rs`. These use the four proposal types, symmetric Metropolis–Hastings, two phases, live bit error, wrong-register credit, symbolic validation and counterexamples. Local adaptations include two slots, a policy-filtered finite ARM vocabulary, disjoint mutation buckets, 12 initial tests, fixed inverse temperature 0.5, fetched instruction cost, a 250 ms proof limit and fail-closed timeouts.
+- `src/bin/tailor/database.rs` uses a local legal-word signature, nearest attempts, a prior, exploration, and measured gain per search time. Background precedents follow. No Bayesian model, collaborative filtering library, oriented distance or alternative synthesis score is used.
+
+| Authors and source | Background | Notice |
+|---|---|---|
+| Sorav Bansal and Alex Aiken, [Automatic Generation of Peephole Superoptimizers](https://theory.stanford.edu/~aiken/publications/papers/asplos06.pdf), ASPLOS 2006, §3.2 | Indexing candidate equivalences by execution fingerprints | © 2006 ACM |
+| Stefano Cereda, Gianluca Palermo, Paolo Cremonesi and Stefano Doni, [A Collaborative Filtering Approach for the Automatic Tuning of Compiler Optimisations](https://arxiv.org/abs/2005.04092v2), LCTES 2020, [DOI](https://doi.org/10.1145/3372799.3394361) | Comparing responses to shared optimizations, Eq. 5 | © 2020 owner/authors, ACM publication rights |
+| Jasper Snoek, Hugo Larochelle and Ryan P. Adams, [Practical Bayesian Optimization of Machine Learning Algorithms](https://proceedings.neurips.cc/paper_files/paper/2012/file/05311655a15b75fab86956663e1819cd-Paper.pdf), NIPS 2012, §3.2 | Precedent for ranking by expected improvement per second | No reuse license verified |
+
+- Haoran “Allen” Jin and Jirong Yang (equal contributors), Barry Lyu, Ruijie “Jerry” Gao and Nathan Bleier, University of Michigan. [æSIP: µArch-aware ASIP-ISA Co-Design via Program Synthesis, Equality Saturation, and External Don’t Cares](https://jerrygao.me/assets/papers/aesip.pdf), ISCA 2026, pp. 1512–1528, [DOI 10.1109/ISCA66397.2026.00112](https://doi.org/10.1109/ISCA66397.2026.00112). © 2026 IEEE. Designer-supplied link, reviewed 12 December 2026. PDF SHA-256 `46940806e0f18b5879b657f053ec535e0c36cab83ec4136682d126c4425e002c`. No artifact, implementation, figures or rewrite library were imported or executed. The runtime cap in `main.rs` is a local adaptation of latency-constrained selection. No global ILP or equality saturation is used.
+
+## Technical references
+
+These are credits for the methods and standards used. Some were located retrospectively to document the underlying ideas. They do not imply the authors supplied project code or endorsed these implementation choices.
+
+| Method used here | Reference |
+|---|---|
+| Reduced ordered decision diagrams, unique tables and Boolean apply in `bdd.rs` | R. E. Bryant, [Graph-Based Algorithms for Boolean Function Manipulation](https://doi.org/10.1109/TC.1986.1676819), 1986 |
+| Symbolic simulation with conservative sets of values in `hardware.rs` | R. E. Bryant and C.-J. H. Seger, [Digital Circuit Verification using Partially-Ordered State Models](https://www.cs.cmu.edu/~bryant/pubdir/ismvl94.pdf), 1994 |
+| Ordered propagation of observability and compatible changes | R. K. Brayton, [Compatible Observability Don’t Cares Revisited](https://www.cecs.uci.edu/~papers/compendium94-03/papers/2001/iccad01/pdffiles/10a_3.pdf), 2001, including discussion of Savoj's earlier work |
+| SAT comparison of combinational logic between state boundaries in `proof.rs` | E. I. Goldberg, M. R. Prasad and R. K. Brayton, [Using SAT for Combinational Equivalence Checking](https://doi.org/10.1109/DATE.2001.915010), 2001 |
+| Pareto ranking, crowding and elitist selection in `search.rs` | K. Deb, A. Pratap, S. Agarwal and T. Meyarivan, [NSGA-II](https://doi.org/10.1109/4235.996017), 2002 |
+| Pseudorandom shifts and XORs in the search and tests | G. Marsaglia, [Xorshift RNGs](https://www.jstatsoft.org/article/view/v008i14), 2003 |
+| Backward dataflow and fixed-point liveness in `flow.rs` | G. A. Kildall, [A Unified Approach to Global Program Optimization](https://doi.org/10.1145/512927.512945), 1973 |
+| Bounded instruction enumeration and solver-based validation in `superopt.rs`, `rewrite.rs` and `tests/rules.smt2` | H. Massalin, [Superoptimizer](https://doi.org/10.1145/36205.36194), 1987, and R. Joshi, G. Nelson and K. H. Randall, [Denali](https://people.csail.mit.edu/randall/papers/abstracts/denali.html), 2002 |
+| Address-preserving redirection to out-of-line code in `rewrite.rs` | Related binary rewriting work by G. J. Duck, X. Gao and A. Roychoudhury, [Binary Rewriting without Control Flow Recovery](https://doi.org/10.1145/3385412.3385972), 2020. This project uses ARM branches and ELF mapping symbols |
+| ELF segments, mapping symbols, calling convention and ABI | [System V ELF specification](https://gabi.xinuos.com/), Arm's [AAELF32](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst) and [AAPCS32](https://github.com/ARM-software/abi-aa/blob/main/aapcs32/aapcs32.rst). The private spill region is a project-specific board assumption |
+| Fixed-width arithmetic, shifts, carry, signed product correction and minimum-cost shift splitting | ARM DDI 0029E §4, standard binary long multiplication, two's-complement identities and dynamic programming. The specific Rust sequences and recurrences, including register-only constant construction and XOR via Boolean identities, were written for this project |
+
+## Embench programs and harness
+
+The tests compile an unmodified local checkout of [Embench-IoT at 09c2ed8c](https://github.com/embench/embench-iot/tree/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70). See its [authors](https://github.com/embench/embench-iot/blob/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70/AUTHORS), [COPYING](https://github.com/embench/embench-iot/blob/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70/COPYING), [support files](https://github.com/embench/embench-iot/tree/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70/support) and [per-benchmark source notices](https://github.com/embench/embench-iot/tree/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70/src). ELFs and disassemblies contain compiled benchmark and library code. The suite's verification functions produced the pass/fail results. The area, timing and instruction measurements in this project were made locally.
+
+The harness uses `main.c`, `beebsc.c` and headers from Embench and its Bristol/Embecosm Embedded Benchmark Suite (BEEBS) predecessor. Credits include Embecosm Ltd, University of Bristol, James Pallister and Jeremy Bennett. The suite README credits D. Patterson, J. Bennett, P. Dabbelt, C. Garlati, G. S. Madhusudan and T. Mudge for its rationale. Most of the following source files carry GPL-3.0-or-later notices. Individual source headers record additional terms and earlier versions.
+
+| Program | Additional credits recorded upstream |
+|---|---|
+| aha-mont64 | Hacker's Delight, Montgomery multiplication and Knuth's Algorithm M |
+| crc32 | Snippets and Gary S. Brown |
+| depthconv | TensorFlow Authors, 2024, Apache-2.0. Embench converted the depthwise kernel and test to C |
+| edn, matmult-int | Mälardalen WCET collection, Björn Lisper acknowledged in the headers |
+| huffbench | Scott Robert Ladd, Coyote Gulch |
+| md5sum | [Creationix](https://gist.github.com/creationix/4710780), adapted by Julian Kunkel, MIT |
+| nettle-aes, nettle-sha256 | Nettle, Niels Möller, Rafael R. Sevilla (AES), Graham Markall and Embecosm |
+| nsichneu, statemate | C-LAB, Paderborn, Sea2CHaRy and STARC-generated benchmarks |
+| picojpeg | Rich Geldreich, picojpeg v1.1 |
+| qrduino | [tz1/qrduino](https://github.com/tz1/qrduino) |
+| sglib-combined | Marian Vittek, SGLIB 1.0.3, with its own notice in `sglib.h` |
+| slre | Sergey Lyubka and Cesanta Software Ltd |
+| tarfind | Julian Kunkel, MIT |
+| ud | SNU-RT and MDH WCET collections, S.-S. Lim, Turbo C Programming for Engineering |
+| wikisort | [BonzaiThePenguin/WikiSort](https://github.com/BonzaiThePenguin/WikiSort) |
+| xgboost | Zachary Susskind and Konrad Moron |
+
+## Application-specific attribution
+
+Each C build writes `application.map`. The archive member list shows which newlib and GCC runtime object files the linker selected, together with the symbols that caused their inclusion. Consult the section map for discarded code. Both the original and the address-preserving rewritten ELF derive from these inputs. Future application sources and their notices are separate inputs. The benchmark authors for the documented runs are listed above.
+
+## External tools and linked libraries
+
+- The Rust Project's [Rust compiler, standard library](https://github.com/rust-lang/rust) and [Cargo](https://github.com/rust-lang/cargo) 1.95.0 build the tool. Rustfmt checks formatting. See the Rust Project contributors’ [Apache-2.0 and MIT notices](https://github.com/rust-lang/rust/blob/master/COPYRIGHT).
+- [GNU GCC](https://gcc.gnu.org/) 16.2.0 and [GNU Binutils](https://www.gnu.org/software/binutils/) 2.47.20260726 compile, assemble, link and disassemble the test programs. Generated ELFs can include GCC's [libgcc runtime](https://gcc.gnu.org/onlinedocs/gccint/Libgcc.html) and [newlib](https://sourceware.org/newlib/) 4.6.0 libc and libm. See the [newlib system-call interface](https://sourceware.org/newlib/libc.html), [component notices](https://sourceware.org/newlib/COPYING.NEWLIB) and [GCC runtime exception](https://gcc.gnu.org/runtime-exception.html). The local C board routines implement the interfaces.
+- [Yosys](https://github.com/YosysHQ/yosys) 0.66, revision 86f2ddebc-dirty, Claire Xenia Wolf, YosysHQ and contributors ([ISC notice](https://github.com/YosysHQ/yosys/blob/main/COPYING)), handles Liberty import, Verilog, synthesis and SAT. Scripts use the [Yosys command reference](https://yosyshq.readthedocs.io/projects/yosys/en/latest/) and local help. [Berkeley ABC](https://people.eecs.berkeley.edu/~alanmi/abc/abc.htm) 1.01 performs mapping. See the [Regents of the University of California notice](https://github.com/berkeley-abc/abc/blob/master/copyright.txt). [Z3](https://github.com/Z3Prover/z3) 4.16.0 from Microsoft Research and contributors ([MIT notice](https://github.com/Z3Prover/z3/blob/master/LICENSE.txt)) checks [SMT-LIB bit vectors](https://smt-lib.org/theories-FixedSizeBitVectors.shtml).
+- [GNU coreutils](https://www.gnu.org/software/coreutils/) supplies `timeout`. The benchmark runner uses [GNU Bash](https://www.gnu.org/software/bash/). Development and validation also used [Git](https://git-scm.com/), [Poppler](https://poppler.freedesktop.org/)'s `pdftotext`, shell utilities, [Python](https://www.python.org/) for editing and aggregating measurements, and the original isaopt measurements. These utilities contribute no source files to the Rust binary.
+
+- [Verilator](https://verilator.org/) 5.054 by Wilson Snyder and contributors (LGPL-3.0 or Artistic-2.0) compiles the gate models. The assembly example uses [LLVM Clang](https://clang.llvm.org/) 23.1.7 (Apache-2.0 with LLVM exceptions). GNU Make, C++ and the host system libraries build the simulations.
+
+## Rust dependencies
+
+[Cargo.toml](../Cargo.toml) identifies direct dependencies. [Cargo.lock](../Cargo.lock) gives exact versions and checksums, including target-specific packages. The following notices come from the corresponding package manifests. Where no person is named, the repository or package identifies the contributor group. No package was modified.
+
+| Published package | Authors or project | License |
+|---|---|---|
+| [adler2 2.0.1](https://crates.io/crates/adler2/2.0.1) | Jonas Schievink, oyvindln | 0BSD OR MIT OR Apache-2.0 |
+| [ahash 0.8.12](https://crates.io/crates/ahash/0.8.12) | Tom Kaitchuck | MIT OR Apache-2.0 |
+| [aho-corasick 1.1.4](https://crates.io/crates/aho-corasick/1.1.4) | Andrew Gallant | Unlicense OR MIT |
+| [allocator-api2 0.2.21](https://crates.io/crates/allocator-api2/0.2.21) | Zakarum | MIT OR Apache-2.0 |
+| [anes 0.1.6](https://crates.io/crates/anes/0.1.6) | Robert Vojta | MIT OR Apache-2.0 |
+| [anstream 1.0.0](https://crates.io/crates/anstream/1.0.0) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [anstyle 1.0.14](https://crates.io/crates/anstyle/1.0.14) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [anstyle-parse 1.0.0](https://crates.io/crates/anstyle-parse/1.0.0) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [anstyle-query 1.1.5](https://crates.io/crates/anstyle-query/1.1.5) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [anstyle-wincon 3.0.12](https://crates.io/crates/anstyle-wincon/3.0.12) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [anyhow 1.0.104](https://crates.io/crates/anyhow/1.0.104) | David Tolnay | MIT OR Apache-2.0 |
+| [autocfg 1.5.1](https://crates.io/crates/autocfg/1.5.1) | Josh Stone | Apache-2.0 OR MIT |
+| [biodivine-lib-bdd 0.6.3](https://crates.io/crates/biodivine-lib-bdd/0.6.3) | Samuel Pastva | MIT |
+| [bitflags 2.13.0](https://crates.io/crates/bitflags/2.13.0) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [block-buffer 0.10.4](https://crates.io/crates/block-buffer/0.10.4) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [bumpalo 3.20.3](https://crates.io/crates/bumpalo/3.20.3) | Nick Fitzgerald | MIT OR Apache-2.0 |
+| [byteorder 1.5.0](https://crates.io/crates/byteorder/1.5.0) | Andrew Gallant | Unlicense OR MIT |
+| [cast 0.3.0](https://crates.io/crates/cast/0.3.0) | Jorge Aparicio | MIT OR Apache-2.0 |
+| [cfg-if 1.0.4](https://crates.io/crates/cfg-if/1.0.4) | Alex Crichton | MIT OR Apache-2.0 |
+| [chacha20 0.10.1](https://crates.io/crates/chacha20/0.10.1) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [ciborium 0.2.2](https://crates.io/crates/ciborium/0.2.2) | Nathaniel McCallum | Apache-2.0 |
+| [ciborium-io 0.2.2](https://crates.io/crates/ciborium-io/0.2.2) | Nathaniel McCallum | Apache-2.0 |
+| [ciborium-ll 0.2.2](https://crates.io/crates/ciborium-ll/0.2.2) | Nathaniel McCallum | Apache-2.0 |
+| [clap 4.6.7](https://crates.io/crates/clap/4.6.7) | clap-rs/clap contributors | MIT OR Apache-2.0 |
+| [clap_builder 4.6.7](https://crates.io/crates/clap_builder/4.6.7) | clap-rs/clap contributors | MIT OR Apache-2.0 |
+| [clap_derive 4.6.7](https://crates.io/crates/clap_derive/4.6.7) | clap-rs/clap contributors | MIT OR Apache-2.0 |
+| [clap_lex 1.1.0](https://crates.io/crates/clap_lex/1.1.0) | clap-rs/clap contributors | MIT OR Apache-2.0 |
+| [colorchoice 1.0.5](https://crates.io/crates/colorchoice/1.0.5) | rust-cli/anstyle.git contributors | MIT OR Apache-2.0 |
+| [colored 3.1.1](https://crates.io/crates/colored/3.1.1) | Thomas Wickham | MPL-2.0 |
+| [const-random 0.1.18](https://crates.io/crates/const-random/0.1.18) | Tom Kaitchuck | MIT OR Apache-2.0 |
+| [const-random-macro 0.1.16](https://crates.io/crates/const-random-macro/0.1.16) | Tom Kaitchuck | MIT OR Apache-2.0 |
+| [cpufeatures 0.2.17](https://crates.io/crates/cpufeatures/0.2.17) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [cpufeatures 0.3.0](https://crates.io/crates/cpufeatures/0.3.0) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [crc32fast 1.5.0](https://crates.io/crates/crc32fast/1.5.0) | Sam Rijs, Alex Crichton | MIT OR Apache-2.0 |
+| [criterion 0.5.1](https://crates.io/crates/criterion/0.5.1) | Jorge Aparicio, Brook Heisler | Apache-2.0 OR MIT |
+| [criterion-plot 0.5.0](https://crates.io/crates/criterion-plot/0.5.0) | Jorge Aparicio, Brook Heisler | MIT/Apache-2.0 |
+| [crossbeam-deque 0.8.6](https://crates.io/crates/crossbeam-deque/0.8.6) | crossbeam-rs/crossbeam contributors | MIT OR Apache-2.0 |
+| [crossbeam-epoch 0.9.18](https://crates.io/crates/crossbeam-epoch/0.9.18) | crossbeam-rs/crossbeam contributors | MIT OR Apache-2.0 |
+| [crossbeam-utils 0.8.21](https://crates.io/crates/crossbeam-utils/0.8.21) | crossbeam-rs/crossbeam contributors | MIT OR Apache-2.0 |
+| [crunchy 0.2.4](https://crates.io/crates/crunchy/0.2.4) | Eira Fransham | MIT |
+| [crypto-common 0.1.7](https://crates.io/crates/crypto-common/0.1.7) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [derive-where 1.6.1](https://crates.io/crates/derive-where/1.6.1) | ModProg/derive-where contributors | MIT OR Apache-2.0 |
+| [digest 0.10.7](https://crates.io/crates/digest/0.10.7) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [document-features 0.2.12](https://crates.io/crates/document-features/0.2.12) | Slint Developers | MIT OR Apache-2.0 |
+| [duplicate 2.0.1](https://crates.io/crates/duplicate/2.0.1) | Emad Jacob Maroun | MIT OR Apache-2.0 |
+| [either 1.16.0](https://crates.io/crates/either/1.16.0) | rayon-rs/either contributors | MIT OR Apache-2.0 |
+| [equivalent 1.0.2](https://crates.io/crates/equivalent/1.0.2) | indexmap-rs/equivalent contributors | Apache-2.0 OR MIT |
+| [fast-float2 0.2.3](https://crates.io/crates/fast-float2/0.2.3) | Ivan Smirnov, Alex Huszagh | MIT OR Apache-2.0 |
+| [fixedbitset 0.5.7](https://crates.io/crates/fixedbitset/0.5.7) | bluss | MIT OR Apache-2.0 |
+| [flate2 1.1.9](https://crates.io/crates/flate2/1.1.9) | Alex Crichton, Josh Triplett | MIT OR Apache-2.0 |
+| [flume 0.11.1](https://crates.io/crates/flume/0.11.1) | Joshua Barretto | Apache-2.0/MIT |
+| [foldhash 0.1.5](https://crates.io/crates/foldhash/0.1.5) | Orson Peters | Zlib |
+| [foldhash 0.2.0](https://crates.io/crates/foldhash/0.2.0) | Orson Peters | Zlib |
+| [futures-core 0.3.32](https://crates.io/crates/futures-core/0.3.32) | rust-lang/futures-rs contributors | MIT OR Apache-2.0 |
+| [futures-task 0.3.32](https://crates.io/crates/futures-task/0.3.32) | rust-lang/futures-rs contributors | MIT OR Apache-2.0 |
+| [futures-util 0.3.32](https://crates.io/crates/futures-util/0.3.32) | rust-lang/futures-rs contributors | MIT OR Apache-2.0 |
+| [fxhash 0.2.1](https://crates.io/crates/fxhash/0.2.1) | cbreeden | Apache-2.0/MIT |
+| [generic-array 0.14.7](https://crates.io/crates/generic-array/0.14.7) | Bartłomiej Kamiński, Aaron Trent | MIT |
+| [getrandom 0.2.17](https://crates.io/crates/getrandom/0.2.17) | The Rand Project Developers | MIT OR Apache-2.0 |
+| [getrandom 0.3.4](https://crates.io/crates/getrandom/0.3.4) | The Rand Project Developers | MIT OR Apache-2.0 |
+| [getrandom 0.4.3](https://crates.io/crates/getrandom/0.4.3) | The Rand Project Developers | MIT OR Apache-2.0 |
+| [glob 0.3.4](https://crates.io/crates/glob/0.3.4) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [half 2.7.1](https://crates.io/crates/half/2.7.1) | Kathryn Long | MIT OR Apache-2.0 |
+| [hashbrown 0.15.5](https://crates.io/crates/hashbrown/0.15.5) | Amanieu d'Antras | MIT OR Apache-2.0 |
+| [hashbrown 0.17.1](https://crates.io/crates/hashbrown/0.17.1) | rust-lang/hashbrown contributors | MIT OR Apache-2.0 |
+| [heck 0.5.0](https://crates.io/crates/heck/0.5.0) | withoutboats/heck contributors | MIT OR Apache-2.0 |
+| [hermit-abi 0.5.2](https://crates.io/crates/hermit-abi/0.5.2) | Stefan Lankes | MIT OR Apache-2.0 |
+| [hugealloc 0.1.1](https://crates.io/crates/hugealloc/0.1.1) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [indexmap 2.14.0](https://crates.io/crates/indexmap/2.14.0) | indexmap-rs/indexmap contributors | Apache-2.0 OR MIT |
+| [is-terminal 0.4.17](https://crates.io/crates/is-terminal/0.4.17) | softprops, Dan Gohman | MIT |
+| [is_sorted 0.1.1](https://crates.io/crates/is_sorted/0.1.1) | gnzlbg | MIT/Apache-2.0 |
+| [is_terminal_polyfill 1.70.2](https://crates.io/crates/is_terminal_polyfill/1.70.2) | polyfill-rs/is_terminal_polyfill contributors | MIT OR Apache-2.0 |
+| [itertools 0.10.5](https://crates.io/crates/itertools/0.10.5) | bluss | MIT/Apache-2.0 |
+| [itertools 0.14.0](https://crates.io/crates/itertools/0.14.0) | bluss | MIT OR Apache-2.0 |
+| [itertools 0.15.0](https://crates.io/crates/itertools/0.15.0) | bluss | MIT OR Apache-2.0 |
+| [itoa 1.0.18](https://crates.io/crates/itoa/1.0.18) | David Tolnay | MIT OR Apache-2.0 |
+| [js-sys 0.3.99](https://crates.io/crates/js-sys/0.3.99) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [lexical-core 1.0.6](https://crates.io/crates/lexical-core/1.0.6) | Alex Huszagh | MIT/Apache-2.0 |
+| [lexical-parse-float 1.0.6](https://crates.io/crates/lexical-parse-float/1.0.6) | Alex Huszagh | MIT/Apache-2.0 |
+| [lexical-parse-integer 1.0.6](https://crates.io/crates/lexical-parse-integer/1.0.6) | Alex Huszagh | MIT/Apache-2.0 |
+| [lexical-util 1.0.7](https://crates.io/crates/lexical-util/1.0.7) | Alex Huszagh | MIT/Apache-2.0 |
+| [lexical-write-float 1.0.6](https://crates.io/crates/lexical-write-float/1.0.6) | Alex Huszagh | MIT/Apache-2.0 |
+| [lexical-write-integer 1.0.6](https://crates.io/crates/lexical-write-integer/1.0.6) | Alex Huszagh | MIT/Apache-2.0 |
+| [libc 0.2.186](https://crates.io/crates/libc/0.2.186) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [liberty-db 0.17.5](https://crates.io/crates/liberty-db/0.17.5) | Junzhuo | MIT |
+| [liberty-macros 0.17.5](https://crates.io/crates/liberty-macros/0.17.5) | Junzhuo | MIT |
+| [linear-hashtbl 0.1.4](https://crates.io/crates/linear-hashtbl/0.1.4) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [litrs 1.0.0](https://crates.io/crates/litrs/1.0.0) | Lukas Kalbertodt | MIT OR Apache-2.0 |
+| [lock_api 0.4.14](https://crates.io/crates/lock_api/0.4.14) | Amanieu d'Antras | MIT OR Apache-2.0 |
+| [log 0.4.32](https://crates.io/crates/log/0.4.32) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [memchr 2.8.1](https://crates.io/crates/memchr/2.8.1) | Andrew Gallant, bluss | Unlicense OR MIT |
+| [miniz_oxide 0.8.9](https://crates.io/crates/miniz_oxide/0.8.9) | Frommi, oyvindln, Rich Geldreich richgel99@gmail.com | MIT OR Zlib OR Apache-2.0 |
+| [mut_set 0.9.0](https://crates.io/crates/mut_set/0.9.0) | Junzhuo | MIT |
+| [mut_set_derive 0.9.0](https://crates.io/crates/mut_set_derive/0.9.0) | Junzhuo | MIT |
+| [nanorand 0.8.0](https://crates.io/crates/nanorand/0.8.0) | Lucy | Zlib |
+| [nom 8.0.0](https://crates.io/crates/nom/8.0.0) | contact@geoffroycouprie.com | MIT |
+| [num-bigint 0.4.6](https://crates.io/crates/num-bigint/0.4.6) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [num-integer 0.1.46](https://crates.io/crates/num-integer/0.1.46) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [num-rational 0.4.2](https://crates.io/crates/num-rational/0.4.2) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [num-traits 0.2.19](https://crates.io/crates/num-traits/0.2.19) | The Rust Project Developers | MIT OR Apache-2.0 |
+| [once_cell 1.21.4](https://crates.io/crates/once_cell/1.21.4) | Aleksey Kladov | MIT OR Apache-2.0 |
+| [once_cell_polyfill 1.70.2](https://crates.io/crates/once_cell_polyfill/1.70.2) | polyfill-rs/once_cell_polyfill contributors | MIT OR Apache-2.0 |
+| [oorandom 11.1.5](https://crates.io/crates/oorandom/11.1.5) | Simon Heath | MIT |
+| [ordered-float 5.3.0](https://crates.io/crates/ordered-float/5.3.0) | Jonathan Reem, Matt Brubeck | MIT |
+| [oxidd 0.11.0](https://crates.io/crates/oxidd/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-cache 0.11.1](https://crates.io/crates/oxidd-cache/0.11.1) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-core 0.11.0](https://crates.io/crates/oxidd-core/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-derive 0.11.0](https://crates.io/crates/oxidd-derive/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-dump 0.6.0](https://crates.io/crates/oxidd-dump/0.6.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-manager-index 0.11.0](https://crates.io/crates/oxidd-manager-index/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-reorder 0.6.1](https://crates.io/crates/oxidd-reorder/0.6.1) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-rules-bdd 0.11.0](https://crates.io/crates/oxidd-rules-bdd/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-rules-mtbdd 0.6.0](https://crates.io/crates/oxidd-rules-mtbdd/0.6.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-rules-tdd 0.6.0](https://crates.io/crates/oxidd-rules-tdd/0.6.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [oxidd-rules-zbdd 0.11.0](https://crates.io/crates/oxidd-rules-zbdd/0.11.0) | OxiDD Contributors | MIT OR Apache-2.0 |
+| [parking_lot 0.12.5](https://crates.io/crates/parking_lot/0.12.5) | Amanieu d'Antras | MIT OR Apache-2.0 |
+| [parking_lot_core 0.9.12](https://crates.io/crates/parking_lot_core/0.9.12) | Amanieu d'Antras | MIT OR Apache-2.0 |
+| [pest 2.8.6](https://crates.io/crates/pest/2.8.6) | Dragoș Tiselice | MIT OR Apache-2.0 |
+| [pest_derive 2.8.6](https://crates.io/crates/pest_derive/2.8.6) | Dragoș Tiselice | MIT OR Apache-2.0 |
+| [pest_generator 2.8.6](https://crates.io/crates/pest_generator/2.8.6) | Dragoș Tiselice | MIT OR Apache-2.0 |
+| [pest_meta 2.8.6](https://crates.io/crates/pest_meta/2.8.6) | Dragoș Tiselice | MIT OR Apache-2.0 |
+| [petgraph 0.8.3](https://crates.io/crates/petgraph/0.8.3) | bluss, mitchmindtree | MIT OR Apache-2.0 |
+| [pin-project-lite 0.2.17](https://crates.io/crates/pin-project-lite/0.2.17) | taiki-e/pin-project-lite contributors | Apache-2.0 OR MIT |
+| [pkg-config 0.3.33](https://crates.io/crates/pkg-config/0.3.33) | Alex Crichton | MIT OR Apache-2.0 |
+| [plotters 0.3.7](https://crates.io/crates/plotters/0.3.7) | Hao Hou | MIT |
+| [plotters-backend 0.3.7](https://crates.io/crates/plotters-backend/0.3.7) | Hao Hou | MIT |
+| [plotters-svg 0.3.7](https://crates.io/crates/plotters-svg/0.3.7) | Hao Hou | MIT |
+| [portable-atomic 1.13.1](https://crates.io/crates/portable-atomic/1.13.1) | taiki-e/portable-atomic contributors | Apache-2.0 OR MIT |
+| [ppv-lite86 0.2.21](https://crates.io/crates/ppv-lite86/0.2.21) | The CryptoCorrosion Contributors | MIT OR Apache-2.0 |
+| [proc-macro-error 1.0.4](https://crates.io/crates/proc-macro-error/1.0.4) | CreepySkeleton | MIT OR Apache-2.0 |
+| [proc-macro-error-attr 1.0.4](https://crates.io/crates/proc-macro-error-attr/1.0.4) | CreepySkeleton | MIT OR Apache-2.0 |
+| [proc-macro2 1.0.106](https://crates.io/crates/proc-macro2/1.0.106) | David Tolnay, Alex Crichton | MIT OR Apache-2.0 |
+| [proc-macro2-diagnostics 0.10.1](https://crates.io/crates/proc-macro2-diagnostics/0.10.1) | Sergio Benitez | MIT/Apache-2.0 |
+| [quote 1.0.45](https://crates.io/crates/quote/1.0.45) | David Tolnay | MIT OR Apache-2.0 |
+| [r-efi 5.3.0](https://crates.io/crates/r-efi/5.3.0) | r-efi/r-efi contributors | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| [r-efi 6.0.0](https://crates.io/crates/r-efi/6.0.0) | r-efi/r-efi contributors | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
+| [rand 0.8.6](https://crates.io/crates/rand/0.8.6) | The Rand Project Developers, The Rust Project Developers | MIT OR Apache-2.0 |
+| [rand 0.10.2](https://crates.io/crates/rand/0.10.2) | The Rand Project Developers, The Rust Project Developers | MIT OR Apache-2.0 |
+| [rand_chacha 0.3.1](https://crates.io/crates/rand_chacha/0.3.1) | The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors | MIT OR Apache-2.0 |
+| [rand_core 0.6.4](https://crates.io/crates/rand_core/0.6.4) | The Rand Project Developers, The Rust Project Developers | MIT OR Apache-2.0 |
+| [rand_core 0.10.1](https://crates.io/crates/rand_core/0.10.1) | The Rand Project Developers | MIT OR Apache-2.0 |
+| [rayon 1.12.0](https://crates.io/crates/rayon/1.12.0) | rayon-rs/rayon contributors | MIT OR Apache-2.0 |
+| [rayon-core 1.13.0](https://crates.io/crates/rayon-core/1.13.0) | rayon-rs/rayon contributors | MIT OR Apache-2.0 |
+| [redox_syscall 0.5.18](https://crates.io/crates/redox_syscall/0.5.18) | Jeremy Soller | MIT |
+| [regex 1.12.3](https://crates.io/crates/regex/1.12.3) | The Rust Project Developers, Andrew Gallant | MIT OR Apache-2.0 |
+| [regex-automata 0.4.14](https://crates.io/crates/regex-automata/0.4.14) | The Rust Project Developers, Andrew Gallant | MIT OR Apache-2.0 |
+| [regex-syntax 0.8.10](https://crates.io/crates/regex-syntax/0.8.10) | The Rust Project Developers, Andrew Gallant | MIT OR Apache-2.0 |
+| [rhai 1.25.1](https://crates.io/crates/rhai/1.25.1) | Jonathan Turner, Lukáš Hozda, Stephen Chung, jhwgh1968 | MIT OR Apache-2.0 |
+| [rhai_codegen 3.2.0](https://crates.io/crates/rhai_codegen/3.2.0) | jhwgh1968, Stephen Chung | MIT OR Apache-2.0 |
+| [rustc-hash 1.1.0](https://crates.io/crates/rustc-hash/1.1.0) | The Rust Project Developers | Apache-2.0/MIT |
+| [rustversion 1.0.22](https://crates.io/crates/rustversion/1.0.22) | David Tolnay | MIT OR Apache-2.0 |
+| [same-file 1.0.6](https://crates.io/crates/same-file/1.0.6) | Andrew Gallant | Unlicense/MIT |
+| [scopeguard 1.2.0](https://crates.io/crates/scopeguard/1.2.0) | bluss | MIT OR Apache-2.0 |
+| [serde 1.0.228](https://crates.io/crates/serde/1.0.228) | Erick Tryzelaar, David Tolnay | MIT OR Apache-2.0 |
+| [serde_core 1.0.228](https://crates.io/crates/serde_core/1.0.228) | Erick Tryzelaar, David Tolnay | MIT OR Apache-2.0 |
+| [serde_derive 1.0.228](https://crates.io/crates/serde_derive/1.0.228) | Erick Tryzelaar, David Tolnay | MIT OR Apache-2.0 |
+| [serde_json 1.0.150](https://crates.io/crates/serde_json/1.0.150) | Erick Tryzelaar, David Tolnay | MIT OR Apache-2.0 |
+| [sha2 0.10.9](https://crates.io/crates/sha2/0.10.9) | RustCrypto Developers | MIT OR Apache-2.0 |
+| [simd-adler32 0.3.9](https://crates.io/crates/simd-adler32/0.3.9) | Marvin Countryman | MIT |
+| [slab 0.4.12](https://crates.io/crates/slab/0.4.12) | Carl Lerche | MIT |
+| [smallvec 1.15.1](https://crates.io/crates/smallvec/1.15.1) | The Servo Project Developers | MIT OR Apache-2.0 |
+| [smartstring 1.0.1](https://crates.io/crates/smartstring/1.0.1) | Bodil Stokke | MPL-2.0+ |
+| [spin 0.9.8](https://crates.io/crates/spin/0.9.8) | Mathijs van de Nes, John Ericson, Joshua Barretto | MIT |
+| [sptr 0.3.2](https://crates.io/crates/sptr/0.3.2) | Gankra/sptr contributors | MIT OR Apache-2.0 |
+| [static_assertions 1.1.0](https://crates.io/crates/static_assertions/1.1.0) | Nikolai Vazquez | MIT OR Apache-2.0 |
+| [strsim 0.11.1](https://crates.io/crates/strsim/0.11.1) | Danny Guo, maxbachmann | MIT |
+| [strum 0.27.2](https://crates.io/crates/strum/0.27.2) | Peter Glotfelty | MIT |
+| [strum_macros 0.27.2](https://crates.io/crates/strum_macros/0.27.2) | Peter Glotfelty | MIT |
+| [syn 2.0.117](https://crates.io/crates/syn/2.0.117) | David Tolnay | MIT OR Apache-2.0 |
+| [syn 3.0.10](https://crates.io/crates/syn/3.0.10) | David Tolnay | MIT OR Apache-2.0 |
+| [thin-vec 0.2.18](https://crates.io/crates/thin-vec/0.2.18) | Aria Beingessner | MIT OR Apache-2.0 |
+| [thiserror 2.0.18](https://crates.io/crates/thiserror/2.0.18) | David Tolnay | MIT OR Apache-2.0 |
+| [thiserror-impl 2.0.18](https://crates.io/crates/thiserror-impl/2.0.18) | David Tolnay | MIT OR Apache-2.0 |
+| [tiny-keccak 2.0.2](https://crates.io/crates/tiny-keccak/2.0.2) | debris | CC0-1.0 |
+| [tinytemplate 1.2.1](https://crates.io/crates/tinytemplate/1.2.1) | Brook Heisler | Apache-2.0 OR MIT |
+| [typenum 1.20.1](https://crates.io/crates/typenum/1.20.1) | paholg/typenum contributors | MIT OR Apache-2.0 |
+| [ucd-trie 0.1.7](https://crates.io/crates/ucd-trie/0.1.7) | Andrew Gallant | MIT OR Apache-2.0 |
+| [unicode-ident 1.0.24](https://crates.io/crates/unicode-ident/1.0.24) | David Tolnay | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| [utf8parse 0.2.2](https://crates.io/crates/utf8parse/0.2.2) | Joe Wilm, Christian Duerr | Apache-2.0 OR MIT |
+| [version_check 0.9.5](https://crates.io/crates/version_check/0.9.5) | Sergio Benitez | MIT/Apache-2.0 |
+| [walkdir 2.5.0](https://crates.io/crates/walkdir/2.5.0) | Andrew Gallant | Unlicense/MIT |
+| [wasi 0.11.1+wasi-snapshot-preview1](https://crates.io/crates/wasi/0.11.1+wasi-snapshot-preview1) | The Cranelift Project Developers | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [wasip2 1.0.3+wasi-0.2.9](https://crates.io/crates/wasip2/1.0.3+wasi-0.2.9) | bytecodealliance/wasi-rs contributors | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [wasm-bindgen 0.2.122](https://crates.io/crates/wasm-bindgen/0.2.122) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [wasm-bindgen-macro 0.2.122](https://crates.io/crates/wasm-bindgen-macro/0.2.122) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [wasm-bindgen-macro-support 0.2.122](https://crates.io/crates/wasm-bindgen-macro-support/0.2.122) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [wasm-bindgen-shared 0.2.122](https://crates.io/crates/wasm-bindgen-shared/0.2.122) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [web-sys 0.3.99](https://crates.io/crates/web-sys/0.3.99) | The wasm-bindgen Developers | MIT OR Apache-2.0 |
+| [web-time 1.1.0](https://crates.io/crates/web-time/1.1.0) | daxpedda/web-time contributors | MIT OR Apache-2.0 |
+| [winapi-util 0.1.11](https://crates.io/crates/winapi-util/0.1.11) | Andrew Gallant | Unlicense OR MIT |
+| [windows-link 0.2.1](https://crates.io/crates/windows-link/0.2.1) | microsoft/windows-rs contributors | MIT OR Apache-2.0 |
+| [windows-sys 0.61.2](https://crates.io/crates/windows-sys/0.61.2) | microsoft/windows-rs contributors | MIT OR Apache-2.0 |
+| [wit-bindgen 0.57.1](https://crates.io/crates/wit-bindgen/0.57.1) | Alex Crichton | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [z3 0.20.2](https://crates.io/crates/z3/0.20.2) | Graydon Hoare, Bruce Mitchener, Nick Fitzgerald, Mark DenHoed | MIT |
+| [z3-sys 0.11.0](https://crates.io/crates/z3-sys/0.11.0) | Graydon Hoare, Bruce Mitchener, Nick Fitzgerald, Mark DenHoed | MIT |
+| [zerocopy 0.8.50](https://crates.io/crates/zerocopy/0.8.50) | Joshua Liebow-Feeser, Jack Wrenn | BSD-2-Clause OR Apache-2.0 OR MIT |
+| [zerocopy-derive 0.8.50](https://crates.io/crates/zerocopy-derive/0.8.50) | Joshua Liebow-Feeser, Jack Wrenn | BSD-2-Clause OR Apache-2.0 OR MIT |
+| [zmij 1.0.21](https://crates.io/crates/zmij/1.0.21) | David Tolnay | MIT |

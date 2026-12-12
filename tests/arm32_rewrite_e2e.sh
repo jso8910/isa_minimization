@@ -33,5 +33,7 @@ run_rewrite simple.c max.json --rewrite-instructions 4
 run_rewrite dead_mul.c no-mul.json --rewrite-instructions 4
 grep -q 'scratch replacement' "$workdir/out/main.s"
 run_rewrite mvn.c no-mvn.json --rewrite-instructions 1
-find "$workdir" -path '*/out/*/best.info' -type f | grep -q .
-echo "ARM32 basic-block, window, scratch, and GreenThumb rewrites passed: $workdir/out/main.elf"
+# A fresh walk and a cache hit both require a fresh solver proof.
+grep -q '"succeeded": 1' "$workdir/rewrite_metrics.json"
+find "$workdir" -path '*/block_*/result.txt' -exec grep -l -x proved {} + | grep -q .
+echo "ARM32 basic-block, window, scratch, and STOKE rewrites passed: $workdir/out/main.elf"

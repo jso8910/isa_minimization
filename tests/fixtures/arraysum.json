@@ -1,0 +1,199 @@
+{
+  "active_forms": {
+    "arithmetic_s0_imm_op2": [
+      "add_immediate",
+      "sub_immediate"
+    ],
+    "arithmetic_s0_reg_op2": [
+      "add_register_immediate_shift"
+    ],
+    "block_load_ops": [],
+    "block_store_ops": [],
+    "branch_ops_b": [
+      "base"
+    ],
+    "branch_ops_block_tfr": [
+      "base"
+    ],
+    "branch_ops_bx": [
+      "base"
+    ],
+    "branch_ops_data_tfr": [
+      "immediate_offset",
+      "immediate_offset_pc_base",
+      "register_offset",
+      "register_offset_pc_base"
+    ],
+    "branch_ops_dproc": [],
+    "branch_ops_hwtfr": [],
+    "dproc_s1_imm_op2": [
+      "cmp_immediate"
+    ],
+    "dproc_s1_reg_op2": [
+      "and_register_shifted_register"
+    ],
+    "hwtfr_load_ops": [],
+    "hwtfr_store_ops": [],
+    "load_ops": [
+      "immediate_offset",
+      "immediate_offset_pc_base"
+    ],
+    "logical_s0_imm_op2": [
+      "and_immediate"
+    ],
+    "logical_s0_reg_op2": [
+      "and_register_shifted_register"
+    ],
+    "move_s0_imm_op2": [
+      "mov_immediate"
+    ],
+    "move_s0_reg_op2": [
+      "mov_register_shifted_register"
+    ],
+    "multiply_ops_mul": [],
+    "multiply_ops_mull": [],
+    "store_ops": [
+      "register_offset"
+    ],
+    "swap_ops": []
+  },
+  "field_uses": {
+    "block_reglist": {
+      "kind": "variable_bits",
+      "pattern": "xxxxxxxxxxxxxxxx"
+    },
+    "branch_offset": {
+      "kind": "variable_bits",
+      "pattern": "xxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "cond": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "data_proc_opcode": {
+      "kind": "uses",
+      "patterns": [
+        "0000",
+        "0100",
+        "1101",
+        "x010"
+      ]
+    },
+    "do_link": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "do_mul_accum": {
+      "kind": "variable_bits",
+      "pattern": null
+    },
+    "do_writeback": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "do_writeback_block": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "imm12": {
+      "kind": "variable_bits",
+      "pattern": "xxxxxxxxxxxx"
+    },
+    "imm8": {
+      "kind": "variable_bits",
+      "pattern": "00000x0x"
+    },
+    "imm8_high": {
+      "kind": "variable_bits",
+      "pattern": null
+    },
+    "imm8_low": {
+      "kind": "variable_bits",
+      "pattern": null
+    },
+    "imm_ror_amt": {
+      "kind": "variable_bits",
+      "pattern": "0000"
+    },
+    "is_byte_tfr": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "is_pre_idx": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "is_pre_idx_block": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "is_unsigned_mul": {
+      "kind": "variable_bits",
+      "pattern": null
+    },
+    "is_up_offset": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "is_up_offset_block": {
+      "kind": "variable_bits",
+      "pattern": "x"
+    },
+    "op2_imm_shift_amt": {
+      "kind": "variable_bits",
+      "pattern": "xxxxx"
+    },
+    "op2_shift_type": {
+      "kind": "uses",
+      "patterns": [
+        "xx"
+      ]
+    },
+    "rd_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "rdhi_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "rdlo_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "rm_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "rn_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "rs_addr": {
+      "kind": "uses",
+      "patterns": [
+        "xxxx"
+      ]
+    },
+    "set_flags": {
+      "kind": "variable_bits",
+      "pattern": null
+    },
+    "sh_bits": {
+      "kind": "uses",
+      "patterns": []
+    }
+  }
+}

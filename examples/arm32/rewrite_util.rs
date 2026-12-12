@@ -97,6 +97,32 @@ impl Arm32Rewrite {
     }
 }
 
+// Unknown tokens are an error. Memory equivalence is always required by the
+// symbolic checker, including when the liveness file omits the memory token.
+fn live_mask(info: &Path) -> Result<u32, String> {
+    let mut mask = 0;
+    for tok in fs::read_to_string(info)
+        .map_err(|e| e.to_string())?
+        .trim()
+        .split(',')
+    {
+        let r = match tok.trim() {
+            "memory" | "" => continue,
+            "n" => 16,
+            "z" => 17,
+            "c" => 18,
+            "v" => 19,
+            s => s
+                .parse::<u32>()
+                .ok()
+                .filter(|&r| r < 16)
+                .ok_or_else(|| format!("bad live-out {s}"))?,
+        };
+        mask |= 1 << r;
+    }
+    Ok(mask)
+}
+
 impl ProgramRewriteUtil for Arm32Rewrite {
     fn workdir(&self) -> &PathBuf {
         &self.workdir
@@ -561,6 +587,88 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         true
     }
 
+    fn synthesize(
+        &self,
+        input: &PathBuf,
+        info: &PathBuf,
+        isa: &ISA,
+        candidate: &isa_minimization::isa_optimization::ISACandidate,
+        output: &PathBuf,
+        seconds: u32,
+    ) -> Result<Option<String>, String> {
+        use isa_minimization::{arm32::stoke_arm, bdd::Bdd, field_policy};
+        use std::time::{Duration, Instant};
+        let src =
+            self.decode_rewrite(&fs::read_to_string(input).map_err(|e| e.to_string())?, isa)?;
+        if src.is_empty() || src.len() > 4 {
+            return Ok(None);
+        }
+        let words: Vec<_> = src
+            .iter()
+            .map(|i| {
+                i.bits
+                    .iter()
+                    .fold(0u32, |w, b| (w << 1) | u32::from(*b == Bit::High))
+            })
+            .collect();
+        let live = live_mask(info)?;
+        let mut b = Bdd::new();
+        let allowed = field_policy::compile(
+            &mut b,
+            &field_policy::fields(isa, candidate).map_err(|e| e.to_string())?,
+        );
+        let result = stoke_arm::solve(
+            &words,
+            live,
+            &|w| b.test(allowed, w),
+            16384,
+            42 + u64::from(seconds) + u64::from(live),
+            Instant::now() + Duration::from_secs(seconds.into()),
+        );
+        let Some(body) = result.best else {
+            return Ok(None);
+        };
+        // Print symbolic register names so the existing template cache can
+        // generalize bindings. The caller reassembles and re-proves the text.
+        let binary = output.join("body.bin");
+        fs::write(
+            &binary,
+            body.iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .map_err(|e| e.to_string())?;
+        let dis = Command::new("arm-none-eabi-objdump")
+            .args([
+                "-D",
+                "-b",
+                "binary",
+                "-m",
+                "arm",
+                "-M",
+                "reg-names-raw",
+                "--no-show-raw-insn",
+            ])
+            .arg(&binary)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !dis.status.success() {
+            return Err(String::from_utf8_lossy(&dis.stderr).into_owned());
+        }
+        let lines: Vec<_> = String::from_utf8_lossy(&dis.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pc, code) = line.trim().split_once(':')?;
+                u32::from_str_radix(pc, 16).ok()?;
+                Some(code.split('@').next()?.trim().to_string())
+            })
+            .collect();
+        if lines.len() != body.len() {
+            return Err("incomplete disassembly".into());
+        }
+        Ok(Some(lines.join("\n")))
+    }
+
     fn prove_rewrite(
         &self,
         input: &PathBuf,
@@ -568,52 +676,49 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         info: &PathBuf,
         isa: &ISA,
         dir: &PathBuf,
-        stack_scratch: bool,
+        _stack_scratch: bool,
     ) -> Result<bool, String> {
-        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-        let candidate = dir.join("replacement.s");
-        fs::write(&candidate, replacement).map_err(|err| err.to_string())?;
-        let mut paths = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            paths.push(PathBuf::from(home).join("racket/bin"));
-        }
-        if let Some(existing) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&existing));
-        }
-        let direction = match isa.sp.direction {
-            StackDirection::Downwards => "downwards",
-            StackDirection::Upwards => "upwards",
+        use isa_minimization::{
+            semantic_matching::{BddEquality, Z3EquivalenceManager},
+            superoptimization::Program,
         };
-        let output = Command::new("racket")
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .env(
-                "PATH",
-                std::env::join_paths(paths).map_err(|err| err.to_string())?,
-            )
-            .arg("greenthumb/arm/verify-rewrite.rkt")
-            .arg(input)
-            .arg(&candidate)
-            .arg(info)
-            .arg(isa.sp.register.identifier.to_string())
-            .arg(isa.sp.stack_size.to_string())
-            .arg(direction)
-            .arg(stack_scratch.to_string())
-            .output()
-            .map_err(|err| err.to_string())?;
-        fs::write(dir.join("stdout.log"), &output.stdout).map_err(|err| err.to_string())?;
-        fs::write(dir.join("stderr.log"), &output.stderr).map_err(|err| err.to_string())?;
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains("CACHE-REWRITE-PROVED")
-        {
-            Ok(true)
-        } else if output.status.code() == Some(2) {
-            Ok(false)
-        } else {
-            Err(format!(
-                "cached rewrite proof failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
+        let decode = |text: &str| -> Result<Program, String> {
+            let ins = self.decode_rewrite(text, isa)?;
+            if ins.is_empty()
+                || ins.iter().any(|i| {
+                    i.branch_instruction.is_some()
+                        || i.fields.iter().any(|f| {
+                            (f.is_register_read || f.is_register_write)
+                                && f.value.len() == 4
+                                && f.value.to_int() == 15
+                        })
+                })
+            {
+                return Err("control flow or PC-relative template".into());
+            }
+            let len = ins.len();
+            Ok(Program::from_instructions(ins, len))
+        };
+        let a = decode(&fs::read_to_string(input).map_err(|e| e.to_string())?)?;
+        let b = decode(replacement)?;
+        let live = live_mask(info)?;
+        let regs = isa
+            .registers
+            .iter()
+            .filter(|r| live & (1 << r.identifier) != 0)
+            .cloned()
+            .collect();
+        let mut proof =
+            Z3EquivalenceManager::from_instructions_with_live_out_registers(&a, &b, isa, regs);
+        let result = proof.try_compare(std::time::Duration::from_secs(1));
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let status = match result {
+            Some(BddEquality::Equal) => "proved",
+            Some(_) => "counterexample",
+            None => "unknown",
+        };
+        fs::write(dir.join("result.txt"), status).map_err(|e| e.to_string())?;
+        Ok(status == "proved")
     }
 
     fn scratch_spill_plans(&self, block: &BasicBlock, isa: &ISA) -> Vec<ScratchSpillPlan> {
@@ -669,7 +774,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             .copied()
             .collect::<Vec<_>>();
         borrowable.sort_unstable_by_key(|register| std::cmp::Reverse(register.identifier));
-        let first_count = (isa_minimization::constants::GREENTHUMB_MIN_SCRATCH_REGS as usize)
+        let first_count = (isa_minimization::constants::REWRITE_MIN_SCRATCH_REGS as usize)
             .saturating_sub(free_count)
             .max(1);
         (first_count..=borrowable.len())
@@ -680,7 +785,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
                 // Push an even word count to keep SP aligned for the body. An
                 // odd count uses a duplicate save as padding; restoring it twice
                 // is harmless. All saved slots are at/above the body's SP, so
-                // GreenThumb's below-SP scratch writes cannot overwrite them.
+                // STOKE's below-SP scratch writes cannot overwrite them.
                 let mut pushed = registers.clone();
                 if count % 2 != 0 {
                     pushed.push(registers[0]);

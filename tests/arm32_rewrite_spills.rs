@@ -639,18 +639,11 @@ fn concurrent_assembly_checks_do_not_share_temporary_objects() {
 
 #[test]
 fn template_reproof_checks_registers_flags_and_memory_in_the_new_context() {
-    if !Command::new("racket")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        return;
-    }
     let fixture = Fixture::new();
     let input = fixture.root.join("input.s");
     let info = fixture.root.join("input.s.info");
     let cases = [
-        // The actual two-instruction result found by GreenThumb in the matmult run.
+        // Check a two-instruction decomposition with every output live.
         (
             "mvn r8, r9\n",
             "mvn r8, #0\nsub r8, r8, r9\n",

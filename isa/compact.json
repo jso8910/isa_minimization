@@ -1,0 +1,1 @@
+{"exclude":[{"form":"mul"},{"form":"long"},{"form":"dp_reg"},{"form":"mem_reg"},{"form":"half_*"},{"form":"block"},{"form":"bx"},{"form":"swap"}]}

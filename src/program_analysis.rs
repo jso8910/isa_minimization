@@ -21,7 +21,7 @@ pub struct BasicBlock {
     /// contents are still live)
     pub live_in_regs: HashSet<ArchitecturalRegister>,
     /// HashSet of all registers which are read by this basic block. Used as the
-    /// live-in input to the Greenthumb superoptimizer (since, although more registers are live-in,
+    /// live-in input to the STOKE superoptimizer (since, although more registers are live-in,
     /// they aren't useful for that block)
     pub read_regs: HashSet<ArchitecturalRegister>,
     /// HashSet of all registers which have their contents changed during the course of this basic block
@@ -39,7 +39,7 @@ pub struct BasicBlock {
 
 // is there any way to do all this without using the semantics? i would really rather that not be
 // necessary because that means that semantics have to be defined in TWO locations
-// i really dont like the added complexity greenthumb has added
+// i really dont like the added complexity the search adapter has added
 // maybe i can add a special "BranchDestination" field on InstructionForm? or smth
 //
 

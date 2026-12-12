@@ -372,9 +372,22 @@ impl<'a> Z3EquivalenceManager<'a> {
     }
 
     pub fn compare_instructions(&mut self) -> BddEquality {
+        self.try_compare(Duration::from_secs(5))
+            .expect("Z3 returned unknown")
+    }
+
+    /// Bounded search must treat timeouts as inconclusive, never as equivalence.
+    pub fn try_compare(&mut self, limit: Duration) -> Option<BddEquality> {
         let mut cfg = Z3Config::new();
         if let Some(timeout) = self.timeout {
-            cfg.set_timeout_msec(timeout.as_millis().try_into().unwrap_or(u64::MAX));
+            cfg.set_timeout_msec(
+                timeout
+                    .min(limit)
+                    .as_millis()
+                    .max(1)
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            );
         }
 
         with_z3_config(&cfg, || {
@@ -390,23 +403,23 @@ impl<'a> Z3EquivalenceManager<'a> {
             let differences =
                 self.destination_differences(&observations, &left_final, &right_final);
             if differences.is_empty() {
-                return BddEquality::Equal;
+                return Some(BddEquality::Equal);
             }
 
             let difference_refs = differences.iter().collect::<Vec<_>>();
             solver.assert(&Bool::or(&difference_refs));
 
             match solver.check() {
-                SatResult::Unsat => BddEquality::Equal,
+                SatResult::Unsat => Some(BddEquality::Equal),
                 SatResult::Sat => {
                     let model = solver
                         .get_model()
                         .expect("SAT result should provide a Z3 model");
-                    BddEquality::Unequal(self.model_to_machine_state(&model, &initial))
+                    Some(BddEquality::Unequal(
+                        self.model_to_machine_state(&model, &initial),
+                    ))
                 }
-                SatResult::Unknown => {
-                    panic!("Z3 equivalence query returned unknown")
-                }
+                SatResult::Unknown => None,
             }
         })
     }

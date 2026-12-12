@@ -221,7 +221,7 @@ pub struct DecodedInstruction {
     pub fields: Vec<DecodedField>,
     pub branch_instruction: Option<BranchOffset>,
     pub mem_addr: usize,
-    /// Instruction must not be included in GreenThumb basic-block rewrites. Usually because it
+    /// Instruction must not be included in STOKE basic-block rewrites. Usually because it
     /// includes some symbolic element (eg b label, eg ldr r0, label). We also consider a basic
     /// block boundary to occur at these instructions.
     pub static_instruction: bool,
@@ -229,7 +229,7 @@ pub struct DecodedInstruction {
     /// it is removed from a candidate ISA.
     pub scratch_rewriteable: bool,
     /// The line number in the assembly file which corresponds with this instruction. If the
-    /// instruction is not set as `static_instruction`, this should be a valid input to greenthumb
+    /// instruction is not set as `static_instruction`, this should be a valid input to the search adapter
     /// (ie without references to labels, etc)
     pub assembly_line: usize,
 }
@@ -364,7 +364,7 @@ pub struct InstructionForm {
     /// Derived values for this instruction form for semantics (eg defining a certain "operand2 = Rm << Rs")
     pub derived_values: Vec<DerivedValue>,
 
-    /// Instructions decoded with this form must not be included in GreenThumb basic-block rewrites,
+    /// Instructions decoded with this form must not be included in STOKE basic-block rewrites,
     /// even when the whole instruction family is not branch-like.
     pub static_instruction: bool,
     /// Static forms with scratch replacements may still be removed by ISA minimization.

@@ -1,14 +1,15 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-// Let unit-test fixtures reuse example ISA definitions that import this crate by name.
-#[cfg(test)]
+// Share the example ISA declarations with the runtime and test fixtures.
 extern crate self as isa_minimization;
+pub mod arm32;
+pub mod bdd;
+pub mod field_policy;
 
 pub mod bit;
 pub mod candidate_io;
 pub mod constants;
-pub mod greenthumb_restrictions;
 pub mod instruction_semantics;
 pub mod isa_optimization;
 pub mod isa_specification;
@@ -104,3 +105,5 @@ mod tests {
         assert_eq!(config.gate_library_path, PathBuf::from(gate_library_path));
     }
 }
+
+pub mod stoke;

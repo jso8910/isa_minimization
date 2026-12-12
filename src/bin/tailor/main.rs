@@ -1,0 +1,820 @@
+mod database;
+use isa_minimization::{
+    arm32::{arm, flow, lower, program, stoke_arm},
+    bdd,
+};
+// isaopt driver. Candidate estimates never substitute for a verified result.
+mod hardware;
+mod isa;
+mod proof;
+mod rewrite;
+mod rtl;
+mod search;
+mod superopt;
+use anyhow::{Context, Result, bail, ensure};
+use bdd::Id;
+use clap::{Parser, Subcommand};
+use database::{Book, Database, Schedule};
+use hardware::Core;
+use isa::{Isa, Policy};
+use program::Program;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+#[command(about = "Application-specific ARM-state ISA specialization")]
+struct Cli {
+    /// Persistent STOKE results and attempt history, shared across applications.
+    #[arg(long, global = true, default_value = ".tailor/rewrites.json")]
+    database: PathBuf,
+    /// Ignore persistent records. Keep within-run reuse enabled.
+    #[arg(long, global = true)]
+    no_cache: bool,
+    /// Maximum STOKE searches per run. Zero disables new searches.
+    #[arg(long, global = true, default_value_t = 32)]
+    searches: usize,
+    /// MCMC proposals per search.
+    #[arg(long, global = true, default_value_t = 4096)]
+    steps: usize,
+    #[arg(long, global = true, value_enum, default_value = "payoff")]
+    schedule: Schedule,
+    /// Minimize mapped area under this execution ratio instead of area x fetches.
+    #[arg(long, global = true)]
+    max_slowdown: Option<f64>,
+    /// Omit gate-level execution. Static legality, interpreter and proofs still run.
+    #[arg(long, global = true)]
+    no_rtl: bool,
+    /// Use the independent Yosys SAT miter even if the paired BDD proof succeeds.
+    #[arg(long, global = true)]
+    sat: bool,
+    #[command(subcommand)]
+    command: Action,
+    #[arg(short, long, default_value = "results", global = true)]
+    out: PathBuf,
+    #[arg(long, default_value = "isa/arm.json", global = true)]
+    isa: PathBuf,
+    #[arg(long, default_value = "examples/arm32_core_syn.v", global = true)]
+    core: PathBuf,
+    #[arg(
+        long,
+        default_value = "examples/NangateOpenCellLibrary_typical.lib",
+        global = true
+    )]
+    lib: PathBuf,
+    #[arg(long,default_value_t=3600,global=true,value_parser=clap::value_parser!(u64).range(1..=3600))]
+    budget: u64,
+    #[arg(long, default_value_t = 1_500_000_000, global = true)]
+    limit: u64,
+    #[arg(long, default_value_t = 42, global = true)]
+    seed: u64,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Profile, search, synthesize and verify.
+    Optimize { input: PathBuf },
+    /// Apply a certified policy directly to the core.
+    Specialize { policy: PathBuf },
+    /// Compile C or an Embench benchmark directory and check its translation.
+    Rewrite { policy: PathBuf, input: PathBuf },
+    /// Recheck a previous optimization using the original netlist.
+    Verify {
+        directory: PathBuf,
+        /// Replay a standalone rewrite (no specialized netlist).
+        #[arg(long)]
+        software_only: bool,
+    },
+    /// Inspect field coverage and programmability without emitting a processor.
+    Inspect { policy: PathBuf },
+    /// Inspect port-level instruction decode examples.
+    Probe,
+}
+fn write(path: &Path, x: &impl serde::Serialize) -> Result<()> {
+    fs::write(path, serde_json::to_string_pretty(x)?)?;
+    Ok(())
+}
+fn certified(isa: &mut Isa, p: &Policy, basis: Id) -> Result<Id> {
+    let legal = isa.restrict(p)?;
+    let bad = isa.b.not(legal);
+    ensure!(
+        !isa.b.intersects(bad, basis),
+        "restriction intersects the general lowering basis. Computational completeness cannot be certified"
+    );
+    Ok(legal)
+}
+fn read(path: &Path) -> Result<Policy> {
+    let source = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    if serde_json::from_str::<Value>(&source)?
+        .get("active_forms")
+        .is_none()
+    {
+        return Ok(serde_json::from_str(&source)?);
+    }
+    // Preserve the TAILOR field disjunctions when serializing the result.
+    // The port's base exclusions and the usual basis check still apply.
+    let target = stoke_arm::isa();
+    let cand = isa_minimization::candidate_io::read_candidate(path, &target)
+        .map_err(anyhow::Error::msg)?;
+    let forms = isa_minimization::field_policy::fields(&target, &cand)?;
+    use isa::Expr::*;
+    let any = forms
+        .into_iter()
+        .map(|fields| All {
+            all: fields
+                .into_iter()
+                .map(|options| Any {
+                    any: options
+                        .into_iter()
+                        .map(|(mask, eq)| Eq {
+                            field: "word".into(),
+                            mask: Some(mask),
+                            eq,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(Policy {
+        exclude: vec![Not {
+            not: Box::new(Any { any }),
+        }],
+        basis_only: false,
+    })
+}
+fn remaining(deadline: Instant) -> Result<u64> {
+    let n = deadline.saturating_duration_since(Instant::now()).as_secs();
+    ensure!(n > 0, "time budget exhausted");
+    Ok(n)
+}
+fn describe(out: &Path, p: &Policy, isa: &Isa, l: Id) -> Result<()> {
+    write(&out.join("restricted-isa.json"), p)?;
+    write(&out.join("isa-definition.json"), &isa.def)?;
+    fs::write(out.join("instruction_legal.v"), proof::monitor(&isa.b, l))?;
+    let mut md = String::from(
+        "# Restricted ARM ISA\n\nThe general lowering basis is available. All matching exclusions apply.\n\n| Form | Availability |\n|---|---|\n",
+    );
+    for (name, id) in &isa.forms {
+        let status = if !isa.b.intersects(*id, l) {
+            "Removed"
+        } else {
+            "Available subject to exclusions"
+        };
+        md += &format!("| {name} | {status} |\n")
+    }
+    md += &format!("\n```json\n{}\n```\n", serde_json::to_string_pretty(p)?);
+    fs::write(out.join("restricted-isa.md"), md)?;
+    Ok(())
+}
+struct Job<'a> {
+    cfg: &'a Cli,
+    deadline: Instant,
+    started: Instant,
+}
+impl Job<'_> {
+    fn core(&self, isa: &mut Isa) -> Result<Core> {
+        Core::load(&self.cfg.core, &self.cfg.lib, &isa.def.hardware, &mut isa.b)
+    }
+    fn compile(&self, input: &Path, isa: &Isa) -> Result<(Program, arm::Run)> {
+        let p = program::compile(input, &self.cfg.out, remaining(self.deadline)?)?;
+        rewrite::validate(&p, &isa.b, isa.base)?;
+        let run = arm::run(&p, self.cfg.limit, self.deadline)?;
+        ensure!(
+            !input.is_dir() || run.status == 0,
+            "Embench self-check failed ({})",
+            run.status
+        );
+        eprintln!(
+            "Profiled {} instructions, {} ARM words",
+            run.cycles,
+            p.code.len()
+        );
+        let blocks = flow::blocks(&p.code);
+        let live = flow::liveness(&p.code);
+        let sites:Vec<_>=p.code.iter().enumerate().map(|(i,&(pc,w))|{
+            let f=run.counts[((pc-program::TEXT)/4)as usize];
+            json!({"pc":pc,"block":blocks[i],"word":w,"live":live[i],"fetched":f.fetched,"taken":f.taken,"loop_extra":f.loop_extra})
+        }).collect();
+        write(&self.cfg.out.join("profile.json"), &sites)?;
+        Ok((p, run))
+    }
+    fn translate(
+        &self,
+        out: &Path,
+        isa: &Isa,
+        l: Id,
+        p: &Program,
+        baseline: &arm::Run,
+        book: &Book,
+    ) -> Result<Value> {
+        let plan = rewrite::rewrite(p, &isa.b, l, book)?;
+        write(&out.join("selected-rewrites.json"), &plan.learned)?;
+        let q = plan.save(p, out)?;
+        rewrite::validate(&q, &isa.b, l)?;
+        plan.audit(p, &q, out, remaining(self.deadline)?.min(20))?;
+        let result = arm::run(&q, self.cfg.limit, self.deadline)?;
+        ensure!(baseline.same(&result), "differential execution mismatch");
+        fs::write(out.join("stdout.bin"), &result.stdout)?;
+        Ok(
+            json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code.len(),"words":q.code.len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len()}),
+        )
+    }
+    fn hardware(&self, out: &Path, core: &Core, isa: &Isa, l: Id) -> Result<Value> {
+        let t = core.trim(&isa.b, l);
+        let v = out.join("core_specialized.v");
+        fs::write(&v, core.emit(&t))?;
+        let measured = proof::synth(
+            &isa.def.hardware,
+            out,
+            &v,
+            &self.cfg.lib,
+            "core_resynthesized",
+            remaining(self.deadline)?.min(30),
+        )?;
+        Ok(
+            json!({"input_cells":core.count,"input_area":core.area,"kept_cells":t.kept,"estimated_area":t.area,"mapped_area":measured}),
+        )
+    }
+    fn prove(&self, out: &Path, isa: &Isa, l: Id, core: &Core) -> Result<()> {
+        if !self.cfg.sat {
+            match core.prove_pairs(
+                &isa.b,
+                l,
+                &fs::read_to_string(out.join("core_specialized.v"))?,
+            ) {
+                Ok(log) => {
+                    fs::write(out.join("proof.log"), log)?;
+                    return Ok(());
+                }
+                Err(e) => eprintln!("Pair proof: {e}. Trying independent Yosys SAT miter."),
+            }
+        }
+        proof::prove(
+            &isa.def.hardware,
+            out,
+            &isa.b,
+            l,
+            &self.cfg.core,
+            &self.cfg.lib,
+            remaining(self.deadline)?.min(120),
+        )
+    }
+    fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id) -> Result<()> {
+        let out = &self.cfg.out;
+        let (p, baseline) = self.compile(input, isa)?;
+        let core = self.core(isa)?;
+        let area = proof::synth(
+            &isa.def.hardware,
+            out,
+            &self.cfg.core,
+            &self.cfg.lib,
+            "baseline",
+            remaining(self.deadline)?.min(30),
+        )?;
+        // Calibrate on a second datapath size instead of assuming all library
+        // cells have a uniform mapping penalty.
+        let anchor = isa.def.search.anchor.clone();
+        let small = certified(isa, &anchor, basis)?;
+        let t = core.trim(&isa.b, small);
+        let full = core.trim(&isa.b, isa.base);
+        let src = out.join("anchor.v");
+        fs::write(&src, core.emit(&t))?;
+        let low = proof::synth(
+            &isa.def.hardware,
+            out,
+            &src,
+            &self.cfg.lib,
+            "anchor_mapped",
+            remaining(self.deadline)?.min(30),
+        )?;
+        let slope = ((area - full.area) - (low - t.area))
+            / (full.adders.saturating_sub(t.adders).max(1) as f64);
+        let calibration = [low - t.area - slope * t.adders as f64, slope];
+        let until = self.started + Duration::from_secs(self.cfg.budget * 2 / 3);
+        let profile = rewrite::profile(&p, &baseline);
+        let mut db = Database::open(self.cfg)?;
+        let found = search::run(
+            isa,
+            basis,
+            &core,
+            &profile,
+            calibration,
+            &mut db,
+            self.cfg.max_slowdown.map(|v| v * baseline.cycles as f64),
+            self.cfg.seed,
+            until,
+        )?;
+        eprintln!(
+            "{} candidates, {} generations, {} Pareto points in {:.2}s",
+            found.evaluated,
+            found.generations,
+            found.front.len(),
+            self.started.elapsed().as_secs_f64()
+        );
+        db.save(self.cfg)?;
+        write(&out.join("pareto.json"), &found.front)?;
+        let cap = self
+            .cfg
+            .max_slowdown
+            .map(|ratio| ratio * baseline.cycles as f64)
+            .unwrap_or(f64::INFINITY);
+        let mut shortlist: Vec<_> = found.front.iter().enumerate().collect();
+        if self.cfg.max_slowdown.is_some() {
+            // Preserve the unconstrained Pareto set for later comparisons.
+            shortlist.sort_by(|(_, a), (_, b)| {
+                ((a.estimated_cycles as f64) > cap)
+                    .cmp(&((b.estimated_cycles as f64) > cap))
+                    .then_with(|| a.estimated_area.total_cmp(&b.estimated_area))
+                    .then(a.estimated_cycles.cmp(&b.estimated_cycles))
+            });
+        }
+        // Re-rank a shortlist using actual linked executions and matched ABC maps.
+        let mut trials = vec![];
+        let mut measured = vec![];
+        for (trial, (i, c)) in shortlist.into_iter().take(5).enumerate() {
+            if trial > 0
+                && self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    < 12
+            {
+                break;
+            }
+            let dir = out.join(format!("trial-{i}"));
+            fs::create_dir_all(&dir)?;
+            let l = certified(isa, &c.policy, basis)?;
+            ensure!(c.legal == l);
+            let sw = match self.translate(&dir, isa, l, &p, &baseline, &db.book) {
+                Ok(sw) => sw,
+                Err(err) => {
+                    eprintln!("candidate {i}: {err}");
+                    continue;
+                }
+            };
+            let hw = self.hardware(&dir, &core, isa, l)?;
+            let score = hw["mapped_area"].as_f64().unwrap() / area * sw["cycles"].as_f64().unwrap()
+                / baseline.cycles as f64;
+            eprintln!(
+                "trial {i}: area {}, cycles {}, normalized product {score:.4}",
+                hw["mapped_area"], sw["cycles"]
+            );
+            let words = sw["words"].as_u64().unwrap();
+            let item = json!({"trial":i,"hardware":hw,"software":sw,"normalized_product":score,"estimated_mapped_area":c.estimated_area,"estimated_cycles":c.estimated_cycles,"estimated_words":c.estimated_words});
+            measured.push(item.clone());
+            if sw["cycles"].as_u64().unwrap() as f64 <= cap {
+                let objective = if self.cfg.max_slowdown.is_some() {
+                    hw["mapped_area"].as_f64().unwrap() / area
+                } else {
+                    score
+                };
+                trials.push((objective, words, i, item, dir));
+            }
+        }
+        // Never select a known regression just because it made the
+        // estimated Pareto frontier. The original remains a valid design.
+        {
+            let dir = out.join("reference");
+            fs::create_dir_all(&dir)?;
+            let sw = self.translate(&dir, isa, isa.base, &p, &baseline, &db.book)?;
+            fs::copy(&self.cfg.core, dir.join("core_specialized.v"))?;
+            fs::copy(out.join("baseline.v"), dir.join("core_resynthesized.v"))?;
+            fs::copy(out.join("baseline.log"), dir.join("core_resynthesized.log"))?;
+            let item = json!({"trial":"reference","hardware":{"input_cells":core.count,"input_area":core.area,"estimated_area":core.area,"kept_cells":core.count,"mapped_area":area},"software":sw,"normalized_product":1.0,"estimated_cycles":baseline.cycles,"estimated_words":p.code.len(),"estimated_mapped_area":area});
+            measured.push(item.clone());
+            trials.push((1., p.code.len() as u64, found.front.len(), item, dir));
+        }
+        write(&out.join("measured.json"), &measured)?;
+        trials.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        if !self.cfg.no_rtl {
+            rtl::measure(
+                &out.join("gate-original"),
+                &self.cfg.core,
+                &self.cfg.lib,
+                &out.join("application_original.elf"),
+                &baseline,
+                baseline.cycles,
+                self.deadline,
+            )?;
+        }
+        for (_, _, i, mut item, dir) in trials {
+            let (policy, legal) = if let Some(c) = found.front.get(i) {
+                eprintln!("Proving trial {i} against original state boundaries");
+                if let Err(e) = self.prove(&dir, isa, c.legal, &core) {
+                    eprintln!("{e}");
+                    continue;
+                }
+                (c.policy.clone(), c.legal)
+            } else {
+                ensure!(fs::read(&self.cfg.core)? == fs::read(dir.join("core_specialized.v"))?);
+                fs::write(
+                    dir.join("proof.log"),
+                    "Reference selected. Netlists are identical.\n",
+                )?;
+                (Policy::default(), isa.base)
+            };
+            if !self.cfg.no_rtl {
+                let n = item["software"]["cycles"].as_u64().unwrap();
+                match rtl::measure(
+                    &dir.join("gate-specialized"),
+                    &dir.join("core_specialized.v"),
+                    &self.cfg.lib,
+                    &dir.join("application_rewritten.elf"),
+                    &baseline,
+                    n,
+                    self.deadline,
+                ) {
+                    Ok(cycles) => {
+                        item["gate_cycles"] =
+                            json!({"original":baseline.cycles,"restricted":cycles})
+                    }
+                    Err(e) => {
+                        eprintln!("gate simulation failed: {e}");
+                        write(&dir.join("gate-failure.json"), &e.to_string())?;
+                        continue;
+                    }
+                }
+            }
+            for f in [
+                "selected-rewrites.json",
+                "application_rewritten.elf",
+                "stdout.bin",
+                "rewrites.smt2",
+                "rewrites.log",
+                "core_specialized.v",
+                "core_resynthesized.v",
+                "proof.log",
+                "core_resynthesized.log",
+            ] {
+                fs::copy(dir.join(f), out.join(f))?;
+            }
+            program::disasm(out)?;
+            describe(out, &policy, isa, legal)?;
+            item["baseline_mapped_area"] = json!(area);
+            item["evaluated"] = json!(found.evaluated);
+            item["generations"] = json!(found.generations);
+            item["seed"] = json!(self.cfg.seed);
+            item["seconds"] = json!(self.started.elapsed().as_secs_f64());
+            let hw = &item["hardware"];
+            let sw = &item["software"];
+            let report = format!(
+                "# ARM specialization\n\n| Metric | Original | Specialized |\n|---|---:|---:|\n| Mapped area | {area:.3} | {} |\n| Executed instructions | {} | {} |\n| ARM words | {} | {} |\n\nThe search evaluated {} ISAs. Normalized area × executed instructions is {:.4}. Lower is better.\n\nFormal verification proved the commented core equivalent under the restricted input predicate. The two ELF runs agreed on exit status, output and globals/heap. See restricted-isa.md for exclusions and measured.json for shortlist results.\n",
+                hw["mapped_area"],
+                sw["original_cycles"],
+                sw["cycles"],
+                sw["original_words"],
+                sw["words"],
+                found.evaluated,
+                item["normalized_product"].as_f64().unwrap()
+            );
+            let report = format!(
+                "{report}\nSelection objective is {}. Gate simulation {}. STOKE sites {}.\n",
+                self.cfg
+                    .max_slowdown
+                    .map(|x| format!("minimum mapped area under {x}x execution"))
+                    .unwrap_or_else(|| "minimum area times fetches".into()),
+                if self.cfg.no_rtl { "skipped" } else { "passed" },
+                sw["stoke_sites"]
+            );
+            item["max_slowdown"] = json!(self.cfg.max_slowdown);
+            item["seconds"] = json!(self.started.elapsed().as_secs_f64());
+            fs::write(out.join("report.md"), &report)?;
+            println!("{report}");
+            write(&out.join("metrics.json"), &item)?;
+            return verified(out, true, true, !self.cfg.no_rtl);
+        }
+        bail!("no finalist passed both execution and hardware verification within the budget")
+    }
+}
+fn verified(out: &Path, hardware: bool, software: bool, gates: bool) -> Result<()> {
+    write(
+        &out.join("verification.json"),
+        &json!({"complete":true,"gate_execution_checked":gates,"basis_certified":true,"hardware_proved":hardware,"software_checked":software}),
+    )
+}
+fn main() -> Result<()> {
+    let cfg = Cli::parse();
+    ensure!(
+        cfg.max_slowdown.is_none_or(|v| v.is_finite() && v >= 1.),
+        "max-slowdown must be finite and >= 1"
+    );
+    let started = Instant::now();
+    let job = Job {
+        cfg: &cfg,
+        started,
+        deadline: started + Duration::from_secs(cfg.budget),
+    };
+    let mut isa = Isa::load(&cfg.isa)?;
+    let basis = lower::basis(&mut isa.b);
+    let out = &cfg.out;
+    if !matches!(
+        cfg.command,
+        Action::Verify { .. } | Action::Inspect { .. } | Action::Probe
+    ) {
+        fs::create_dir_all(out)?;
+        write(&out.join("verification.json"), &json!({"complete":false}))?;
+    }
+    match &cfg.command {
+        Action::Inspect { policy } => {
+            let p = read(policy)?;
+            let legal = isa.restrict(&p)?;
+            let barred = isa.b.not(legal);
+            let missing = isa.b.and(basis, barred);
+            println!(
+                "{}",
+                json!({"legal_words":isa.b.count(legal),"basis_certified":missing==0,
+                "missing_basis_words":isa.b.count(missing)})
+            );
+            Ok(())
+        }
+        Action::Probe => {
+            println!("{}", job.core(&mut isa)?.probes()?);
+            Ok(())
+        }
+        Action::Optimize { input } => job.optimize(input, &mut isa, basis),
+        Action::Specialize { policy } => {
+            let pol = read(policy)?;
+            let l = certified(&mut isa, &pol, basis)?;
+            let core = job.core(&mut isa)?;
+            let mut hw = job.hardware(out, &core, &isa, l)?;
+            hw["baseline_mapped_area"] = json!(proof::synth(
+                &isa.def.hardware,
+                out,
+                &cfg.core,
+                &cfg.lib,
+                "baseline",
+                remaining(job.deadline)?.min(30)
+            )?);
+            job.prove(out, &isa, l, &core)?;
+            describe(out, &pol, &isa, l)?;
+            write(&out.join("metrics.json"), &hw)?;
+            println!("{hw}");
+            verified(out, true, false, false)
+        }
+        Action::Rewrite { policy, input } => {
+            let pol = read(policy)?;
+            let l = certified(&mut isa, &pol, basis)?;
+            let (p, baseline) = job.compile(input, &isa)?;
+            let mut db = Database::open(&cfg)?;
+            db.improve(
+                &rewrite::profile(&p, &baseline),
+                &isa.b,
+                &[l],
+                cfg.searches,
+                job.deadline,
+            );
+            db.save(&cfg)?;
+            let stats = job.translate(out, &isa, l, &p, &baseline, &db.book)?;
+            describe(out, &pol, &isa, l)?;
+            program::disasm(out)?;
+            write(&out.join("metrics.json"), &stats)?;
+            println!("{stats}");
+            verified(out, false, true, false)
+        }
+        Action::Verify {
+            directory,
+            software_only,
+        } => {
+            write(
+                &directory.join("verification.json"),
+                &json!({"complete":false}),
+            )?;
+            let definition: Value =
+                serde_json::from_slice(&fs::read(directory.join("isa-definition.json"))?)?;
+            ensure!(
+                definition == serde_json::to_value(&isa.def)?,
+                "pass --isa with the original ISA definition"
+            );
+            let l = certified(
+                &mut isa,
+                &read(&directory.join("restricted-isa.json"))?,
+                basis,
+            )?;
+            ensure!(
+                fs::read_to_string(directory.join("instruction_legal.v"))?
+                    == proof::monitor(&isa.b, l),
+                "instruction monitor does not match policy"
+            );
+            let p = Program::load(&directory.join("application_original.elf"))?;
+            let q = Program::load(&directory.join("application_rewritten.elf"))?;
+            rewrite::validate(&p, &isa.b, isa.base)?;
+            rewrite::validate(&q, &isa.b, l)?;
+            let selected: Vec<database::Recipe> =
+                serde_json::from_slice(&fs::read(directory.join("selected-rewrites.json"))?)?;
+            let mut book = Book::default();
+            for r in &selected {
+                book.put(r.clone());
+            }
+            let plan = rewrite::rewrite(&p, &isa.b, l, &book)?;
+            ensure!(plan.learned == selected, "STOKE audit records differ");
+            plan.audit(&p, &q, directory, remaining(job.deadline)?.min(20))?;
+            let original = arm::run(&p, cfg.limit, job.deadline)?;
+            let rewritten = arm::run(&q, cfg.limit, job.deadline)?;
+            ensure!(
+                original.same(&rewritten)
+                    && original.stdout == fs::read(directory.join("stdout.bin"))?,
+                "execution or output mismatch"
+            );
+            let metrics: Value =
+                serde_json::from_slice(&fs::read(directory.join("metrics.json"))?)?;
+            let sw = metrics.get("software").unwrap_or(&metrics);
+            ensure!(
+                sw["cycles"] == rewritten.cycles
+                    && sw["original_cycles"] == original.cycles
+                    && sw["status"] == original.status,
+                "saved execution metrics differ"
+            );
+            if let Some(cap) = metrics["max_slowdown"].as_f64() {
+                ensure!(
+                    rewritten.cycles as f64 <= cap * original.cycles as f64,
+                    "measured slowdown exceeds cap"
+                );
+            }
+            if *software_only {
+                if !cfg.no_rtl {
+                    for (label, run) in [("original", &original), ("rewritten", &rewritten)] {
+                        rtl::measure(
+                            &directory.join("gate-original"),
+                            &cfg.core,
+                            &cfg.lib,
+                            &directory.join(format!("application_{label}.elf")),
+                            &original,
+                            run.cycles,
+                            job.deadline,
+                        )?;
+                    }
+                }
+                println!("Software legality, proof replay and execution passed.");
+                return verified(directory, false, true, !cfg.no_rtl);
+            }
+            let core = job.core(&mut isa)?;
+            let src = directory.join("core_specialized.v");
+            if !cfg.sat && fs::read(&src)? == fs::read(&cfg.core)? {
+                fs::write(
+                    directory.join("proof.log"),
+                    "Reference selected. Netlists are identical.\n",
+                )?;
+            } else {
+                job.prove(directory, &isa, l, &core)?;
+            }
+            // Rebuild the mapped output using the same synthesis flow. This
+            // detects stale or edited artifacts while still trusting the mapper.
+            proof::synth(
+                &isa.def.hardware,
+                directory,
+                &src,
+                &cfg.lib,
+                "remapped",
+                remaining(job.deadline)?.min(30),
+            )?;
+            ensure!(
+                fs::read(directory.join("remapped.v"))?
+                    == fs::read(directory.join("core_resynthesized.v"))?,
+                "mapped Verilog differs from reproducible synthesis, check Yosys and ABC versions"
+            );
+            if !cfg.no_rtl {
+                rtl::measure(
+                    &directory.join("gate-original"),
+                    &cfg.core,
+                    &cfg.lib,
+                    &directory.join("application_original.elf"),
+                    &original,
+                    original.cycles,
+                    job.deadline,
+                )?;
+                let selected = metrics["trial"]
+                    .as_u64()
+                    .map_or_else(|| "reference".into(), |i| format!("trial-{i}"));
+                rtl::measure(
+                    &directory.join(selected).join("gate-specialized"),
+                    &src,
+                    &cfg.lib,
+                    &directory.join("application_rewritten.elf"),
+                    &original,
+                    rewritten.cycles,
+                    job.deadline,
+                )?;
+            }
+            println!("Legality, execution, constrained hardware equivalence and remapping passed.");
+            verified(directory, true, true, !cfg.no_rtl)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn arm() -> Isa {
+        Isa::load(Path::new("isa/arm.json")).unwrap()
+    }
+    #[test]
+    fn imported_policy_matches_arm_intersection() -> Result<()> {
+        use isa_minimization::{candidate_io, field_policy};
+        let mut a = arm();
+        let path = Path::new("tests/fixtures/arraysum.json");
+        let target = stoke_arm::isa();
+        let cand = candidate_io::read_candidate(path, &target).map_err(anyhow::Error::msg)?;
+        let raw = field_policy::compile(&mut a.b, &field_policy::fields(&target, &cand)?);
+        assert_eq!(a.b.count(raw), 934801140);
+        let imported = a.restrict(&read(path)?)?;
+        assert_eq!(imported, a.b.and(raw, a.base));
+        let basis = lower::basis(&mut a.b);
+        assert!(certified(&mut a, &read(path)?, basis).is_err());
+        Ok(())
+    }
+    #[test]
+    fn shared_and_scoped_fields() -> Result<()> {
+        let mut isa = arm();
+        let b = lower::basis(&mut isa.b);
+        let l = certified(&mut isa, &read(Path::new("isa/shift-bit.json"))?, b)?;
+        for n in 0..32 {
+            for w in [0xe1a01002, 0xe7912003] {
+                assert_eq!(isa.b.test(l, w | (n << 7)), n & 2 == 0)
+            }
+        }
+        // The same bits represent another field for an immediate constant.
+        assert!(isa.b.test(l, 0xe3a01102));
+        let p = serde_json::from_str(
+            r#"{"exclude":[{"all":[{"form":"half_imm"},{"field":"half_offset","range":[32,35]}]},{"all":[{"form":"mem_reg"},{"field":"rd","same":"rn"}]}]}"#,
+        )?;
+        let l = certified(&mut isa, &p, b)?;
+        for (w, ok) in [
+            (0xe1d142b3, false),
+            (0xe1d142b4, true),
+            (0xe7911003, false),
+            (0xe7912003, true),
+        ] {
+            assert_eq!(isa.b.test(l, w), ok, "{w:x}")
+        }
+        Ok(())
+    }
+    #[test]
+    fn register_only_alu_is_programmable() -> Result<()> {
+        let mut isa = arm();
+        let basis = lower::basis(&mut isa.b);
+        let p =
+            serde_json::from_str(r#"{"exclude":[{"form":"dp_imm"},{"field":"opcode","eq":1}]}"#)?;
+        let legal = certified(&mut isa, &p, basis)?;
+        assert!(!isa.b.test(legal, 0xe3a0_0001));
+        assert!(!isa.b.test(legal, 0xe020_1002));
+        Ok(())
+    }
+    #[test]
+    fn incomplete_isas_rejected() -> Result<()> {
+        let mut isa = arm();
+        let basis = lower::basis(&mut isa.b);
+        for text in [
+            r#"{"exclude":[{"field":"l","eq":0}]}"#,
+            r#"{"exclude":[{"form":"branch"}]}"#,
+        ] {
+            assert!(certified(&mut isa, &serde_json::from_str(text)?, basis).is_err())
+        }
+        assert!(
+            isa.restrict(&serde_json::from_str(
+                r#"{"exclude":[{"field":"typo","eq":0}]}"#
+            )?)
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn gates_and_proof() -> Result<()> {
+        let mut isa = arm();
+        let core = Core::load(
+            Path::new("examples/arm32_core_syn.v"),
+            Path::new("examples/NangateOpenCellLibrary_typical.lib"),
+            &isa.def.hardware,
+            &mut isa.b,
+        )?;
+        assert_eq!(core.count, 3796);
+        assert!((core.area - 6968.668).abs() < 0.001);
+        for name in ["no-multiply", "shift-bit", "compact", "basis"] {
+            let l = isa.restrict(&read(&PathBuf::from(format!("isa/{name}.json")))?)?;
+            let t = core.trim(&isa.b, l);
+            if name == "no-multiply" {
+                assert!(t.area < 3000.)
+            }
+            let code = core.emit(&t);
+            let proof = core.prove_pairs(&isa.b, l, &code)?;
+            // Include every port bit and state cell input on the sample core.
+            assert!(proof.contains("312 output/state pins"));
+            assert!(
+                core.prove_pairs(&isa.b, l, &code.replace("1'b0", "1'b1"))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn symbolic_identities() -> Result<()> {
+        let z = std::process::Command::new("z3")
+            .arg("tests/rules.smt2")
+            .output()?;
+        assert!(z.status.success());
+        assert_eq!(z.stdout, b"unsat\n");
+        Ok(())
+    }
+}

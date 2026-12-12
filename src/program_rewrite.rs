@@ -1,27 +1,15 @@
-use std::{
-    collections::HashSet,
-    env,
-    ffi::OsString,
-    fs,
-    path::{Component, PathBuf},
-    process::Command,
-    time::Instant,
-};
+use std::{collections::HashSet, fs, path::PathBuf, process::Command, time::Instant};
 
 use colored::Colorize;
 use rayon::prelude::*;
 
 use crate::{
     constants::{
-        GREENTHUMB_CANDIDATE_SIZE, GREENTHUMB_CORES, GREENTHUMB_MAX_SPILLED_REGS,
-        GREENTHUMB_MIN_SCRATCH_REGS, GREENTHUMB_NO_SPILL_RETRY_TIMEOUT_SECONDS,
-        GREENTHUMB_PERFORMANCE_COST_OPT, GREENTHUMB_PERFORMANCE_COST_SYN,
-        GREENTHUMB_REWRITE_MODE_FLAG, GREENTHUMB_SEARCH_MODE_FLAG, GREENTHUMB_TIMEOUT_SECONDS,
-        THREAD_COUNT,
+        REWRITE_CANDIDATE_SIZE, REWRITE_MAX_SPILLED_REGS, REWRITE_MIN_SCRATCH_REGS,
+        REWRITE_NO_SPILL_RETRY_TIMEOUT_SECONDS, REWRITE_TIMEOUT_SECONDS, THREAD_COUNT,
     },
-    greenthumb_restrictions::{GreenthumbRestrictionOptions, GreenthumbRestrictionSet},
     isa_optimization::ISACandidate,
-    isa_specification::{ArchitecturalRegister, DecodedInstruction, ISA, StackDirection},
+    isa_specification::{ArchitecturalRegister, DecodedInstruction, ISA},
     program_analysis::{BasicBlock, ProgramAnalysis},
     rewrite_metrics::{
         AttemptReport, AttemptStage, CacheUsage, RewriteReport, RunReport, WindowReport,
@@ -53,7 +41,7 @@ pub trait ProgramRewriteUtil {
     /// of these labels at the start of this function.
     fn asm_preproc(&mut self, assembly_path: &PathBuf, library_files: &Vec<PathBuf>);
 
-    /// Write live-out register info in the format which Greenthumb is expecting (ISA specific)
+    /// Write live-out register info in the format which STOKE is expecting (ISA specific)
     fn write_live_out_info(
         &self,
         live_out_regs: &HashSet<ArchitecturalRegister>,
@@ -71,7 +59,7 @@ pub trait ProgramRewriteUtil {
     ) -> Option<String>;
 
     /// Replaces a basic block with its rewrite. The rewrite should
-    /// contain valid assembly syntax outputted by Greenthumb.
+    /// contain valid assembly syntax outputted by STOKE.
     fn replace_assembly(&self, basic_block: &BasicBlock, rewrite: String, assembly_path: &PathBuf);
 
     /// Replaces a single line of assembly with a valid rewrite
@@ -125,6 +113,19 @@ pub trait ProgramRewriteUtil {
     /// Opt in only when register-parametric ARM assembly and fresh proof are supported.
     fn supports_rewrite_templates(&self) -> bool {
         false
+    }
+
+    /// ISA-specific search adapter. None means no verified replacement.
+    fn synthesize(
+        &self,
+        _input: &PathBuf,
+        _info: &PathBuf,
+        _isa: &ISA,
+        _candidate: &ISACandidate,
+        _output: &PathBuf,
+        _seconds: u32,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     /// Prove a learned recipe in this concrete source, liveness, and stack context.
@@ -278,7 +279,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil + Sync>(
     let mut rewrite_blocks = Vec::new();
 
     for block in &program_analysis.program {
-        // Static instructions may not be included in GreenThumb block rewrites. Unsupported
+        // Static instructions may not be included in STOKE block rewrites. Unsupported
         // scratch-rewriteable static instructions should already have been expanded above.
         if block
             .instructions
@@ -316,7 +317,7 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil + Sync>(
         rewrite_blocks.push(block);
     }
 
-    let cache_file = rewrite_util.workdir().join("rewrite_templates.json");
+    let cache_file = rewrite_util.workdir().join("stoke_templates.json");
     let templates = RewriteTemplates::open(cache_file.clone());
     eprintln!(
         "Rewrite cache: loaded_templates={} file={}",
@@ -404,15 +405,15 @@ pub fn rewrite_program<'a, T: ProgramRewriteUtil + Sync>(
 fn run_rewrite_jobs<'a>(
     blocks: &[&'a BasicBlock],
     workers: usize,
-    run: impl Fn(&BasicBlock) -> Result<String, GreenthumbFailure> + Sync,
-) -> Result<Vec<(&'a BasicBlock, String)>, GreenthumbFailure> {
+    run: impl Fn(&BasicBlock) -> Result<String, SearchFailure> + Sync,
+) -> Result<Vec<(&'a BasicBlock, String)>, SearchFailure> {
     if blocks.is_empty() {
         return Ok(Vec::new());
     }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers.max(1).min(blocks.len()))
         .build()
-        .map_err(|err| GreenthumbFailure::from(err.to_string()))?;
+        .map_err(|err| SearchFailure::from(err.to_string()))?;
     let results = pool.install(|| {
         blocks
             .par_iter()
@@ -429,8 +430,8 @@ fn rewrite_block_or_instructions<T: ProgramRewriteUtil>(
     isa: &ISA,
     candidate: &ISACandidate,
     block: &BasicBlock,
-    search: &mut impl FnMut(&BasicBlock, &PathBuf, usize) -> Result<String, GreenthumbFailure>,
-) -> Result<String, GreenthumbFailure> {
+    search: &mut impl FnMut(&BasicBlock, &PathBuf, usize) -> Result<String, SearchFailure>,
+) -> Result<String, SearchFailure> {
     let started = Instant::now();
     let case_dir = util
         .workdir()
@@ -460,8 +461,8 @@ fn rewrite_block_or_instructions<T: ProgramRewriteUtil>(
     )
     .and_then(|rewrite| {
         util.validate_rewrite(&rewrite).map_err(|reason| {
-            GreenthumbFailure::from(format!(
-                "GreenThumb rewrite at {}:{} cannot assemble for the target: {reason}",
+            SearchFailure::from(format!(
+                "STOKE rewrite at {}:{} cannot assemble for the target: {reason}",
                 origin.0.display(),
                 origin.1 + 1,
             ))
@@ -504,9 +505,9 @@ fn rewrite_block_or_instructions_inner<T: ProgramRewriteUtil>(
     isa: &ISA,
     candidate: &ISACandidate,
     block: &BasicBlock,
-    search: &mut impl FnMut(&BasicBlock, &PathBuf, usize) -> Result<String, GreenthumbFailure>,
+    search: &mut impl FnMut(&BasicBlock, &PathBuf, usize) -> Result<String, SearchFailure>,
     split: &mut bool,
-) -> Result<String, GreenthumbFailure> {
+) -> Result<String, SearchFailure> {
     let case_dir = util
         .workdir()
         .join(format!("block_{}", block.start_instruction_idx));
@@ -514,7 +515,7 @@ fn rewrite_block_or_instructions_inner<T: ProgramRewriteUtil>(
         .instructions
         .len()
         .saturating_mul(2)
-        .clamp(2, GREENTHUMB_CANDIDATE_SIZE);
+        .clamp(2, REWRITE_CANDIDATE_SIZE);
     let failure = match search(block, &case_dir, size) {
         Ok(rewrite) => return Ok(rewrite),
         Err(failure) if failure.retry_with_spills && block.instructions.len() > 1 => failure,
@@ -524,7 +525,7 @@ fn rewrite_block_or_instructions_inner<T: ProgramRewriteUtil>(
     let origin = util.source_location(block.instructions[0].assembly_line);
     *split = true;
     eprintln!(
-        "GreenThumb exhausted block retries at {}:{}; retrying each unsupported instruction separately.",
+        "STOKE exhausted block retries at {}:{}; retrying each unsupported instruction separately.",
         origin.0.display(),
         origin.1 + 1
     );
@@ -559,7 +560,7 @@ fn rewrite_block_or_instructions_inner<T: ProgramRewriteUtil>(
         // instruction with the maximum random program length. Splitting does not recurse.
         let rewrite = search(singleton, &dir, size).map_err(|err| {
             let origin = util.source_location(instruction.assembly_line);
-            GreenthumbFailure {
+            SearchFailure {
                 retry_with_spills: err.retry_with_spills,
                 message: format!(
                     "{}\nInstruction fallback failed at {}:{} (instruction {index}).\n{}",
@@ -589,11 +590,10 @@ fn search_rewrite_block<T: ProgramRewriteUtil>(
     search_size: usize,
     templates: &RewriteTemplates,
     isolated: bool,
-) -> Result<String, GreenthumbFailure> {
+) -> Result<String, SearchFailure> {
     let started = Instant::now();
     fs::create_dir_all(case_dir)?;
     let input = case_dir.join("input.s");
-    let restrict = case_dir.join("restrict.rkt");
     let assembly = block
         .instructions
         .iter()
@@ -602,15 +602,6 @@ fn search_rewrite_block<T: ProgramRewriteUtil>(
         .join("\n");
     fs::write(&input, format!("{assembly}\n"))?;
     util.write_live_out_info(&block.live_out_regs, &case_dir.join("input.s.info"));
-    let restrictions = GreenthumbRestrictionSet::from_candidate(
-        isa,
-        candidate,
-        &GreenthumbRestrictionOptions {
-            exclude_branches: true,
-            ..Default::default()
-        },
-    );
-    fs::write(&restrict, restrictions.to_racket_default_deny())?;
     let origin = util.source_location(block.instructions[0].assembly_line);
     let mut attempts = Vec::new();
     let result = rewrite_with_scratch_spills(
@@ -625,7 +616,7 @@ fn search_rewrite_block<T: ProgramRewriteUtil>(
         &mut |input, output, size, resources| {
             let started = Instant::now();
             let mut cache = CacheUsage::default();
-            let result = cached_run_greenthumb(
+            let result = cached_search(
                 util,
                 isa,
                 candidate,
@@ -637,7 +628,7 @@ fn search_rewrite_block<T: ProgramRewriteUtil>(
                 &origin,
                 &mut cache,
                 &mut |input, output, size, resources| {
-                    try_run_greenthumb(isa, input, &restrict, output, size, resources, &origin)
+                    search_assembly(util, isa, candidate, input, output, size, resources)
                 },
             );
             let report = AttemptReport {
@@ -689,7 +680,7 @@ fn search_rewrite_block<T: ProgramRewriteUtil>(
     result
 }
 
-fn cached_run_greenthumb<T: ProgramRewriteUtil>(
+fn cached_search<T: ProgramRewriteUtil>(
     util: &T,
     isa: &ISA,
     candidate: &ISACandidate,
@@ -697,16 +688,16 @@ fn cached_run_greenthumb<T: ProgramRewriteUtil>(
     input: &PathBuf,
     output: &PathBuf,
     size: usize,
-    resources: GreenthumbResources,
+    resources: SearchResources,
     origin: &(PathBuf, usize),
     usage: &mut CacheUsage,
     search: &mut impl FnMut(
         &PathBuf,
         &PathBuf,
         usize,
-        GreenthumbResources,
-    ) -> Result<PathBuf, GreenthumbFailure>,
-) -> Result<PathBuf, GreenthumbFailure> {
+        SearchResources,
+    ) -> Result<PathBuf, SearchFailure>,
+) -> Result<PathBuf, SearchFailure> {
     if !util.supports_rewrite_templates() {
         usage.searches += 1;
         return search(input, output, size, resources);
@@ -770,7 +761,7 @@ fn cached_run_greenthumb<T: ProgramRewriteUtil>(
     }
     usage.searches += 1;
     let best = search(input, output, size, resources)?;
-    // The only learning point is after GreenThumb's success and best.info checks.
+    // Learn only after the assembled words pass the fresh proof.
     let replacement = fs::read_to_string(&best)?;
     if let Err(reason) = templates.learn(&source, &replacement, output.clone()) {
         eprintln!("Could not persist learned rewrite template: {reason}");
@@ -778,35 +769,13 @@ fn cached_run_greenthumb<T: ProgramRewriteUtil>(
     Ok(best)
 }
 
-pub fn run_greenthumb(
-    isa: &ISA,
-    input_s: &PathBuf,
-    restrict: &PathBuf,
-    output_dir: &PathBuf,
-    search_size: usize,
-    origin: &(PathBuf, usize),
-) -> PathBuf {
-    let best = try_run_greenthumb(
-        isa,
-        input_s,
-        restrict,
-        output_dir,
-        search_size,
-        GreenthumbResources::default(),
-        origin,
-    )
-    .unwrap_or_else(|err| panic!("{}", err.message));
-    report_rewrite_success(origin, "GreenThumb");
-    best
-}
-
 #[derive(Debug)]
-struct GreenthumbFailure {
+struct SearchFailure {
     retry_with_spills: bool,
     message: String,
 }
 
-impl From<String> for GreenthumbFailure {
+impl From<String> for SearchFailure {
     fn from(message: String) -> Self {
         Self {
             retry_with_spills: false,
@@ -815,14 +784,14 @@ impl From<String> for GreenthumbFailure {
     }
 }
 
-impl From<std::io::Error> for GreenthumbFailure {
+impl From<std::io::Error> for SearchFailure {
     fn from(error: std::io::Error) -> Self {
         error.to_string().into()
     }
 }
 
 #[derive(Clone, Copy)]
-struct GreenthumbResources {
+struct SearchResources {
     min_scratch_regs: u32,
     allow_stack_scratch: bool,
     timeout_seconds: u32,
@@ -830,183 +799,53 @@ struct GreenthumbResources {
     saved_registers: usize,
 }
 
-impl Default for GreenthumbResources {
+impl Default for SearchResources {
     fn default() -> Self {
         Self {
-            min_scratch_regs: GREENTHUMB_MIN_SCRATCH_REGS,
+            min_scratch_regs: REWRITE_MIN_SCRATCH_REGS,
             allow_stack_scratch: true,
-            timeout_seconds: GREENTHUMB_TIMEOUT_SECONDS,
+            timeout_seconds: REWRITE_TIMEOUT_SECONDS,
             stage: AttemptStage::Initial,
             saved_registers: 0,
         }
     }
 }
 
-fn try_run_greenthumb(
+// A solver timeout or unsuccessful walk is a miss, never a proof. Preserve the
+// existing split and spill machinery so each retry has its own live-out set.
+fn search_assembly<T: ProgramRewriteUtil>(
+    util: &T,
     isa: &ISA,
-    input_s: &PathBuf,
-    restrict: &PathBuf,
-    output_dir: &PathBuf,
-    search_size: usize,
-    resources: GreenthumbResources,
-    origin: &(PathBuf, usize),
-) -> Result<PathBuf, GreenthumbFailure> {
-    if output_dir.exists() {
-        fs::remove_dir_all(output_dir).unwrap_or_else(|err| {
-            panic!("failed to clear prior GreenThumb output dir {output_dir:?}: {err}")
-        });
-    }
-    fs::create_dir_all(output_dir).unwrap_or_else(|err| {
-        panic!("failed to create GreenThumb output dir {output_dir:?}: {err}")
-    });
-
-    let input_s = input_s
-        .canonicalize()
-        .unwrap_or_else(|err| panic!("failed to resolve GreenThumb input {input_s:?}: {err}"));
-    let restrict = restrict.canonicalize().unwrap_or_else(|err| {
-        panic!("failed to resolve GreenThumb restriction file {restrict:?}: {err}")
-    });
-    let output_dir = output_dir.canonicalize().unwrap_or_else(|err| {
-        panic!("failed to resolve GreenThumb output dir {output_dir:?}: {err}")
-    });
-
-    // GreenThumb stat% derives its metadata directory by splitting a path on "/";
-    // an absolute path loses the root component. Supply a path relative to our cwd.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut greenthumb_output = PathBuf::new();
-    for _ in manifest_dir
-        .components()
-        .filter(|part| matches!(part, Component::Normal(_)))
-    {
-        greenthumb_output.push("..");
-    }
-    greenthumb_output.push(output_dir.strip_prefix("/").expect("absolute output dir"));
-
-    let stack_direction = match isa.sp.direction {
-        StackDirection::Upwards => "upwards",
-        StackDirection::Downwards => "downwards",
-    };
-    let stack_args = if resources.allow_stack_scratch {
-        vec![
-            "--stack-pointer-reg".to_string(),
-            isa.sp.register.identifier.to_string(),
-            "--stack-scratch-size".to_string(),
-            isa.sp.stack_size.to_string(),
-            "--stack-direction".to_string(),
-            stack_direction.to_string(),
-        ]
-    } else {
-        Vec::new()
-    };
-
-    let output = Command::new("racket")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("PATH", greenthumb_path())
-        .arg("greenthumb/arm/optimize.rkt")
-        .arg(GREENTHUMB_SEARCH_MODE_FLAG)
-        .arg(GREENTHUMB_REWRITE_MODE_FLAG)
-        .arg("--solver")
-        .arg("z3")
-        .arg("-c")
-        .arg(GREENTHUMB_CORES.to_string())
-        .arg("-t")
-        .arg(resources.timeout_seconds.to_string())
-        .arg("-n")
-        .arg(search_size.to_string())
-        .arg("-d")
-        .arg(&greenthumb_output)
-        .arg("--restrict")
-        .arg(&restrict)
-        .args(stack_args)
-        .arg("--min-scratch-regs")
-        .arg(resources.min_scratch_regs.to_string())
-        .arg("--performance-cost-syn")
-        .arg(GREENTHUMB_PERFORMANCE_COST_SYN.to_string())
-        .arg("--performance-cost-opt")
-        .arg(GREENTHUMB_PERFORMANCE_COST_OPT.to_string())
-        .arg(&input_s)
-        .output()
-        .unwrap_or_else(|err| panic!("failed to run GreenThumb optimizer: {err}"));
-
-    fs::write(output_dir.join("stdout.log"), &output.stdout).expect("save GreenThumb stdout");
-    fs::write(output_dir.join("stderr.log"), &output.stderr).expect("save GreenThumb stderr");
-
-    if !output.status.success() {
-        let message = format!(
-            "GreenThumb optimizer failed for {}:{} with status {}\nstdout:\n{}\nstderr:\n{}",
-            origin.0.display(),
-            origin.1 + 1,
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return Err(GreenthumbFailure {
-            retry_with_spills: is_retryable_greenthumb_failure(&message),
-            message,
-        });
-    }
-
-    let best_s = output_dir.join("best.s");
-    if !best_s.exists() {
-        return Err(GreenthumbFailure {
+    candidate: &ISACandidate,
+    input: &PathBuf,
+    output: &PathBuf,
+    _size: usize,
+    resources: SearchResources,
+) -> Result<PathBuf, SearchFailure> {
+    fs::create_dir_all(output)?;
+    let info = input.with_extension("s.info");
+    let text = util
+        .synthesize(
+            input,
+            &info,
+            isa,
+            candidate,
+            output,
+            resources.timeout_seconds,
+        )?
+        .ok_or_else(|| SearchFailure {
             retry_with_spills: true,
-            message: format!(
-                "GreenThumb optimizer completed for {}:{} but did not produce {best_s:?}\nstdout:\n{}\nstderr:\n{}",
-                origin.0.display(),
-                origin.1 + 1,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        });
+            message: "STOKE found no verified replacement".into(),
+        })?;
+    ensure_candidate_supported(util, isa, candidate, &text)?;
+    // Re-decode what will actually be assembled. A disassembly alias or
+    // assembler substitution must not invalidate the proof of the raw words.
+    if !util.prove_rewrite(input, &text, &info, isa, &output.join("proof"), false)? {
+        return Err(String::from("assembled STOKE output failed verification").into());
     }
-
-    // `optimize.rkt` writes `best.s` after optimization returns, so the file alone only proves that
-    // GreenThumb produced some printable program. `stat.rkt` writes `best.info` from
-    // `update-best-correct`, which is the point where the search has identified a correct candidate.
-    // For program rewriting we require that stronger signal; replacing assembly with fallback output
-    // would silently leave an invalid block in place under the restricted ISA.
-    let proof_files: Vec<_> = fs::read_dir(&output_dir)
-        .unwrap_or_else(|err| panic!("failed to list GreenThumb output {output_dir:?}: {err}"))
-        .map(|entry| entry.expect("GreenThumb output entry").path())
-        .filter(|path| path.is_dir())
-        .map(|path| path.join("best.info"))
-        .filter(|path| path.is_file())
-        .collect();
-    if proof_files.is_empty() {
-        return Err(GreenthumbFailure {
-            retry_with_spills: true,
-            message: format!(
-                "GreenThumb produced {best_s:?} for {}:{}, but no worker wrote best.info; no proven rewrite was found\nstdout:\n{}\nstderr:\n{}",
-                origin.0.display(),
-                origin.1 + 1,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        });
-    }
-    let best_info = &proof_files[0];
-    let best_info_contents = fs::read_to_string(best_info)
-        .unwrap_or_else(|err| panic!("failed to read GreenThumb proof {best_info:?}: {err}"));
-
-    let mut lines = best_info_contents.lines();
-    let cost = lines.next().and_then(|line| line.parse::<u64>().ok());
-    let len = lines.next().and_then(|line| line.parse::<u64>().ok());
-    if cost.is_none() || len.is_none() {
-        return Err(GreenthumbFailure {
-            retry_with_spills: false,
-            message: format!(
-                "GreenThumb rewrite metadata in {best_info:?} was malformed: {best_info_contents:?}"
-            ),
-        });
-    }
-
-    Ok(best_s)
-}
-
-fn is_retryable_greenthumb_failure(message: &str) -> bool {
-    reports_scratch_shortage(message)
-        || message
-            .contains("parallel-driver: no candidate satisfying ARM32 ISA restrictions was found")
+    let best = output.join("best.s");
+    fs::write(&best, text)?;
+    Ok(best)
 }
 
 fn reports_scratch_shortage(message: &str) -> bool {
@@ -1025,25 +864,20 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
     output: &PathBuf,
     search_size: usize,
     origin: &(PathBuf, usize),
-    run: &mut impl FnMut(
-        &PathBuf,
-        &PathBuf,
-        usize,
-        GreenthumbResources,
-    ) -> Result<PathBuf, GreenthumbFailure>,
-) -> Result<String, GreenthumbFailure> {
-    let failure = match run(input, output, search_size, GreenthumbResources::default()) {
-        Ok(path) => return fs::read_to_string(path).map_err(GreenthumbFailure::from),
+    run: &mut impl FnMut(&PathBuf, &PathBuf, usize, SearchResources) -> Result<PathBuf, SearchFailure>,
+) -> Result<String, SearchFailure> {
+    let failure = match run(input, output, search_size, SearchResources::default()) {
+        Ok(path) => return fs::read_to_string(path).map_err(SearchFailure::from),
         Err(failure) if failure.retry_with_spills => failure,
         Err(failure) => return Err(failure),
     };
     let mut last_failure = failure.message;
     if !reports_scratch_shortage(&last_failure) {
         eprintln!(
-            "GreenThumb found no rewrite at {}:{} without reporting a scratch-register shortage; retrying without spills for {} seconds.",
+            "STOKE found no rewrite at {}:{} without reporting a scratch-register shortage; retrying without spills for {} seconds.",
             origin.0.display(),
             origin.1 + 1,
-            GREENTHUMB_NO_SPILL_RETRY_TIMEOUT_SECONDS
+            REWRITE_NO_SPILL_RETRY_TIMEOUT_SECONDS
         );
         // A separate output directory preserves the first attempt's logs and
         // starts a fresh search with the original input and live-out constraints.
@@ -1055,13 +889,13 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
             input,
             &retry_output,
             search_size,
-            GreenthumbResources {
-                timeout_seconds: GREENTHUMB_NO_SPILL_RETRY_TIMEOUT_SECONDS,
+            SearchResources {
+                timeout_seconds: REWRITE_NO_SPILL_RETRY_TIMEOUT_SECONDS,
                 stage: AttemptStage::LongerNoSpill,
                 ..Default::default()
             },
         ) {
-            Ok(path) => return fs::read_to_string(path).map_err(GreenthumbFailure::from),
+            Ok(path) => return fs::read_to_string(path).map_err(SearchFailure::from),
             Err(failure) if failure.retry_with_spills => last_failure = failure.message,
             Err(failure) => return Err(failure),
         }
@@ -1069,19 +903,19 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
     let plans = util
         .scratch_spill_plans(block, isa)
         .into_iter()
-        .filter(|plan| plan.registers.len() <= GREENTHUMB_MAX_SPILLED_REGS)
+        .filter(|plan| plan.registers.len() <= REWRITE_MAX_SPILLED_REGS)
         .collect::<Vec<_>>();
     if plans.is_empty() {
-        return Err(GreenthumbFailure {
+        return Err(SearchFailure {
             retry_with_spills: true,
             message: format!(
-                "{last_failure}\nNo safe scratch-register spill plan is available within the {GREENTHUMB_MAX_SPILLED_REGS}-register spill limit."
+                "{last_failure}\nNo safe scratch-register spill plan is available within the {REWRITE_MAX_SPILLED_REGS}-register spill limit."
             ),
         });
     }
     for (index, plan) in plans.iter().enumerate() {
         eprintln!(
-            "GreenThumb found no rewrite at {}:{}; retrying with {} stack-saved scratch register(s).",
+            "STOKE found no rewrite at {}:{}; retrying with {} stack-saved scratch register(s).",
             origin.0.display(),
             origin.1 + 1,
             plan.registers.len()
@@ -1105,7 +939,7 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
             &retry_input,
             &case_dir.join("out"),
             search_size,
-            GreenthumbResources {
+            SearchResources {
                 min_scratch_regs: plan.scratch_register_count,
                 stage: AttemptStage::Spill,
                 saved_registers: plan.registers.len(),
@@ -1119,7 +953,7 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
             }
             Err(failure) => return Err(failure),
         };
-        let inner = fs::read_to_string(path).map_err(GreenthumbFailure::from)?;
+        let inner = fs::read_to_string(path).map_err(SearchFailure::from)?;
         let prologue = match legalize_spill_sequence(
             util,
             isa,
@@ -1155,10 +989,10 @@ fn rewrite_with_scratch_spills<T: ProgramRewriteUtil>(
         fs::write(case_dir.join("wrapped.s"), &rewrite).map_err(|err| err.to_string())?;
         return Ok(rewrite);
     }
-    Err(GreenthumbFailure {
+    Err(SearchFailure {
         retry_with_spills: true,
         message: format!(
-            "{last_failure}\nGreenThumb exhausted the safe scratch-register spill retries (limit: {GREENTHUMB_MAX_SPILLED_REGS} saved registers)."
+            "{last_failure}\nSTOKE exhausted the safe scratch-register spill retries (limit: {REWRITE_MAX_SPILLED_REGS} saved registers)."
         ),
     })
 }
@@ -1186,13 +1020,8 @@ fn legalize_spill_sequence<T: ProgramRewriteUtil>(
     candidate: &ISACandidate,
     sequence: &[String],
     case_dir: &PathBuf,
-    run: &mut impl FnMut(
-        &PathBuf,
-        &PathBuf,
-        usize,
-        GreenthumbResources,
-    ) -> Result<PathBuf, GreenthumbFailure>,
-) -> Result<String, GreenthumbFailure> {
+    run: &mut impl FnMut(&PathBuf, &PathBuf, usize, SearchResources) -> Result<PathBuf, SearchFailure>,
+) -> Result<String, SearchFailure> {
     let mut legalized = Vec::new();
     for (index, instruction) in sequence.iter().enumerate() {
         if ensure_candidate_supported(util, isa, candidate, instruction).is_ok() {
@@ -1217,7 +1046,7 @@ fn legalize_spill_sequence<T: ProgramRewriteUtil>(
         // SP adjustments needlessly hard to synthesize. Keep the full budget
         // available, but increase the search length only after a failed search.
         let mut last_failure = None;
-        for size in (2..=GREENTHUMB_CANDIDATE_SIZE).step_by(2) {
+        for size in (2..=REWRITE_CANDIDATE_SIZE).step_by(2) {
             eprintln!(
                 "Legalizing spill instruction `{instruction}` with up to {size} instructions."
             );
@@ -1225,7 +1054,7 @@ fn legalize_spill_sequence<T: ProgramRewriteUtil>(
                 &input,
                 &dir.join(format!("out_{size}")),
                 size,
-                GreenthumbResources {
+                SearchResources {
                     min_scratch_regs: 0,
                     allow_stack_scratch: false,
                     stage: AttemptStage::SpillLegalization,
@@ -1262,17 +1091,6 @@ fn report_rewrite_success(origin: &(PathBuf, usize), kind: &str) {
         )
         .cyan()
     );
-}
-
-fn greenthumb_path() -> OsString {
-    let mut paths = Vec::new();
-    if let Some(home) = env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join("racket/bin"));
-    }
-    if let Some(existing) = env::var_os("PATH") {
-        paths.extend(env::split_paths(&existing));
-    }
-    env::join_paths(paths).expect("failed to construct PATH for GreenThumb")
 }
 
 pub struct LabelAllocator {

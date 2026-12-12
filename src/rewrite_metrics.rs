@@ -156,7 +156,7 @@ impl RewriteReport {
             .filter(|window| window.succeeded)
             .count();
         format!(
-            "GreenThumb rewrite succeeded at {}:{}. [block={} route={} cache_used={} {} isolated={}/{} elapsed={:.2}s]",
+            "STOKE rewrite succeeded at {}:{}. [block={} route={} cache_used={} {} isolated={}/{} elapsed={:.2}s]",
             self.source_file.display(),
             self.source_line,
             self.instruction_index,
@@ -196,7 +196,7 @@ impl WindowReport {
         let mut totals = Totals::default();
         totals.include(self);
         format!(
-            "GreenThumb rewrite succeeded at {}:{}. [instruction={} scope=isolated cache_used={} {} elapsed={:.2}s]",
+            "STOKE rewrite succeeded at {}:{}. [instruction={} scope=isolated cache_used={} {} elapsed={:.2}s]",
             self.source_file.display(),
             self.source_line,
             self.instruction_index,
@@ -357,7 +357,7 @@ mod tests {
         };
         let line = report.success_line();
         for expected in [
-            "GreenThumb rewrite succeeded at main.s:1198.",
+            "STOKE rewrite succeeded at main.s:1198.",
             "route=split",
             "cache_used=true",
             "attempts=7",

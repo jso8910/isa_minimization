@@ -1,4 +1,4 @@
-//! Register-parametric recipes learned exclusively from proven GreenThumb results.
+//! Register-parametric recipes learned exclusively from proven STOKE results.
 //! Cache entries are hints: every instantiation must pass candidate checks and a new proof.
 
 use std::{
@@ -122,7 +122,7 @@ impl RewriteTemplates {
         }
     }
 
-    /// Only call with an output that GreenThumb proved correct, never a handwritten
+    /// Only call with an output that STOKE proved correct, never a handwritten
     /// scratch replacement or a speculative candidate from a failed search.
     pub(crate) fn learn(
         &self,
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn learned_result_is_parameterized_persisted_and_instantiated_with_new_registers() {
         let fixture = Fixture::new();
-        // Simulated GreenThumb output; production learning has exactly one post-proof entry point.
+        // Simulated STOKE output; production learning has exactly one post-proof entry point.
         fixture
             .cache
             .learn(

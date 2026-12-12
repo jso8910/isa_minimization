@@ -1,6 +1,8 @@
 use super::*;
+use crate::isa_specification::StackDirection;
 use crate::isa_specification::{InstructionForm, StackPointer};
 use std::collections::HashMap;
+use std::env;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[allow(dead_code)]
@@ -231,8 +233,8 @@ impl Fixture {
             &PathBuf,
             &PathBuf,
             usize,
-            GreenthumbResources,
-        ) -> Result<PathBuf, GreenthumbFailure>,
+            SearchResources,
+        ) -> Result<PathBuf, SearchFailure>,
     ) -> Result<String, String> {
         rewrite_with_scratch_spills(
             &self.util,
@@ -255,21 +257,21 @@ impl Drop for Fixture {
     }
 }
 
-fn scratch_shortage_failure() -> GreenthumbFailure {
-    GreenthumbFailure {
+fn scratch_shortage_failure() -> SearchFailure {
+    SearchFailure {
         retry_with_spills: true,
         message: "WARNING: compress-state-space: requested 2 scratch register(s), but only 0 non-PC ARM register(s) are free; continuing with 0.".into(),
     }
 }
 
-fn search_failure() -> GreenthumbFailure {
-    GreenthumbFailure {
+fn search_failure() -> SearchFailure {
+    SearchFailure {
         retry_with_spills: true,
         message: "parallel-driver: no candidate satisfying ARM32 ISA restrictions was found for window 0..2".into(),
     }
 }
 
-fn result(output: &PathBuf, text: &str) -> Result<PathBuf, GreenthumbFailure> {
+fn result(output: &PathBuf, text: &str) -> Result<PathBuf, SearchFailure> {
     fs::create_dir_all(output).unwrap();
     let path = output.join("best.s");
     fs::write(&path, text).unwrap();
@@ -303,7 +305,7 @@ fn search_without_shortage_gets_a_longer_fresh_attempt_before_spilling() {
             calls += 1;
             assert_eq!(input, &original_input);
             assert_eq!(size, 4);
-            assert_eq!(resources.min_scratch_regs, GREENTHUMB_MIN_SCRATCH_REGS);
+            assert_eq!(resources.min_scratch_regs, REWRITE_MIN_SCRATCH_REGS);
             assert!(resources.allow_stack_scratch);
             assert_eq!(
                 fs::read_to_string(&info).unwrap(),
@@ -394,7 +396,7 @@ fn fatal_error_in_longer_search_does_not_trigger_spills() {
             calls += 1;
             match calls {
                 1 => Err(search_failure()),
-                2 => Err(GreenthumbFailure {
+                2 => Err(SearchFailure {
                     retry_with_spills: false,
                     message: "parser error".into(),
                 }),
@@ -479,7 +481,7 @@ fn optimizer_errors_are_not_treated_as_register_pressure() {
     let failure = fixture
         .run(&mut |_, _, _, _| {
             calls += 1;
-            Err(GreenthumbFailure {
+            Err(SearchFailure {
                 retry_with_spills: false,
                 message: "parser error".into(),
             })
@@ -487,26 +489,6 @@ fn optimizer_errors_are_not_treated_as_register_pressure() {
         .unwrap_err();
     assert_eq!(failure, "parser error");
     assert_eq!(calls, 1);
-}
-
-#[test]
-fn driver_search_failure_is_retryable_even_without_a_scratch_warning() {
-    assert!(is_retryable_greenthumb_failure(
-        "parallel-driver: no candidate satisfying ARM32 ISA restrictions was found for window 0..1"
-    ));
-    assert!(is_retryable_greenthumb_failure(
-        "analyze-args: compressed machine config has only 0 scratch register(s), but 2 requested"
-    ));
-    assert!(reports_scratch_shortage(
-        "analyze-args: compressed machine config has only 0 scratch register(s), but 2 requested"
-    ));
-    assert!(reports_scratch_shortage(
-        &scratch_shortage_failure().message
-    ));
-    assert!(!reports_scratch_shortage(&search_failure().message));
-    assert!(!is_retryable_greenthumb_failure(
-        "arm-parser: unexpected token"
-    ));
 }
 
 #[test]
@@ -1089,7 +1071,7 @@ fn isolated_searches_use_the_normal_parent_window_length() {
         assert!(
             budgets
                 .iter()
-                .all(|size| *size == (length * 2).min(GREENTHUMB_CANDIDATE_SIZE))
+                .all(|size| *size == (length * 2).min(REWRITE_CANDIDATE_SIZE))
         );
         if length == 4 {
             assert_eq!(budgets, vec![8, 8, 8, 8]);
@@ -1218,7 +1200,7 @@ fn template_hit_is_rebound_candidate_checked_and_reproved_in_the_current_context
     fs::write(fixture.util.root.join("input.s"), "original r8,r9").unwrap();
     fs::write(fixture.util.root.join("input.s.info"), "0,8,13,z\n").unwrap();
     let mut usage = CacheUsage::default();
-    let best = cached_run_greenthumb(
+    let best = cached_search(
         &fixture.util,
         &fixture.isa,
         &fixture.candidate,
@@ -1226,7 +1208,7 @@ fn template_hit_is_rebound_candidate_checked_and_reproved_in_the_current_context
         &fixture.util.root.join("input.s"),
         &fixture.util.root.join("out"),
         4,
-        GreenthumbResources::default(),
+        SearchResources::default(),
         &fixture.util.source_location(0),
         &mut usage,
         &mut |_, _, _, _| panic!("a freshly proved hit must not run stochastic search"),
@@ -1263,7 +1245,7 @@ fn stale_template_proof_or_changed_isa_causes_a_search_instead_of_unsafe_reuse()
         fs::write(fixture.util.root.join("input.s.info"), "0,8,13,z\n").unwrap();
         let mut searches = 0;
         let mut usage = CacheUsage::default();
-        let best = cached_run_greenthumb(
+        let best = cached_search(
             &fixture.util,
             &fixture.isa,
             &fixture.candidate,
@@ -1271,7 +1253,7 @@ fn stale_template_proof_or_changed_isa_causes_a_search_instead_of_unsafe_reuse()
             &fixture.util.root.join("input.s"),
             &fixture.util.root.join("out"),
             4,
-            GreenthumbResources::default(),
+            SearchResources::default(),
             &fixture.util.source_location(0),
             &mut usage,
             &mut |_, output, _, _| {
@@ -1301,7 +1283,7 @@ fn failed_searches_never_create_learned_templates() {
     let file = fixture.util.root.join("templates.json");
     let cache = RewriteTemplates::open(file.clone());
     fs::write(fixture.util.root.join("input.s.info"), "0,13\n").unwrap();
-    let failure = cached_run_greenthumb(
+    let failure = cached_search(
         &fixture.util,
         &fixture.isa,
         &fixture.candidate,
@@ -1309,7 +1291,7 @@ fn failed_searches_never_create_learned_templates() {
         &fixture.util.root.join("input.s"),
         &fixture.util.root.join("out"),
         4,
-        GreenthumbResources::default(),
+        SearchResources::default(),
         &fixture.util.source_location(0),
         &mut CacheUsage::default(),
         &mut |_, _, _, _| Err(search_failure()),
@@ -1330,7 +1312,7 @@ fn completed_search_supplies_a_template_to_an_already_running_jobs_next_retry() 
     let mut searches = 0;
     let rewrite = fixture
         .run(&mut |input, output, size, resources| {
-            cached_run_greenthumb(
+            cached_search(
                 &fixture.util,
                 &fixture.isa,
                 &fixture.candidate,
@@ -1343,7 +1325,7 @@ fn completed_search_supplies_a_template_to_an_already_running_jobs_next_retry() 
                 &mut CacheUsage::default(),
                 &mut |_, _, _, _| {
                     searches += 1;
-                    // Model a second GreenThumb job publishing its proved result while
+                    // Model a second STOKE job publishing its proved result while
                     // the first job is still searching. The next attempt must see it.
                     cache
                         .learn(
@@ -1372,8 +1354,7 @@ fn completed_search_supplies_a_template_to_an_already_running_jobs_next_retry() 
 }
 
 #[test]
-#[ignore = "end-to-end learned-cache smoke test; runs real GreenThumb and ARM tools"]
-fn real_greenthumb_result_is_learned_and_reused_without_another_search() {
+fn real_stoke_result_is_learned_and_reused_without_another_search() {
     #[allow(dead_code, unused_variables)]
     #[path = "../examples/arm32/rewrite_util.rs"]
     mod arm_util;
@@ -1383,21 +1364,9 @@ fn real_greenthumb_result_is_learned_and_reused_without_another_search() {
     let candidate = ISACandidate::max_isa(&fixture.isa);
     let templates = RewriteTemplates::open(fixture.util.root.join("learned.json"));
     let input = fixture.util.root.join("input.s");
-    let restrict = fixture.util.root.join("restrict.rkt");
-    // Only source code is supplied. The replacement is generated by GreenThumb,
-    // with no seed or handwritten recipe. Dead outputs allow a short, quick search.
     fs::write(&input, "add r8, r9, #0\n").unwrap();
-    fs::write(input.with_extension("s.info"), "13,15\n").unwrap();
-    let restrictions = GreenthumbRestrictionSet::from_candidate(
-        &fixture.isa,
-        &candidate,
-        &GreenthumbRestrictionOptions {
-            exclude_branches: true,
-            ..Default::default()
-        },
-    );
-    fs::write(&restrict, restrictions.to_racket_default_deny()).unwrap();
-    let resources = GreenthumbResources {
+    fs::write(input.with_extension("s.info"), "8,13,15\n").unwrap();
+    let resources = SearchResources {
         min_scratch_regs: 0,
         allow_stack_scratch: false,
         timeout_seconds: 5,
@@ -1405,7 +1374,7 @@ fn real_greenthumb_result_is_learned_and_reused_without_another_search() {
     };
     let origin = (input.clone(), 0);
     let first_out = fixture.util.root.join("generated");
-    cached_run_greenthumb(
+    cached_search(
         &util,
         &fixture.isa,
         &candidate,
@@ -1417,23 +1386,24 @@ fn real_greenthumb_result_is_learned_and_reused_without_another_search() {
         &origin,
         &mut CacheUsage::default(),
         &mut |input, output, size, resources| {
-            try_run_greenthumb(
+            search_assembly(
+                &util,
                 &fixture.isa,
+                &candidate,
                 input,
-                &restrict,
                 output,
                 size,
                 resources,
-                &origin,
             )
         },
     )
     .unwrap();
-    assert!(first_out.join("0/best.info").exists());
+    assert!(first_out.join("proof/result.txt").exists());
+    fs::write(input.with_extension("s.info"), "4,13,15\n").unwrap();
     fs::write(&input, "add r4, r5, #0\n").unwrap();
     let templates = RewriteTemplates::open(fixture.util.root.join("learned.json"));
     let second_out = fixture.util.root.join("reused");
-    let result = cached_run_greenthumb(
+    let result = cached_search(
         &util,
         &fixture.isa,
         &candidate,
@@ -1564,9 +1534,5 @@ fn split_success_always_writes_a_parent_completion_report_including_cache_hits()
     assert_eq!(report.totals().attempts, 4);
     assert_eq!(report.totals().cache_hits, 3);
     assert!(report.success_line().contains("isolated=3/3"));
-    assert!(
-        report
-            .success_line()
-            .contains("GreenThumb rewrite succeeded at")
-    );
+    assert!(report.success_line().contains("STOKE rewrite succeeded at"));
 }

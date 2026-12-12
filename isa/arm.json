@@ -1,0 +1,51 @@
+{
+ "backend": "arm7tdmi-arm",
+ "hardware": {
+  "module":"arm32_core",
+  "instruction":"inst",
+  "state_outputs":{"DFFR_X1":["Q","QN"],"SDFFR_X1":["Q","QN"],"DLH_X1":["Q"]}
+ },
+ "search": {
+  "forms":["long","mul","dp_reg","mem_reg","block","half_*","swap","bx","half_reg","half_imm"],
+  "values":[["link",[0,1]],["w",[0,1]],["acc",[0,1]],["signed",[0,1]],["p",[0,1]],["u",[0,1]],["s",[0,1]],["b",[0,1]],["l",[0,1]],["opcode",[3,7,8,9,10,11,14]]],
+  "bits":["shift_imm","shift_type","rotate","imm","offset","list"],
+  "scoped_forms":["dp_*","mem_*","dp_shift","dp_reg","mem_reg","dp_imm","block","half_*","mul","long"],
+  "scoped_rules":[{"not":{"field":"cond","eq":14}},{"field":"s","eq":1},{"field":"w","eq":1},{"field":"p","eq":0},{"field":"u","eq":0},{"field":"b","eq":1},{"field":"rn","eq":15},{"field":"rd","eq":15},{"field":"rm","eq":15}],
+  "anchor":{"exclude":[{"form":"mul"},{"form":"long"}]}
+ },
+ "fields": {
+  "cond":"31:28","opcode":"24:21","s":"20","rn":"19:16","rd":"15:12","rm":"3:0","rs":"11:8",
+  "shift_type":"6:5","shift_imm":"11:7","imm":"7:0","rotate":"11:8",
+  "p":"24","u":"23","b":"22","w":"21","l":"20","offset":"11:0","half_offset":"11:8,3:0","sh":"6:5",
+  "list":"15:0","link":"24","delta":"23:0","acc":"21","signed":"22","hi":"19:16","lo":"15:12",
+  "mul_rd":"19:16","addend":"15:12","word":"31:0"
+ },
+ "exceptions": {
+  "half_":[["00000060","00000000"]],
+  "dp_":[["01900000","01000000"]]
+ },
+ "forms":[
+  ["dp_imm","0e000000","02000000","opcode s rn rd rotate imm"],
+  ["dp_shift","0e000010","00000000","opcode s rn rd shift_imm shift_type rm"],
+  ["dp_reg","0e000090","00000010","opcode s rn rd rs shift_type rm"],
+  ["mul","0fc000f0","00000090","acc s mul_rd addend rs rm"],
+  ["long","0f8000f0","00800090","signed acc s hi lo rs rm"],
+  ["bx","0ffffff0","012fff10","rm"],
+  ["swap","0fb00ff0","01000090","b rn rd rm"],
+  ["half_imm","0e400090","00400090","p u w l rn rd half_offset sh"],
+  ["half_reg","0e400f90","00000090","p u w l rn rd sh rm"],
+  ["mem_imm","0e000000","04000000","p u b w l rn rd offset"],
+  ["mem_reg","0e000010","06000000","p u b w l rn rd shift_imm shift_type rm"],
+  ["block","0e400000","08000000","p u w l rn list"],
+  ["branch","0e000000","0a000000","link delta"]
+ ],
+ "exclude":[
+  {"field":"cond","eq":15},
+  {"all":[{"form":"dp_*"},{"field":"opcode","range":[8,11]},{"field":"s","eq":0}]},
+  {"all":[{"form":"dp_*"},{"field":"opcode","range":[8,11]},{"not":{"field":"rd","eq":0}}]},
+  {"all":[{"form":"dp_*"},{"any":[{"field":"opcode","eq":13},{"field":"opcode","eq":15}]},{"not":{"field":"rn","eq":0}}]},
+  {"all":[{"form":"half_*"},{"any":[{"field":"sh","eq":0},{"all":[{"field":"l","eq":0},{"not":{"field":"sh","eq":1}}]}]}]},
+  {"all":[{"form":"mul"},{"field":"acc","eq":0},{"not":{"field":"addend","eq":0}}]},
+  {"all":[{"form":"block"},{"field":"list","eq":0}]}
+ ]
+}

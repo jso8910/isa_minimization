@@ -76,15 +76,10 @@ pub const P_SWAP_LINES: f64 = 0.15;
 // Superoptimization maximum program length
 pub const SUPEROPTIMIZATION_PROGRAM_LEN: usize = 12;
 
-// GreenThumb program rewrite defaults
-pub const GREENTHUMB_CORES: u32 = 1;
-pub const GREENTHUMB_TIMEOUT_SECONDS: u32 = 60;
-pub const GREENTHUMB_NO_SPILL_RETRY_TIMEOUT_SECONDS: u32 = 180;
-pub const GREENTHUMB_CANDIDATE_SIZE: usize = SUPEROPTIMIZATION_PROGRAM_LEN;
-pub const GREENTHUMB_SEARCH_MODE_FLAG: &str = "--stoch";
-pub const GREENTHUMB_REWRITE_MODE_FLAG: &str = "--synthesize";
-pub const GREENTHUMB_MIN_SCRATCH_REGS: u32 = 2;
+// Assembly search and spill budgets
+pub const REWRITE_TIMEOUT_SECONDS: u32 = 60;
+pub const REWRITE_NO_SPILL_RETRY_TIMEOUT_SECONDS: u32 = 180;
+pub const REWRITE_CANDIDATE_SIZE: usize = SUPEROPTIMIZATION_PROGRAM_LEN;
+pub const REWRITE_MIN_SCRATCH_REGS: u32 = 2;
 /// Bound register borrowing so search moves on to instruction isolation promptly.
-pub const GREENTHUMB_MAX_SPILLED_REGS: usize = 3;
-pub const GREENTHUMB_PERFORMANCE_COST_SYN: f64 = 1.0;
-pub const GREENTHUMB_PERFORMANCE_COST_OPT: f64 = 5.0;
+pub const REWRITE_MAX_SPILLED_REGS: usize = 3;
