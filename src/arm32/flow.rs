@@ -101,11 +101,6 @@ impl Effects {
     }
 }
 
-pub fn relocatable(pc: u32, w: u32) -> bool {
-    let e = Effects::lift(pc, w);
-    e.reads & PC == 0 && matches!(e.flow, Flow::Next)
-}
-
 /// Block IDs are the PCs of static leaders. An unresolved indirect target is
 /// conservative in liveness, regardless of its observed profile.
 pub fn blocks(code: &[(u32, u32)]) -> Vec<u32> {

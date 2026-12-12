@@ -54,78 +54,7 @@ pub fn compile(input: &Path, out: &Path, timeout: u64) -> Result<Program> {
         cmd.args(["-lm", "-o"]).arg(&elf).status()?.success(),
         "GCC failed"
     );
-    let p = Program::load(&elf)?;
-    // The supplied core's NZCV latch uses set_cpsr even when condition_fulfilled
-    // is false (core.v, line 158). Rewrite such sites before collecting either
-    // baseline: conditional branch, unconditional flag writer, branch back.
-    // Reserve executable slots at link time to include code from libc as well.
-    let guarded: Vec<_> = p
-        .code
-        .iter()
-        .copied()
-        .filter(|&(_, w)| requires_guard(w))
-        .collect();
-    if guarded.is_empty() {
-        return Ok(p);
-    }
-    let guards = out.join("flag_guards.S");
-    fs::write(
-        &guards,
-        format!(
-            ".syntax unified\n.arm\n.section .tailor_guards,\"ax\"\n.rept {}\nmov r0, r0\n.endr\n",
-            guarded.len() * 2
-        ),
-    )?;
-    ensure!(
-        cmd.arg(&guards).status()?.success(),
-        "relink with flag guards failed"
-    );
-    let relinked = Program::load(&elf)?;
-    let sites: Vec<_> = relinked
-        .code
-        .iter()
-        .copied()
-        .filter(|&(_, w)| requires_guard(w))
-        .collect();
-    ensure!(
-        sites.len() == guarded.len(),
-        "guard count changed while linking"
-    );
-    let mut patches = vec![];
-    let start = TEXT + relinked.text_len as u32 - 8 * sites.len() as u32;
-    for (i, (pc, w)) in sites.into_iter().enumerate() {
-        let dest = start + 8 * i as u32;
-        let pair = &relinked.code[relinked.code.len() - 2 * guarded.len() + 2 * i..][..2];
-        ensure!(
-            pair == [(dest, 0xe1a00000), (dest + 4, 0xe1a00000)],
-            "missing reserved guard slots"
-        );
-        // Moving a read of PC would change the value. Refuse to emit it.
-        ensure!(
-            super::flow::relocatable(pc, w),
-            "PC-dependent flag operation at {pc:x}"
-        );
-        patches.push((pc, super::lower::branch(w >> 28, pc, dest)));
-        patches.push((dest, 0xe0000000 | (w & 0x0fffffff)));
-        patches.push((dest + 4, super::lower::branch(14, dest + 4, pc + 4)));
-    }
-    fs::write(&elf, relinked.patch_text(&patches))?;
-    let result = Program::load(&elf)?;
-    ensure!(!result.code.iter().any(|&(_, w)| requires_guard(w)));
-    eprintln!(
-        "Guarded {} predicated flag writes on the supplied core",
-        guarded.len()
-    );
-    Ok(result)
-}
-
-/// S on data-processing and multiply encodings. Bit 20 on halfword transfers
-/// selects a load, so those encodings must remain in place.
-fn requires_guard(w: u32) -> bool {
-    w >> 28 < 14
-        && w & (1 << 20) != 0
-        && w >> 26 & 3 == 0
-        && (w & (1 << 25) != 0 || w & 0x90 != 0x90 || w & 0x60 == 0)
+    Program::load(&elf)
 }
 pub fn disasm(out: &Path) -> Result<()> {
     let result = Command::new("arm-none-eabi-objdump")

@@ -2,7 +2,7 @@ ENTRY(_start)
 PHDRS { program PT_LOAD FLAGS(5); ram PT_LOAD FLAGS(6); extra PT_LOAD FLAGS(5); }
 SECTIONS {
  . = 0x10000;
- .text : { KEEP(*(.start)) *(.text .text.*) KEEP(*(.tailor_guards)) } :program
+ .text : { KEEP(*(.start)) *(.text .text.*) } :program
  .rodata : { *(.rodata .rodata.*) } :program
  . = ALIGN(4096);
  .data : { *(.data .data.*) } :ram

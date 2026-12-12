@@ -1,5 +1,15 @@
 # Validation on ARM
 
+## Corrected core
+
+The updated 32-bit Genus netlist preserves NZCV when a predicate fails and updates the flags when it passes. The previous netlist fails the same direct-core regression at the first `MOVNE` after a skipped `CMPNE`. Run `scripts/check-flags.sh` from the TAILOR root.
+
+The no-multiply policy on the corrected core passed both the paired BDD proof across 312 output and state bits and an independent Yosys SAT miter. It mapped to 2,760.548 area units against a matched Yosys/ABC baseline of 9,188.704.
+
+## Earlier core with software flag guards
+
+The following results use revision `2900de3` and the older netlist. The historical CSV and ablations include the software workaround for conditional flag writes.
+
 All [19 selected designs](embench.csv) passed static legality, ELF replay, original and specialized gate execution, constrained hardware equivalence and reproducible remapping. A final replay of all 19 with the current release binary repeated the checks except gate simulation. The Rust suite passed 608 tests with 13 ignored.
 
 | Full run metric | Median | Range |
@@ -15,9 +25,9 @@ Prediction errors compare the winner's forecast with its measured value. Timing 
 
 Of 596 scheduled searches, 15 improved a local cost. Only four sites in the final winners used STOKE, across huffbench, md5sum and qrduino. Compared with search disabled, full runs yielded smaller mapped area in seven cases, equal area in seven and larger area in five. Against frequency scheduling the counts were six, eight and five. Most savings therefore cannot be attributed to STOKE. The comparison does not establish a winning scheduler.
 
-## Reproduce
+## Reproduce the earlier comparison
 
-Run from the branch root with `EMBENCH` pointing to the [credited checkout](attribution.md#embench-programs-and-harness). Use fresh output directories and a fresh database.
+Use revision `2900de3` with `EMBENCH` pointing to the [credited checkout](attribution.md#embench-programs-and-harness). Use fresh output directories and a fresh database.
 
 ```sh
 cargo fmt --check
@@ -30,7 +40,7 @@ JOBS=2 GATES=0 COLD=1 SCHEDULE=frequency OUT=bench-results/frequency scripts/emb
 cargo run --locked --example embench_summary >docs/embench.csv
 ```
 
-The CSV records the 19 applications individually. Full runs select minimum mapped area within 1.2× baseline fetches, use seed 42 and share new search observations across parallel jobs. Both comparisons use independent cold runs, 240 s budgets in this experiment and interpreter counts. They retain legality, software replay, equivalence and remapping checks. Only full runs require gate execution. The worker order, wall-clock deadlines and database contents affect results. These are exploratory comparisons, not an isolated measurement of scheduler quality.
+The CSV records the 19 applications individually. Full runs select minimum mapped area within 1.2× baseline fetches, use seed 42 and share new search observations across parallel jobs. Both comparisons use independent cold runs, 240 s budgets in this experiment and interpreter counts. They retain legality, software replay, equivalence and remapping checks. Only full runs require gate execution. The worker order, wall-clock deadlines and database contents affect results. These exploratory comparisons combine several differences in run conditions.
 
 ## Focused checks
 
@@ -41,6 +51,6 @@ The CSV records the 19 applications individually. Full runs select minimum mappe
 
 ## Failures and limits
 
-Initial gate tests exposed incorrect conditional flag handling on the original core. The compiler guards affected instructions. A variable-length carry capture also caused cycle differences in some rewrites. It now uses ADC. In the subsequent sweep, `qrduino` trial 32 exceeded the simulated cycle bound. It was discarded. Trial 30 passed. The cause of the discarded trial remains unresolved.
+Initial gate tests exposed incorrect conditional flag handling on the original core. The earlier compiler guarded affected instructions. A variable-length carry capture also caused cycle differences in some rewrites. It now uses ADC. In the subsequent sweep, `qrduino` trial 32 exceeded the simulated cycle bound. It was discarded. Trial 30 passed. The cause of the discarded trial remains unresolved.
 
 The sweep spanned development builds, including generalization of the OR implication check and scratch vocabulary. Saved results are evidence for those selected programs. Fresh searches can pick different winners. Gate tests cover the supplied inputs. No result establishes a global optimum or equivalence for every C program.

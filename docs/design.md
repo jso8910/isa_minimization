@@ -4,7 +4,7 @@ The new default command combines the Rust ISA and Z3 machinery with isaopt's lin
 
 ## Two rewriting paths
 
-**Default workflow.** Compile with ARM GCC and installed newlib. Scan ELF mapping symbols, including library and cold code. The supplied core updates NZCV on failed predicates in some instructions. The compiler reserves slots at link time and redirects predicated flag writes through conditional branches to unconditional operations and returns. Both baseline and specialized execution include those guards. PC-dependent guards are rejected.
+**Default workflow.** Compile with ARM GCC and installed newlib. Scan ELF mapping symbols, including library and cold code. The default flow uses the December 2026 Genus netlist with predicated NZCV writes fixed in hardware. The original ELF keeps the compiler's predicated flag writes.
 
 The interpreter records fetches, predicate passes and loop costs. Backward liveness conservatively requires all state at unknown successors. Group sites by word and live mask. Keep legal instructions, try equivalent single words, proved cached bodies, bounded immediate pairs, then deterministic lowering. Redirect longer replacements out of line, preserving code addresses. Charge a fetch for the entry and charge the body and return on predicate passes. A failed native lowering triggers whole-image register virtualization. Estimates include a heuristic penalty for this case.
 

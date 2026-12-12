@@ -789,8 +789,8 @@ mod tests {
             &isa.def.hardware,
             &mut isa.b,
         )?;
-        assert_eq!(core.count, 3796);
-        assert!((core.area - 6968.668).abs() < 0.001);
+        assert_eq!(core.count, 3795);
+        assert!((core.area - 6964.944).abs() < 0.001);
         for name in ["no-multiply", "shift-bit", "compact", "basis"] {
             let l = isa.restrict(&read(&PathBuf::from(format!("isa/{name}.json")))?)?;
             let t = core.trim(&isa.b, l);
