@@ -183,3 +183,129 @@ second starts rewriting. This one-generation run is a quick example; increase
 reports the baseline and final linked `text + data` size, including byte and
 percentage change. Its last line is the resulting ELF path, and it checks that
 ELF against the candidate.
+
+Candidate generation preserves the concrete encodings of static instructions
+present in the linked input program when they have no scratch replacement path,
+including instructions emitted by assembly macros. This is a hard validity
+requirement: repairs restore only the needed forms and field values, while other
+encodings sharing those fields remain restrictable. Scratch-rewriteable static
+instructions can still be removed. Regenerate candidate JSON files produced
+before this requirement was added.
+
+ARM32 instructions that read PC are also treated as immutable, including call
+setup instructions such as `movne lr, pc` before `bxne r3`. They are isolated
+from preceding rewrites so spill restores finish before the call setup and do
+not break its return address. This metadata is applied to both linked ELF and
+binary optimizer inputs; the required support remains specific to the encodings
+present in the input program.
+
+The rewriter runs up to `THREAD_COUNT` block rewrite jobs concurrently. Its default
+is one fewer than the available logical CPU count (`nproc - 1`), with a minimum of
+one job. Each GreenThumb search uses one worker (`GREENTHUMB_CORES = 1`). Retries
+and isolated instruction searches for a block remain within that block's job.
+
+All jobs use the same immutable assembly/liveness snapshot and separate search and
+assembly-check files. Completed jobs stage one replacement for their original
+window, including any isolated rewrites. Source edits are applied in reverse source
+order only after the complete batch succeeds; a faster job cannot move a slower
+job's instructions or invalidate a later split. A failed job prevents the batch
+from applying partial replacements.
+
+GreenThumb initially searches for a proven rewrite for 60 seconds. If that fails
+without a reported scratch-register shortage, the ARM32 rewriter starts a fresh
+180-second search with the same registers, liveness, and instruction budget before
+trying spills. A reported shortage skips that longer attempt. Its logs are kept
+in the block's `no_spill_retry` directory. If search still fails, the rewriter
+retries with one, two, and then three scratch registers saved on the stack. Three is the
+maximum number of saved registers per search, including isolated instruction searches;
+plans needing more are skipped. It borrows only live-through registers unused by
+the original block and restores them after the replacement. Saves and restores use scalar `str`/`ldr` with SP writeback,
+so they also work when `push`/`pop` and block transfers are excluded. Restricted
+scalar instructions must themselves receive a proven, candidate-compatible
+rewrite. Spill frames preserve stack alignment and remain separate from
+GreenThumb's scratch memory. Blocks that refer to SP or PC cannot use this
+fallback. Retry inputs, logs, and the complete wrapped assembly are retained in
+the block's `spill_retry_*` directories under the workdir.
+
+After these block retries are exhausted, a multi-instruction window receives one
+final fallback: every unsupported instruction is searched separately, and supported
+instructions stay in their original order. Each isolated search inherits the normal
+parent window's search length (twice the original instruction count, capped at 12),
+rather than always starting at 12 instructions. For example, a four-instruction
+window and each of its isolated searches start with eight candidate instructions.
+Each isolated search uses the same timeout sequence and three-register spill cap.
+Liveness at each new boundary is computed using the original window's global live-outs,
+including the ARM calling-convention adjustments; only the individual NZCV flags that
+are live are exported to GreenThumb. This preserves dependencies such as carry between
+`adds` and `adc`. Isolation can impose stricter intermediate-state requirements,
+so it does not guarantee a rewrite. Singleton failures do not split recursively.
+
+The fallback keeps inputs and search logs in
+`block_N/split_retry/instruction_I/`, where `I` is the original instruction index.
+A combined `split_retry/wrapped.s` is staged only when every unsupported instruction
+has a proven replacement and the combined sequence passes candidate checks. Parser,
+assembly, and validation errors remain fatal. No partial fallback is applied when a
+later instruction fails.
+
+GreenThumb's flag-writing opcode bias applies only to live flags written by the
+source window. Flags passed through unchanged, such as Z across non-S `mvn`, do
+not trigger the bias. Partial flag updates are tracked independently, including
+preserved V and carry preserved by an unrotated immediate or `lsl #0`. When bias
+is enabled it prefers opcodes that write the required flags; all other legal
+opcodes remain reachable.
+
+Each proven GreenThumb rewrite and each applied scratch-template replacement prints
+its source file and one-based line number to stderr in cyan (when terminal color is
+enabled). Successful block, isolated-instruction, and spill-instruction searches all
+produce these messages.
+
+Proven GreenThumb outputs are learned automatically into
+`WORKDIR/rewrite_templates.json`. The new cache contains no handwritten recipes and
+does not learn from failed searches or from the existing scratch-template catalog.
+Registers become generic parameters; their aliasing is retained, SP/PC remain fixed,
+and additional temporary registers are allocated only from dead, unused GPRs.
+Conditions and immediates remain specific to the source pattern.
+
+The cache is shared by concurrent jobs and loaded on subsequent runs in the same
+workdir. Each search/retry checks it again, so a completed search can supply a recipe
+to another job that later retries or splits. Before reuse, every instantiation is
+assembled, checked against the current candidate ISA, and re-proved by GreenThumb's
+validator with the actual registers, live flags, memory effects, and stack policy.
+A failed check falls back to search. Proof logs are retained beside the search in
+`*.template_checks/`; a successful hit writes `cache_hit.txt` and reports success in
+cyan. Persistent updates are serialized and atomically renamed.
+
+At startup, the rewriter prints the cache filename and number of templates loaded.
+Completed blocks and isolated instructions use the same cyan
+`GreenThumb rewrite succeeded at FILE:LINE` prefix, including cache hits. A parent
+block also gets a completion message after all its isolated rewrites succeed.
+Entering the split fallback alone is not a success; failed or incomplete fallbacks
+do not print a success message.
+
+Completion messages include the route (`initial`, `longer_no_spill`, `spill`, or
+`split`), attempt/search counts, verified cache-hit counts, maximum saved-register
+count, isolated-instruction progress, and elapsed time. `cache_used=true` means a
+cache result contributed to the final replacement. Counters include all attempts,
+including discarded candidates and failed parent searches, so cache-hit counts can
+be nonzero even when the final replacement has `cache_used=false`.
+
+Machine-readable history is written to:
+
+- `WORKDIR/rewrite_metrics.json`: run totals and per-block histories, also on normal
+  search failure before the final error is reported.
+- `block_N/rewrite_metrics.json`: the complete logical block result, including splits.
+- Each search window's `search_metrics.json`: its attempt history and selected attempt.
+- Each attempt's output directory contains `attempt_metrics.json`: stage, search
+  length, timeout, spill count, elapsed time, cache proof/ISA rejection counters,
+  cache hits, whether a stochastic search ran, and its outcome.
+
+The learned cache is a versioned JSON object with a `templates` array. Each entry
+has `source` (the normalized source pattern), `replacement` (parameterized assembly),
+`temporaries` (the number of additional registers), and `proof` (the original search
+output directory for reference). `{r0}`, `{r1}`, etc. bind source registers in
+first-occurrence order; `{t0}`, etc. bind additional dead registers. On load,
+`serde_json` deserializes the file into `CacheFile`/`Template` Rust structs and indexes
+them in `RewriteTemplates`' mutex-protected `BTreeMap`. No Rust source is generated.
+The file is created when the first new proven template is learned, persists across
+runs in the same workdir, and is rewritten atomically when new entries are added.
+The stored proof path is provenance; each reuse still requires a fresh proof.

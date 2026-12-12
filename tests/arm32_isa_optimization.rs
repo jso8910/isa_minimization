@@ -4,7 +4,7 @@ mod arm32;
 use std::collections::{HashMap, HashSet};
 
 use isa_minimization::bit::BitPattern;
-use isa_minimization::isa_optimization::IsaOptimizationManager;
+use isa_minimization::isa_optimization::{ISACandidate, IsaOptimizationManager};
 use isa_minimization::isa_specification::{
     DecodedInstruction, FieldUses, ISA, StackDirection, StackPointer,
 };
@@ -151,6 +151,84 @@ fn arm32_branch_dproc_is_rewrite_static_but_restrictable() {
     assert!(!decoded[0].form.static_instruction);
     assert!(!decoded[0].form.unrestrictable);
     assert!(!decoded[0].scratch_rewriteable);
+}
+
+#[test]
+fn arm32_optimizer_requires_mov_pc_r3_only_when_present() {
+    let isa = arm32_isa();
+    let program = DecodedInstruction::decode_program_str(&format!("{:032b}", 0xe1a0f003_u32), &isa)
+        .expect("mov pc, r3 should decode");
+    let required = program[0].clone();
+    assert_eq!(required.name, "branch_ops_dproc");
+    assert_eq!(required.form.name, "mov_register_immediate_shift");
+    assert!(!required.form.unrestrictable);
+    let root = std::env::temp_dir().join(format!(
+        "arm32-static-support-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let netlist = root.join("core.v");
+    std::fs::write(
+        &netlist,
+        "module top(input [31:0] inst, output y); BUF_X1 g(.A (inst[20]), .Z (y)); endmodule\n",
+    )
+    .unwrap();
+    let make_manager = |program| {
+        IsaOptimizationManager::new(
+            &isa,
+            StdRng::seed_from_u64(0x8078),
+            HashMap::new(),
+            netlist.to_str().unwrap(),
+            "examples/NangateOpenCellLibrary_typical.lib",
+            program,
+            6,
+            1,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
+    };
+    let mut manager = make_manager(program);
+    // Reproduce the reported candidate: the MOV-to-PC form stays active, but
+    // its named S field has no allowed value (including the required zero).
+    let mut invalid = ISACandidate::max_isa(&isa);
+    invalid.valid_field_uses.insert(
+        "set_flags".into(),
+        FieldUses::VariableBits {
+            name: "set_flags".into(),
+            pattern: None,
+            len: 1,
+        },
+    );
+    let output = root.join("optimized.v");
+    let error = manager
+        .write_candidate_gatelist(&invalid, output.to_str().unwrap())
+        .unwrap_err();
+    assert!(error.contains("StaticInstructionError"), "{error}");
+    assert!(
+        !output.exists(),
+        "an invalid candidate must not produce a netlist"
+    );
+
+    let candidate = manager.optimize_generations(2);
+    assert!(candidate.supports_instruction(&required));
+    manager
+        .write_candidate_gatelist(&candidate, output.to_str().unwrap())
+        .unwrap();
+    assert!(output.is_file());
+
+    // The identical field restriction is legal when this static instruction
+    // is absent. No full-form or global data-processing protection was added.
+    let mut without_mov = make_manager(vec![]);
+    without_mov
+        .write_candidate_gatelist(&invalid, output.to_str().unwrap())
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

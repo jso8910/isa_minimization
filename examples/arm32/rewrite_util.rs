@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 #[allow(dead_code)]
@@ -14,8 +15,9 @@ use colored::*;
 use glob::{MatchOptions, glob_with};
 use isa_minimization::{
     bit::Bit,
-    isa_specification::{ArchitecturalRegister, DecodedInstruction, ISA},
-    program_rewrite::{LabelAllocator, ProgramRewriteUtil},
+    isa_specification::{ArchitecturalRegister, DecodedInstruction, ISA, StackDirection},
+    program_analysis::BasicBlock,
+    program_rewrite::{LabelAllocator, ProgramRewriteUtil, ScratchSpillPlan},
 };
 use regex::Regex;
 
@@ -48,6 +50,49 @@ impl Arm32Rewrite {
             macro_expansion_ids: HashSet::new(),
             source_cache: HashMap::new(),
             workdir: workdir.into(),
+        }
+    }
+}
+
+struct RewriteCheckDir {
+    path: PathBuf,
+}
+
+impl RewriteCheckDir {
+    fn new(workdir: &Path) -> Result<Self, String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = workdir.join("out/rewrite-checks").join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&path).map_err(|err| err.to_string())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for RewriteCheckDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl Arm32Rewrite {
+    fn assemble_rewrite(&self, rewrite: &str, dir: &Path) -> Result<PathBuf, String> {
+        let assembly = dir.join("rewrite.s");
+        let object = dir.join("rewrite.o");
+        fs::write(&assembly, format!(".arm\n{rewrite}")).map_err(|err| err.to_string())?;
+        let output = Command::new("arm-none-eabi-as")
+            .arg("-mcpu=arm7tdmi")
+            .arg("-o")
+            .arg(&object)
+            .arg(&assembly)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if output.status.success() {
+            Ok(object)
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
         }
     }
 }
@@ -193,6 +238,8 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         for file in files {
             let contents = fs::read_to_string(&file)
                 .unwrap_or_else(|err| panic!("read assembly {}: {err}", file.display()));
+            let contents =
+                repair_literal_load_ranges(&contents, &self.workdir, &mut self.label_allocator);
             let macro_emits = assembly_macro_emissions(&contents);
             let mut output = Vec::new();
             let mut executable = false;
@@ -252,35 +299,23 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         >,
         info_file: &PathBuf,
     ) {
-        let flags_are_live = live_out_regs
+        let mut registers = live_out_regs
             .iter()
-            .any(|register| (16..=19).contains(&register.identifier));
-
-        let mut live_out_regs = live_out_regs
-            .iter()
-            .filter_map(|register| {
-                if register.identifier <= 15 {
-                    Some(register.identifier)
-                } else if (16..=19).contains(&register.identifier) {
-                    None
-                } else {
-                    panic!(
-                        "Unsupported ARM live-out register identifier: {}",
-                        register.identifier
-                    );
-                }
+            .map(|register| register.identifier)
+            .collect::<Vec<_>>();
+        registers.sort_unstable();
+        registers.dedup();
+        let live_out_tokens = registers
+            .into_iter()
+            .map(|identifier| match identifier {
+                0..=15 => identifier.to_string(),
+                16 => "n".to_string(),
+                17 => "z".to_string(),
+                18 => "c".to_string(),
+                19 => "v".to_string(),
+                _ => panic!("Unsupported ARM live-out register identifier: {identifier}"),
             })
             .collect::<Vec<_>>();
-        live_out_regs.sort_unstable();
-        live_out_regs.dedup();
-
-        let mut live_out_tokens = live_out_regs
-            .iter()
-            .map(|register| register.to_string())
-            .collect::<Vec<_>>();
-        if flags_are_live {
-            live_out_tokens.push("flag".to_string());
-        }
 
         let live_out_info = live_out_tokens.join(",");
 
@@ -518,21 +553,198 @@ impl ProgramRewriteUtil for Arm32Rewrite {
     }
 
     fn validate_rewrite(&self, rewrite: &str) -> Result<(), String> {
-        let assembly = self.workdir.join("out/greenthumb-validate.s");
-        let object = self.workdir.join("out/greenthumb-validate.o");
-        fs::write(&assembly, format!(".arm\n{rewrite}")).map_err(|err| err.to_string())?;
-        let output = Command::new("arm-none-eabi-as")
-            .arg("-mcpu=arm7tdmi")
-            .arg("-o")
-            .arg(&object)
-            .arg(&assembly)
+        let check = RewriteCheckDir::new(&self.workdir)?;
+        self.assemble_rewrite(rewrite, &check.path).map(|_| ())
+    }
+
+    fn supports_rewrite_templates(&self) -> bool {
+        true
+    }
+
+    fn prove_rewrite(
+        &self,
+        input: &PathBuf,
+        replacement: &str,
+        info: &PathBuf,
+        isa: &ISA,
+        dir: &PathBuf,
+        stack_scratch: bool,
+    ) -> Result<bool, String> {
+        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+        let candidate = dir.join("replacement.s");
+        fs::write(&candidate, replacement).map_err(|err| err.to_string())?;
+        let mut paths = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(PathBuf::from(home).join("racket/bin"));
+        }
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        let direction = match isa.sp.direction {
+            StackDirection::Downwards => "downwards",
+            StackDirection::Upwards => "upwards",
+        };
+        let output = Command::new("racket")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env(
+                "PATH",
+                std::env::join_paths(paths).map_err(|err| err.to_string())?,
+            )
+            .arg("greenthumb/arm/verify-rewrite.rkt")
+            .arg(input)
+            .arg(&candidate)
+            .arg(info)
+            .arg(isa.sp.register.identifier.to_string())
+            .arg(isa.sp.stack_size.to_string())
+            .arg(direction)
+            .arg(stack_scratch.to_string())
             .output()
             .map_err(|err| err.to_string())?;
-        if output.status.success() {
-            Ok(())
+        fs::write(dir.join("stdout.log"), &output.stdout).map_err(|err| err.to_string())?;
+        fs::write(dir.join("stderr.log"), &output.stderr).map_err(|err| err.to_string())?;
+        if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("CACHE-REWRITE-PROVED")
+        {
+            Ok(true)
+        } else if output.status.code() == Some(2) {
+            Ok(false)
         } else {
-            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+            Err(format!(
+                "cached rewrite proof failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ))
         }
+    }
+
+    fn scratch_spill_plans(&self, block: &BasicBlock, isa: &ISA) -> Vec<ScratchSpillPlan> {
+        // The body executes with a lower SP, so only wrap straight-line blocks
+        // which do not refer to SP or PC. Operand fields also catch predicated
+        // destinations, which are deliberately absent from consumed_registers.
+        if isa.sp.register.identifier != 13 || isa.sp.direction != StackDirection::Downwards {
+            return Vec::new();
+        }
+        let mut used = block
+            .read_regs
+            .union(&block.consumed_registers)
+            .map(|register| register.identifier)
+            .collect::<HashSet<_>>();
+        for instruction in &block.instructions {
+            if instruction.branch_instruction.is_some() {
+                return Vec::new();
+            }
+            for field in &instruction.fields {
+                if field.is_register_read || field.is_register_write {
+                    used.insert(field.value.to_int() as u8);
+                }
+            }
+            if let Some(reglist) = instruction.field_value("block_reglist") {
+                for register in 0..16 {
+                    if reglist.to_int() & (1 << register) != 0 {
+                        used.insert(register);
+                    }
+                }
+            }
+        }
+        if used.contains(&13) || used.contains(&15) {
+            return Vec::new();
+        }
+        let eligible = |register: &&ArchitecturalRegister| {
+            register.identifier_width == 4
+                && register.width == 32
+                && register.identifier < 15
+                && register.identifier != 13
+                && !used.contains(&register.identifier)
+        };
+        let free_count = isa
+            .registers
+            .iter()
+            .filter(eligible)
+            .filter(|register| !block.live_out_regs.contains(register))
+            .count();
+        let mut borrowable = isa
+            .registers
+            .iter()
+            .filter(eligible)
+            .filter(|register| block.live_out_regs.contains(register))
+            .copied()
+            .collect::<Vec<_>>();
+        borrowable.sort_unstable_by_key(|register| std::cmp::Reverse(register.identifier));
+        let first_count = (isa_minimization::constants::GREENTHUMB_MIN_SCRATCH_REGS as usize)
+            .saturating_sub(free_count)
+            .max(1);
+        (first_count..=borrowable.len())
+            .map(|count| {
+                let registers = borrowable[..count].to_vec();
+                // Expand push/pop directly into scalar writeback transfers.
+                // This avoids requiring ADD/SUB immediates for frame allocation.
+                // Push an even word count to keep SP aligned for the body. An
+                // odd count uses a duplicate save as padding; restoring it twice
+                // is harmless. All saved slots are at/above the body's SP, so
+                // GreenThumb's below-SP scratch writes cannot overwrite them.
+                let mut pushed = registers.clone();
+                if count % 2 != 0 {
+                    pushed.push(registers[0]);
+                }
+                let prologue = pushed
+                    .iter()
+                    .map(|register| format!("str r{}, [r13, #-4]!", register.identifier))
+                    .collect();
+                let epilogue = pushed
+                    .iter()
+                    .rev()
+                    .map(|register| format!("ldr r{}, [r13], #4", register.identifier))
+                    .collect();
+                ScratchSpillPlan {
+                    registers,
+                    scratch_register_count: (free_count + count) as u32,
+                    prologue,
+                    epilogue,
+                }
+            })
+            .collect()
+    }
+
+    fn decode_rewrite(&self, rewrite: &str, isa: &ISA) -> Result<Vec<DecodedInstruction>, String> {
+        let check = RewriteCheckDir::new(&self.workdir)?;
+        let object = self.assemble_rewrite(rewrite, &check.path)?;
+        let binary = check.path.join("rewrite.bin");
+        let output = Command::new("arm-none-eabi-objcopy")
+            .args(["-O", "binary", "-j", ".text"])
+            .arg(&object)
+            .arg(&binary)
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let bytes = fs::read(binary).map_err(|err| err.to_string())?;
+        if bytes.len() % 4 != 0 {
+            return Err("ARM32 rewrite has a partial instruction".into());
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|bytes| {
+                let word = u32::from_le_bytes(bytes.try_into().expect("four-byte instruction"));
+                let bits = (0..32)
+                    .rev()
+                    .map(|index| {
+                        if word & (1 << index) == 0 {
+                            Bit::Low
+                        } else {
+                            Bit::High
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                isa.instructions
+                    .iter()
+                    .find_map(|instruction| instruction.find_match(&bits))
+                    .map(|mut instruction| {
+                        preserve_pc_dependent_instruction(&mut instruction);
+                        instruction
+                    })
+                    .ok_or_else(|| format!("cannot decode ARM32 rewrite instruction {word:#010x}"))
+            })
+            .collect()
     }
 
     fn read_elf(&self, elf_file: &PathBuf, isa: &ISA) -> Vec<DecodedInstruction> {
@@ -607,6 +819,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
                 });
             decoded.mem_addr = address;
             decoded.assembly_line = id;
+            preserve_pc_dependent_instruction(&mut decoded);
             if self.macro_expansion_ids.contains(&id) {
                 decoded.static_instruction = true;
                 decoded.scratch_rewriteable = false;
@@ -622,6 +835,21 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             "duplicate linked instruction addresses"
         );
         program
+    }
+}
+
+/// PC reads depend on the instruction's position, even when the destination
+/// is an ordinary GPR. In particular, `mov{cond} lr, pc; bx{cond} Rm` must
+/// remain adjacent: inserting a spill epilogue between them breaks the return
+/// address. Isolating the PC read lets the preceding block spill independently.
+pub(crate) fn preserve_pc_dependent_instruction(instruction: &mut DecodedInstruction) {
+    if instruction
+        .fields
+        .iter()
+        .any(|field| field.is_register_read && field.value.len() == 4 && field.value.to_int() == 15)
+    {
+        instruction.static_instruction = true;
+        instruction.scratch_rewriteable = false;
     }
 }
 
@@ -733,7 +961,116 @@ fn write_source_lines(path: &Path, lines: &[String]) {
         .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
 }
 
-fn assemble_source(source: &Path, object: &Path) {
+/// Expansion can move a compiler-emitted literal pool out of a load's immediate range.
+/// Ask the assembler which loads overflow instead of estimating sizes of macros/directives.
+/// Repair before source labeling so the branch around each new pool is analyzed and mapped.
+fn repair_literal_load_ranges(
+    contents: &str,
+    workdir: &Path,
+    labels: &mut LabelAllocator,
+) -> String {
+    let load_re =
+        Regex::new(r"^\s*(ldr[a-z]*)\s+([a-zA-Z0-9]+)\s*,\s*(\.L[\w.$]+)\s*(?:@.*)?$").unwrap();
+    if !contents.lines().any(|line| load_re.is_match(line)) {
+        return contents.to_owned();
+    }
+    let label_re = Regex::new(r"^\s*(\.L[\w.$]+):\s*(.*)$").unwrap();
+    let word_re = Regex::new(r"^\s*\.(?:long|word|4byte)\s+([^@,]+)(?:@.*)?$").unwrap();
+    let token_re = Regex::new(r"[a-zA-Z_.$][\w.$]*").unwrap();
+    let mut lines = contents.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut constants = HashMap::new();
+    let mut executable = false;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == ".text" || trimmed.starts_with(".text ") {
+            executable = true;
+        } else if trimmed.starts_with(".section") || trimmed.starts_with(".pushsection") {
+            executable = trimmed.contains(".text") || trimmed.contains("\"ax\"");
+        } else if trimmed == ".data" || trimmed == ".bss" || trimmed == ".rodata" {
+            executable = false;
+        }
+        let Some(label) = label_re.captures(line).filter(|_| executable) else {
+            continue;
+        };
+        let word = if label[2].is_empty() || label[2].starts_with('@') {
+            lines[index + 1..]
+                .iter()
+                .map(String::as_str)
+                .find(|line| !line.trim().is_empty() && !line.trim().starts_with('@'))
+                .unwrap_or("")
+        } else {
+            &label[2]
+        };
+        if let Some(word) = word_re.captures(word) {
+            // A standalone '.' in the original expression refers to the old pool address.
+            let expression = token_re.replace_all(word[1].trim(), |token: &regex::Captures<'_>| {
+                if &token[0] == "." {
+                    label[1].to_owned()
+                } else {
+                    token[0].to_owned()
+                }
+            });
+            constants.insert(label[1].to_owned(), format!("\t.word {expression}"));
+        }
+    }
+    if constants.is_empty() {
+        return contents.to_owned();
+    }
+    let probe_dir = workdir.join("out");
+    fs::create_dir_all(&probe_dir).expect("create literal range probe directory");
+    let probe_source = probe_dir.join("literal-range-probe.s");
+    let probe_object = probe_dir.join("literal-range-probe.o");
+    let error_re = Regex::new(&format!(
+        r"(?m)^{}:(\d+):(?:\d+:)? Error: bad immediate value for offset",
+        regex::escape(&probe_source.to_string_lossy()),
+    ))
+    .unwrap();
+    loop {
+        write_source_lines(&probe_source, &lines);
+        let output = assembly_command(&probe_source, &probe_object)
+            .output()
+            .expect("check ARM32 literal ranges");
+        let mut repairs = Vec::new();
+        for error in error_re.captures_iter(&String::from_utf8_lossy(&output.stderr)) {
+            let index = error[1].parse::<usize>().unwrap() - 1;
+            let Some(load) = lines.get(index).and_then(|line| load_re.captures(line)) else {
+                continue;
+            };
+            let Some(word) = constants.get(&load[3]) else {
+                continue;
+            };
+            let mut fresh_label = |kind| loop {
+                let name = labels.fresh(kind);
+                if !contents.contains(&name) {
+                    break name;
+                }
+            };
+            let literal = fresh_label("literal");
+            let resume = fresh_label("literal_resume");
+            repairs.push((
+                index,
+                format!(
+                    "\t{} {}, {literal}\n\tb {resume}\n\t.p2align 2\n{literal}:\n{word}\n{resume}:",
+                    &load[1], &load[2],
+                ),
+            ));
+        }
+        if repairs.is_empty() {
+            break;
+        }
+        repairs.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
+        repairs.dedup_by_key(|(index, _)| *index);
+        for (index, replacement) in repairs {
+            lines.splice(index..=index, replacement.lines().map(str::to_owned));
+        }
+        // New islands can push another load over its limit. Repeat until no repair is needed.
+    }
+    let _ = fs::remove_file(probe_source);
+    let _ = fs::remove_file(probe_object);
+    format!("{}\n", lines.join("\n"))
+}
+
+fn assembly_command(source: &Path, object: &Path) -> Command {
     let mut command = Command::new("arm-none-eabi-gcc");
     command
         .arg("-mcpu=arm7tdmi")
@@ -745,7 +1082,14 @@ fn assemble_source(source: &Path, object: &Path) {
         .arg(source)
         .arg("-o")
         .arg(object);
-    run_checked(&mut command, &format!("assemble {}", source.display()));
+    command
+}
+
+fn assemble_source(source: &Path, object: &Path) {
+    run_checked(
+        &mut assembly_command(source, object),
+        &format!("assemble {}", source.display()),
+    );
 }
 
 fn apply_workdir_patch(source_dir: &Path, patch_path: &Path) {

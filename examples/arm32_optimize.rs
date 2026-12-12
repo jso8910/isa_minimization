@@ -123,13 +123,13 @@ fn main() {
         registers: arm32::registers(),
         instructions: arm32::instructions(),
         sp: StackPointer {
-            register: arm32::gpr(12),
+            register: arm32::gpr(13),
             stack_size: 32,
             direction: StackDirection::Downwards,
         },
         pc: arm32::gpr(15),
     };
-    let decoded_program = match (program, source, workdir) {
+    let mut decoded_program = match (program, source, workdir) {
         (Some(program), None, None) => DecodedInstruction::decode_program(
             program.to_str().expect("program path must be UTF-8"),
             &isa,
@@ -159,6 +159,11 @@ fn main() {
         }
         _ => usage(),
     };
+    // Binary inputs must carry the same PC-dependency metadata as linked C
+    // inputs, so candidate generation preserves these concrete encodings too.
+    for instruction in &mut decoded_program {
+        rewrite_util::preserve_pc_dependent_instruction(instruction);
+    }
     assert!(!decoded_program.is_empty(), "program input is empty");
     let mandatory_forms = HashMap::from([
         ("load_ops".to_string(), HashSet::new()),

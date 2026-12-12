@@ -18,7 +18,7 @@ fn arm32_isa() -> ISA {
         registers: isa::registers(),
         instructions: isa::instructions(),
         sp: StackPointer {
-            register: isa::gpr(12),
+            register: isa::gpr(13),
             stack_size: 32,
             direction: StackDirection::Downwards,
         },

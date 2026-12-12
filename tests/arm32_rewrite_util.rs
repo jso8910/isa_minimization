@@ -95,7 +95,7 @@ fn compile_program_to_asm_runs_build_script_and_returns_main_assembly() {
 }
 
 #[test]
-fn write_live_out_info_writes_sorted_greenthumb_register_list_with_flag_token() {
+fn write_live_out_info_writes_sorted_registers_and_only_live_flags() {
     let temp_root = temp_dir("arm32-live-out-info");
     let info_file = temp_root.join("nested/input.s.info");
     let rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
@@ -111,7 +111,28 @@ fn write_live_out_info_writes_sorted_greenthumb_register_list_with_flag_token() 
     rewrite.write_live_out_info(&live_out_regs, &info_file);
 
     let info = fs::read_to_string(&info_file).expect("read live-out info");
-    assert_eq!(info, "0,1,3,10,flag\n");
+    assert_eq!(info, "0,1,3,10,n,c\n");
+}
+
+#[test]
+fn write_live_out_info_preserves_each_flag_independently() {
+    let root = temp_dir("arm32-individual-live-flags");
+    let rewrite = Arm32Rewrite::new(root.join("newlib"), &root);
+    let info = root.join("input.s.info");
+    for mask in 0..16_u8 {
+        let live = (0..4)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .map(|bit| flag_register(16 + bit))
+            .collect();
+        rewrite.write_live_out_info(&live, &info);
+        let expected = ["n", "z", "c", "v"]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(fs::read_to_string(&info).unwrap(), format!("{expected}\n"));
+    }
 }
 
 #[test]
@@ -237,13 +258,14 @@ fn scratch_replacement_reuses_mull_body_temps_for_flag_suffix() {
         )
         .expect("six scratch regs are enough with lifetime allocation");
 
+    assert!(!assembly.contains("sp!"));
     assert!(assembly.contains("mul "));
     assert!(assembly.contains("tst r"));
     assert!(!assembly.contains("__scratch_t"));
 }
 
 #[test]
-fn scratch_replacement_fails_mull_when_budget_is_below_live_pressure() {
+fn scratch_replacement_spills_only_one_register_when_mull_is_one_short() {
     let temp_root = temp_dir("arm32-scratch-umull-budget");
     let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
     let instruction = decoded_instruction(
@@ -261,15 +283,41 @@ fn scratch_replacement_fails_mull_when_budget_is_below_live_pressure() {
         ],
     );
 
+    let assembly = rewrite
+        .scratch_replacement(
+            &instruction,
+            &empty_candidate(),
+            &scratchable_regs(4..=8, false),
+        )
+        .expect("borrow one register to cover the six-register template pressure");
+    assert!(assembly.starts_with("stmdb sp!, {r14}\n"));
+    assert!(assembly.ends_with("\nldmia sp!, {r14}"));
+    assert!(assembly.contains("tst r"));
+    assert_rendered_clean("spilled UMULLS", &assembly);
+}
+
+#[test]
+fn scratch_replacement_does_not_spill_when_mull_uses_sp() {
+    let temp_root = temp_dir("arm32-scratch-mull-sp");
+    let mut rewrite = Arm32Rewrite::new(temp_root.join("newlib"), &temp_root);
+    let instruction = decoded_instruction(
+        "multiply_ops_mull",
+        "base",
+        &[
+            ("cond", 14, 4),
+            ("is_unsigned_mul", 0, 1),
+            ("do_mul_accum", 0, 1),
+            ("set_flags", 0, 1),
+            ("rdhi_addr", 1, 4),
+            ("rdlo_addr", 0, 4),
+            ("rn_addr", 13, 4),
+            ("rm_addr", 2, 4),
+        ],
+    );
     assert!(
         rewrite
-            .scratch_replacement(
-                &instruction,
-                &empty_candidate(),
-                &scratchable_regs(4..=8, false),
-            )
-            .is_none(),
-        "five scratch regs are below the current UMULLS preserve-template pressure"
+            .scratch_replacement(&instruction, &empty_candidate(), &HashSet::new())
+            .is_none()
     );
 }
 
@@ -1006,24 +1054,17 @@ fn scratch_replacement_mull_matrix_covers_variants_flags_predicates_and_budgets(
                             ],
                         );
                         let scratchable = scratchable_budget(budget, profile);
-                        let assembly = rewrite.scratch_replacement(
-                            &instruction,
-                            &empty_candidate(),
-                            &scratchable,
-                        );
+                        let assembly = rewrite
+                            .scratch_replacement(&instruction, &empty_candidate(), &scratchable)
+                            .unwrap_or_else(|| panic!(
+                                "expected {variant} replacement for budget={budget} set_flags={set_flags} cond={cond} profile={}",
+                                profile.name
+                            ));
 
                         if budget == 11 {
-                            assert!(
-                                assembly.is_some(),
-                                "expected high-budget {variant} replacement for set_flags={set_flags} cond={cond} profile={}",
-                                profile.name
-                            );
                             high_budget_successes += 1;
                         }
 
-                        let Some(assembly) = assembly else {
-                            continue;
-                        };
                         assert_rendered_clean(variant, &assembly);
                         assert_predication_shape(cond, &assembly);
                         saw_variants.insert(variant);

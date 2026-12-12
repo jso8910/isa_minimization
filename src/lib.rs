@@ -1,6 +1,10 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+// Let unit-test fixtures reuse example ISA definitions that import this crate by name.
+#[cfg(test)]
+extern crate self as isa_minimization;
+
 pub mod bit;
 pub mod candidate_io;
 pub mod constants;
@@ -11,6 +15,8 @@ pub mod isa_specification;
 pub mod parser;
 pub mod program_analysis;
 pub mod program_rewrite;
+mod rewrite_metrics;
+mod rewrite_templates;
 pub mod semantic_matching;
 pub mod simulator;
 pub mod stdcell_library;

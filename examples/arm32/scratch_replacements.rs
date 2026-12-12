@@ -251,23 +251,18 @@ impl ScratchReplacementProcessor {
         }
 
         let forbidden = HashSet::from([rdhi, rdlo, rm, rs]);
-        for alternative in self.mull_template_candidates(unsigned, accumulate, flags_live) {
-            let Some(rendered) = self.render_mull_alternative(
-                alternative,
-                rdlo,
-                rdhi,
-                rm,
-                rs,
-                set_flags && flags_live,
-                scratchable_regs,
-                &forbidden,
-            ) else {
-                continue;
-            };
-            return Some(rendered);
-        }
-
-        None
+        let alternatives = self
+            .mull_template_candidates(unsigned, accumulate, flags_live)
+            .into_iter()
+            .filter_map(|alternative| {
+                self.mull_program(alternative, rdlo, rdhi, rm, rs, set_flags && flags_live)
+            })
+            .collect::<Vec<_>>();
+        ScratchProgram::finish_alternatives_with_stack_spills(
+            &alternatives,
+            scratchable_regs,
+            &forbidden,
+        )
     }
 
     fn mull_template_candidates(
@@ -307,7 +302,7 @@ impl ScratchReplacementProcessor {
         ]
     }
 
-    fn render_mull_alternative(
+    fn mull_program(
         &self,
         alternative: TemplateAlternative,
         rdlo: u8,
@@ -315,9 +310,7 @@ impl ScratchReplacementProcessor {
         rm: u8,
         rs: u8,
         append_live_flag_suffix: bool,
-        scratchable_regs: &HashSet<ArchitecturalRegister>,
-        forbidden: &HashSet<u8>,
-    ) -> Option<String> {
+    ) -> Option<ScratchProgram> {
         if append_live_flag_suffix && !alternative.preserves_nzcv {
             return None;
         }
@@ -340,7 +333,7 @@ impl ScratchReplacementProcessor {
             self.append_mull64_flag_suffix(&mut program, rdlo, rdhi)?;
         }
 
-        program.finish(scratchable_regs, forbidden)
+        Some(program)
     }
 
     fn rewrite_dproc_rsr(
@@ -1125,7 +1118,7 @@ impl ScratchProgram {
         Some(())
     }
 
-    /// RSR expansions need several simultaneous temporaries. If liveness leaves too few
+    /// Scratch expansions need several simultaneous temporaries. If liveness leaves too few
     /// registers free, borrow other GPRs and preserve their values on the ARM stack.
     /// The caller excludes every original operand, including sp if the instruction uses it.
     fn finish_with_stack_spills(
@@ -1133,15 +1126,33 @@ impl ScratchProgram {
         scratchable_regs: &HashSet<ArchitecturalRegister>,
         forbidden_regs: &HashSet<u8>,
     ) -> Option<String> {
-        if let Some(rendered) = self.clone().finish(scratchable_regs, forbidden_regs) {
+        Self::finish_alternatives_with_stack_spills(&[self], scratchable_regs, forbidden_regs)
+    }
+
+    fn finish_alternatives_with_stack_spills(
+        alternatives: &[Self],
+        scratchable_regs: &HashSet<ArchitecturalRegister>,
+        forbidden_regs: &HashSet<u8>,
+    ) -> Option<String> {
+        let finish = |regs: &HashSet<ArchitecturalRegister>| {
+            alternatives
+                .iter()
+                .find_map(|program| program.finish(regs, forbidden_regs))
+        };
+        if let Some(rendered) = finish(scratchable_regs) {
             return Some(rendered);
         }
-        if forbidden_regs.contains(&13) {
+        if alternatives.is_empty() || forbidden_regs.contains(&13) {
             return None;
         }
 
         let mut augmented_regs = scratchable_regs.clone();
-        let mut allocation = None;
+        let mut spilled = Vec::new();
+        // TODO: Use a target cost model to compare replacement latency/instruction count
+        // against spill/reload memory accesses across templates and spill budgets. A slower
+        // low-register expansion may beat a faster expansion that spills more, or vice versa.
+        // For now, try every alternative at each budget and choose the fewest spilled registers;
+        // retain template order to break ties.
         for identifier in (0..=14).rev() {
             if identifier == 13
                 || forbidden_regs.contains(&identifier)
@@ -1154,36 +1165,25 @@ impl ScratchProgram {
                 identifier_width: 4,
                 width: 32,
             });
-            allocation =
-                allocate_temps(&self.lines, self.next_temp, &augmented_regs, forbidden_regs);
-            if allocation.is_some() {
-                break;
+            spilled.push(identifier);
+            if let Some(rendered) = finish(&augmented_regs) {
+                // The first successful budget is minimal, so all borrowed registers are needed.
+                spilled.sort_unstable();
+                let register_list = spilled
+                    .into_iter()
+                    .map(reg_name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "stmdb sp!, {{{register_list}}}\n{rendered}\nldmia sp!, {{{register_list}}}"
+                ));
             }
         }
-        let allocation = allocation?;
-        let mut spilled = allocation
-            .values()
-            .copied()
-            .filter(|reg| !scratchable_gpr(scratchable_regs, *reg))
-            .collect::<Vec<_>>();
-        spilled.sort_unstable();
-        spilled.dedup();
-        let rendered = self.finish(&augmented_regs, forbidden_regs)?;
-        if spilled.is_empty() {
-            return Some(rendered);
-        }
-        let register_list = spilled
-            .into_iter()
-            .map(reg_name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(format!(
-            "stmdb sp!, {{{register_list}}}\n{rendered}\nldmia sp!, {{{register_list}}}"
-        ))
+        None
     }
 
     fn finish(
-        self,
+        &self,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
         forbidden_regs: &HashSet<u8>,
     ) -> Option<String> {
@@ -1765,6 +1765,50 @@ mod tests {
                 .is_some(),
             "four regs cover the real max live pressure"
         );
+    }
+
+    #[test]
+    fn spill_selection_prefers_fewer_saves_across_alternatives() {
+        let program = |temps: usize, destination: u8| {
+            let mut program = ScratchProgram::new();
+            let temps = (0..temps).map(|_| program.new_temp()).collect::<Vec<_>>();
+            for temp in &temps {
+                program
+                    .append_rendered(format!("mov {}, #1", temp.marker()))
+                    .unwrap();
+            }
+            for temp in temps {
+                program
+                    .append_rendered(format!(
+                        "add r{destination}, r{destination}, {}",
+                        temp.marker()
+                    ))
+                    .unwrap();
+            }
+            program
+        };
+        // Put the higher-pressure expansion first: template order must not win over spill count.
+        let alternatives = [program(3, 0), program(2, 1)];
+        for (free, expected_save) in [
+            (vec![4, 5], None),
+            (vec![4], Some("r14")),
+            (vec![], Some("r12, r14")),
+        ] {
+            let rendered = ScratchProgram::finish_alternatives_with_stack_spills(
+                &alternatives,
+                &scratch_regs(free),
+                &HashSet::from([0, 1]),
+            )
+            .unwrap();
+            assert!(rendered.contains("add r1, r1,"));
+            assert!(!rendered.contains("add r0, r0,"));
+            if let Some(registers) = expected_save {
+                assert!(rendered.starts_with(&format!("stmdb sp!, {{{registers}}}\n")));
+                assert!(rendered.ends_with(&format!("\nldmia sp!, {{{registers}}}")));
+            } else {
+                assert!(!rendered.contains("sp!"));
+            }
+        }
     }
 
     #[test]

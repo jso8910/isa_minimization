@@ -1981,7 +1981,7 @@ impl BddManager {
 
     pub fn from_exprs(left_expr: Expr, right_expr: Expr, isa: &ISA) -> Self {
         let manager_ref =
-            oxidd::bcdd::new_manager(INNER_NODE_CAPACITY, APPLY_CACHE_CAPACITY, THREAD_COUNT);
+            oxidd::bcdd::new_manager(INNER_NODE_CAPACITY, APPLY_CACHE_CAPACITY, *THREAD_COUNT);
         let (true_fn, false_fn) = manager_ref
             .with_manager_shared(|manager| (BCDDFunction::t(manager), BCDDFunction::f(manager)));
 

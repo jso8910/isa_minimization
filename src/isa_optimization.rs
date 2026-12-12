@@ -45,6 +45,10 @@ pub struct IsaOptimizationManager<'a, R: Rng> {
     netlist_file: String,
     simulator: Simulator,
     program: Vec<DecodedInstruction>,
+    /// Original encodings that cannot be replaced by either rewrite path.
+    /// Indices retain decoded (including macro-expansion) metadata without
+    /// protecting every encoding of the corresponding ISA form.
+    required_static_instructions: Vec<usize>,
     optimization_workspace: OptimizationWorkspace,
 
     /// Population size
@@ -80,6 +84,21 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         let optimization_workspace = simulator.optimization_workspace();
 
         let max_isa_candidate = ISACandidate::max_isa(isa);
+        let mut seen_static_encodings = HashSet::new();
+        let required_static_instructions = program
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| {
+                instruction.static_instruction
+                    && !instruction.scratch_rewriteable
+                    && seen_static_encodings.insert((
+                        instruction.name.clone(),
+                        instruction.form.name.clone(),
+                        instruction.bits.clone(),
+                    ))
+            })
+            .map(|(index, _)| index)
+            .collect();
 
         Self {
             isa,
@@ -92,6 +111,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             netlist_file: netlist_file.to_string(),
             simulator,
             program,
+            required_static_instructions,
             optimization_workspace,
             population_size,
             elite_candidate_count,
@@ -219,6 +239,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         self.repair_mandatory_forms(&mut candidate);
         self.restore_unrestrictable_features(&mut candidate);
         self.restore_unmutatable_fields(&mut candidate);
+        self.repair_required_static_instructions(&mut candidate);
         println!("{:#?}", candidate.valid_field_uses);
         println!("{:#?}", candidate.active_forms);
         candidate
@@ -433,6 +454,13 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         candidate: &ISACandidate,
     ) -> Result<HashSet<BitPattern>, ISACandidateError> {
         self.validate_fixed_field_uses(candidate)?;
+        if self
+            .required_static_instructions
+            .iter()
+            .any(|index| !candidate.supports_instruction(&self.program[*index]))
+        {
+            return Err(ISACandidateError::StaticInstructionError);
+        }
 
         let mut valid_encodings = HashSet::new();
 
@@ -564,6 +592,55 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
 
                 if !form_has_encoding {
                     self.repair_form(candidate, &instruction.name, form);
+                }
+            }
+        }
+    }
+
+    /// Restore only the forms and concrete field values used by immutable
+    /// instructions in this program. Shared fields remain mutable above this
+    /// lower bound; unused forms and field values are not protected.
+    fn repair_required_static_instructions(&self, candidate: &mut ISACandidate) {
+        for index in &self.required_static_instructions {
+            let instruction = &self.program[*index];
+            if candidate.supports_instruction(instruction) {
+                continue;
+            }
+            candidate
+                .active_forms
+                .entry(instruction.name.clone())
+                .or_default()
+                .insert(instruction.form.name.clone());
+            for field in &instruction.fields {
+                let Some(name) = &field.name else {
+                    continue;
+                };
+                // Exact user-specified constraints are still enforced by
+                // validation; repair must not silently widen them.
+                if self.fixed_field_uses.contains_key(name) {
+                    continue;
+                }
+                let repair = match field.merge_mode {
+                    MergeMode::Uses => FieldUses::Uses {
+                        name: name.clone(),
+                        patterns: HashSet::from([field.value.clone()]),
+                        len: field.value.len(),
+                    },
+                    MergeMode::VariableBits => FieldUses::VariableBits {
+                        name: name.clone(),
+                        pattern: Some(field.value.clone()),
+                        len: field.value.len(),
+                    },
+                };
+                match candidate.valid_field_uses.get_mut(name) {
+                    Some(FieldUses::Uses { patterns, .. })
+                        if patterns
+                            .iter()
+                            .any(|pattern| pattern.matches_bits(&field.value.bits)) => {}
+                    Some(existing) => Self::merge_repair_field_use(existing, repair),
+                    None => {
+                        candidate.valid_field_uses.insert(name.clone(), repair);
+                    }
                 }
             }
         }
@@ -757,6 +834,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
             ISACandidate::random_isa_with_fixed_fields(self.isa, &mut self.rng, &fixed_field_uses);
         self.restore_unrestrictable_features(&mut candidate);
         self.restore_unmutatable_fields(&mut candidate);
+        self.repair_required_static_instructions(&mut candidate);
         candidate
     }
 
@@ -867,6 +945,8 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
 
         self.restore_unrestrictable_features(&mut child1);
         self.restore_unrestrictable_features(&mut child2);
+        self.repair_required_static_instructions(&mut child1);
+        self.repair_required_static_instructions(&mut child2);
 
         (child1, child2)
     }
@@ -913,6 +993,7 @@ impl<'a, R: Rng + Sync> IsaOptimizationManager<'a, R> {
         }
 
         self.restore_unrestrictable_features(&mut candidate);
+        self.repair_required_static_instructions(&mut candidate);
 
         candidate
     }
@@ -1186,6 +1267,7 @@ pub enum ISACandidateError {
     MandatoryFormsError,
     UnrestrictableFormsError,
     FixedFieldUsesError,
+    StaticInstructionError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1655,6 +1737,22 @@ mod tests {
         )
     }
 
+    fn static_shared_fields_isa() -> ISA {
+        let form = |name: &str, prefix: &str| {
+            InstructionForm::new(name).fields([
+                InstructionField::constant(prefix),
+                InstructionField::variable("opcode", 2).merge_mode_uses(),
+                InstructionField::variable("mode", 2),
+            ])
+        };
+        isa_with_instructions(vec![
+            Instruction::new("STATIC", 6)
+                .form(form("base", "10").static_instruction())
+                .form(form("unused", "11").static_instruction()),
+            Instruction::new("NORMAL", 6).form(form("base", "00")),
+        ])
+    }
+
     fn unrestrictable_uses_field_instruction() -> Instruction {
         Instruction::new("USES", 3).form(
             InstructionForm::new("base")
@@ -1884,6 +1982,9 @@ mod tests {
             }
             Err(ISACandidateError::FixedFieldUsesError) => {
                 panic!("valid_encodings unexpectedly rejected fixed field uses")
+            }
+            Err(ISACandidateError::StaticInstructionError) => {
+                panic!("valid_encodings unexpectedly rejected a required static instruction")
             }
         }
     }
@@ -2744,14 +2845,15 @@ mod tests {
                     .scratch_rewriteable(),
             ),
         ]);
-        let manager = manager_with(isa, StdRng::seed_from_u64(0x7111), HashMap::new(), vec![]);
+        let program = vec![decode_one(&isa, "10")];
+        let manager = manager_with(isa, StdRng::seed_from_u64(0x7111), HashMap::new(), program);
         let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
 
         assert!(matches!(manager.valid_encodings(&candidate), Ok(_)));
     }
 
     #[test]
-    fn valid_encodings_allows_static_non_scratch_form_when_not_unrestrictable() {
+    fn valid_encodings_allows_static_form_absent_from_program_to_be_inactive() {
         let isa = isa_with_instructions(vec![
             Instruction::new("INST", 2).form(
                 InstructionForm::new("base")
@@ -2764,6 +2866,200 @@ mod tests {
         let candidate = candidate_with_active_forms(&[("bit", variable_bits_field("x"))], &[]);
 
         assert!(matches!(manager.valid_encodings(&candidate), Ok(_)));
+    }
+
+    #[test]
+    fn present_static_encoding_is_a_hard_requirement_for_fitness_and_netlist() {
+        let isa = static_shared_fields_isa();
+        let required = decode_one(&isa, "100100");
+        let valid = ISACandidate::from_program(&isa, &[required.clone()]);
+        let mut manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7113),
+            HashMap::new(),
+            vec![required],
+        );
+        assert_eq!(valid_encodings_ok(&manager, &valid), patterns(&["100100"]));
+
+        let mut missing_form = valid.clone();
+        missing_form.active_forms.get_mut("STATIC").unwrap().clear();
+        let mut wrong_opcode = valid.clone();
+        wrong_opcode
+            .valid_field_uses
+            .insert("opcode".into(), uses_field(&["10"]));
+        let mut missing_mode = valid;
+        missing_mode
+            .valid_field_uses
+            .insert("mode".into(), empty_variable_bits_field(2));
+        for candidate in [missing_form, wrong_opcode, missing_mode] {
+            assert_eq!(
+                manager.valid_encodings(&candidate),
+                Err(ISACandidateError::StaticInstructionError)
+            );
+            assert_eq!(
+                manager.candidate_fitness(&candidate),
+                Err(ISACandidateError::StaticInstructionError)
+            );
+            assert_eq!(
+                manager.gate_removal_count(&candidate),
+                Err(ISACandidateError::StaticInstructionError)
+            );
+        }
+    }
+
+    #[test]
+    fn static_repair_adds_only_observed_values_and_forms() {
+        let isa = static_shared_fields_isa();
+        let required = decode_one(&isa, "100100");
+        let absent_opcode = decode_one(&isa, "101100");
+        let absent_mode = decode_one(&isa, "100101");
+        let absent_form = decode_one(&isa, "110100");
+        let mut candidate = ISACandidate::from_program(&isa, &[]);
+        let manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7114),
+            HashMap::new(),
+            vec![required.clone()],
+        );
+        manager.repair_required_static_instructions(&mut candidate);
+        assert!(candidate.supports_instruction(&required));
+        assert!(!candidate.supports_instruction(&absent_opcode));
+        assert!(!candidate.supports_instruction(&absent_mode));
+        assert!(!candidate.supports_instruction(&absent_form));
+        assert!(candidate.active_forms["NORMAL"].is_empty());
+        assert_eq!(
+            valid_encodings_ok(&manager, &candidate),
+            patterns(&["100100"])
+        );
+        assert!(manager.field_selectable_for_ga_restriction("opcode"));
+        assert!(manager.field_selectable_for_ga_restriction("mode"));
+    }
+
+    #[test]
+    fn static_repair_preserves_other_support_and_minimally_widens_shared_fields() {
+        let isa = static_shared_fields_isa();
+        let required = decode_one(&isa, "100100");
+        let ordinary = decode_one(&isa, "001010");
+        let mut candidate = ISACandidate::from_program(&isa, &[ordinary.clone()]);
+        let manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7115),
+            HashMap::new(),
+            vec![required.clone()],
+        );
+        manager.repair_required_static_instructions(&mut candidate);
+        assert!(candidate.supports_instruction(&required));
+        assert!(candidate.supports_instruction(&ordinary));
+        assert_eq!(
+            unwrap_uses(candidate.valid_field_uses["opcode"].clone()),
+            patterns(&["01", "10"])
+        );
+        assert_eq!(
+            unwrap_variable_bits(candidate.valid_field_uses["mode"].clone()),
+            BitPattern::parse("x0")
+        );
+        let before = candidate.clone();
+        manager.repair_required_static_instructions(&mut candidate);
+        assert_eq!(candidate, before, "repair is idempotent");
+    }
+
+    #[test]
+    fn static_repair_keeps_all_required_values_when_they_share_fields() {
+        let isa = static_shared_fields_isa();
+        let required = vec![decode_one(&isa, "100100"), decode_one(&isa, "101010")];
+        let mut candidate = ISACandidate::from_program(&isa, &[]);
+        let manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7116),
+            HashMap::new(),
+            required.clone(),
+        );
+        manager.repair_required_static_instructions(&mut candidate);
+        assert!(
+            required
+                .iter()
+                .all(|instruction| candidate.supports_instruction(instruction))
+        );
+        assert_eq!(
+            unwrap_uses(candidate.valid_field_uses["opcode"].clone()),
+            patterns(&["01", "10"])
+        );
+        assert_eq!(
+            unwrap_variable_bits(candidate.valid_field_uses["mode"].clone()),
+            BitPattern::parse("x0")
+        );
+        assert!(manager.valid_encodings(&candidate).is_ok());
+    }
+
+    #[test]
+    fn static_requirements_use_decoded_macro_metadata() {
+        let isa = isa_with_instructions(vec![uses_field_instruction()]);
+        let mut required = decode_one(&isa, "101");
+        assert!(!required.form.static_instruction);
+        required.static_instruction = true;
+        let mut candidate = ISACandidate::from_program(&isa, &[]);
+        let manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7117),
+            HashMap::new(),
+            vec![required.clone()],
+        );
+        assert_eq!(
+            manager.valid_encodings(&candidate),
+            Err(ISACandidateError::StaticInstructionError)
+        );
+        manager.repair_required_static_instructions(&mut candidate);
+        assert!(candidate.supports_instruction(&required));
+    }
+
+    #[test]
+    fn generated_mutated_and_crossed_candidates_preserve_required_static_instructions() {
+        let isa = static_shared_fields_isa();
+        let required = decode_one(&isa, "100100");
+        let mut manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7118),
+            HashMap::new(),
+            vec![required.clone()],
+        );
+        manager.mutate_field_rate = 1.0;
+        manager.mutate_form_rate = 1.0;
+        manager.crossover_rate = 1.0;
+        manager.crossover_gene_rate = 1.0;
+        for _ in 0..64 {
+            let parent = manager.random_isa_candidate();
+            let other = manager.random_isa_candidate();
+            let mutated = manager.mutate(parent.clone());
+            let (left, right) = manager.reproduce(&parent, &other);
+            for candidate in [parent, other, mutated, left, right] {
+                assert!(candidate.supports_instruction(&required));
+                assert!(manager.valid_encodings(&candidate).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn static_repair_does_not_override_incompatible_fixed_field_uses() {
+        let isa = static_shared_fields_isa();
+        let required = decode_one(&isa, "100100");
+        let fixed = variable_bits_field("10");
+        let mut candidate = ISACandidate::from_program(&isa, &[]);
+        candidate
+            .valid_field_uses
+            .insert("mode".into(), fixed.clone());
+        let manager = manager_with(
+            isa,
+            StdRng::seed_from_u64(0x7119),
+            HashMap::new(),
+            vec![required],
+        )
+        .with_fixed_field_uses(HashMap::from([("mode".into(), fixed.clone())]));
+        manager.repair_required_static_instructions(&mut candidate);
+        assert_eq!(candidate.valid_field_uses["mode"], fixed);
+        assert_eq!(
+            manager.valid_encodings(&candidate),
+            Err(ISACandidateError::StaticInstructionError)
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
+use std::sync::LazyLock;
+
 // Weights for genetic algorithm hardware optimization
-pub const WEIGHT_UNMODIFIED_PROGRAM: f64 = 0.5;
+pub const WEIGHT_UNMODIFIED_PROGRAM: f64 = 0.25;
 pub const WEIGHT_CORE_SIZE: f64 = 6.0;
 pub const MUTATE_FIELD_RATE: f64 = 0.03;
 pub const MUTATE_FORM_RATE: f64 = 0.01;
@@ -9,9 +11,14 @@ pub const P_MUT_VAR_TO_NONE: f64 = 0.05;
 // to be one gene, or the valid forms of an instruction is considered to be a gene)
 pub const P_CROSSOVER_GENE: f64 = 0.4;
 
+/// Default worker count: available logical CPUs minus one, with at least one worker.
+/// Resolve at runtime so the count reflects the machine running the program.
+pub static THREAD_COUNT: LazyLock<u32> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
+    u32::try_from(cpus.saturating_sub(1).max(1)).unwrap_or(u32::MAX)
+});
+
 // BDD constants
-// TODO multiple threads perchance? command line option
-pub const THREAD_COUNT: u32 = 1;
 // Anecdotally, these seem like good, performant values
 // When running arm32_sign_extend_example, the execution time per iteration
 // jumps after these numbers
@@ -70,11 +77,14 @@ pub const P_SWAP_LINES: f64 = 0.15;
 pub const SUPEROPTIMIZATION_PROGRAM_LEN: usize = 12;
 
 // GreenThumb program rewrite defaults
-pub const GREENTHUMB_CORES: u32 = THREAD_COUNT;
+pub const GREENTHUMB_CORES: u32 = 1;
 pub const GREENTHUMB_TIMEOUT_SECONDS: u32 = 60;
+pub const GREENTHUMB_NO_SPILL_RETRY_TIMEOUT_SECONDS: u32 = 180;
 pub const GREENTHUMB_CANDIDATE_SIZE: usize = SUPEROPTIMIZATION_PROGRAM_LEN;
 pub const GREENTHUMB_SEARCH_MODE_FLAG: &str = "--stoch";
 pub const GREENTHUMB_REWRITE_MODE_FLAG: &str = "--synthesize";
 pub const GREENTHUMB_MIN_SCRATCH_REGS: u32 = 2;
+/// Bound register borrowing so search moves on to instruction isolation promptly.
+pub const GREENTHUMB_MAX_SPILLED_REGS: usize = 3;
 pub const GREENTHUMB_PERFORMANCE_COST_SYN: f64 = 1.0;
 pub const GREENTHUMB_PERFORMANCE_COST_OPT: f64 = 5.0;
