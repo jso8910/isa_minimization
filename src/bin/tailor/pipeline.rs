@@ -343,12 +343,6 @@ impl Model {
             proof: None,
         };
         fs::create_dir_all(dir)?;
-        let before_precision = selected.edits.len();
-        if legal != self.base && remaining(end)? >= 42 {
-            let until = Instant::now() + Duration::from_secs((remaining(end)? / 3).min(86));
-            self.try_precision(dir, bdd, legal, lib, &mut selected, until);
-        }
-        let precision = selected.edits.len() - before_precision;
         let mut proposed = selected.edits.clone();
         proposed.extend(
             self.fields
@@ -373,6 +367,12 @@ impl Model {
                 selected.accept(proposed, area, trial, method);
             }
         }
+        let before_precision = selected.edits.len();
+        if legal != self.base && remaining(end)? >= 45 {
+            let until = Instant::now() + Duration::from_secs((remaining(end)? / 4).min(42));
+            self.try_precision(dir, bdd, legal, lib, &mut selected, until);
+        }
+        let precision = selected.edits.len() - before_precision;
         let before_trace = selected.edits.len(); // Keep enough time to map or certify the last successful proposal.
         if legal != self.base && remaining(end)? >= 20 {
             let until = Instant::now() + Duration::from_secs(remaining(end)? / 2);

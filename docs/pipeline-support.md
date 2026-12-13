@@ -111,7 +111,8 @@ is unavailable or times out.
 The arithmetic-width pass follows products through register inputs, mux
 data arms, and bitwise carry-save logic to nearby adds and subtracts.
 It tries the later consumers first, where a smaller changed cone can
-make the proof cheaper. It tries cutting high
+make the proof cheaper. This pass has its own budget after decode
+specialization so a hard precision proof cannot consume the decode budget. It tries cutting high
 operand bits around word boundaries, including a variant that preserves
 one extra carry bit. It proves these cuts with an arbitrary disagreement at
 each edited pin, so the proof can ignore the original upper operand bits.
