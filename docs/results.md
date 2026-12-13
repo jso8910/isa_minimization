@@ -6,6 +6,28 @@ The updated 32-bit Genus netlist preserves NZCV when a predicate fails and updat
 
 The no-multiply policy on the corrected core passed both the paired BDD proof across 312 output and state bits and an independent Yosys SAT miter. It mapped to 2,760.548 area units against a matched Yosys/ABC baseline of 9,188.704.
 
+All [19 Embench designs](embench-corrected.csv) passed instruction legality, ELF replay, gate execution on the original and specialized cores, constrained hardware equivalence and repeatable remapping. The Rust suite passed 608 tests with 13 ignored. No finalist failed gate execution in this sweep.
+
+| Corrected-core metric | Median | Range |
+|---|---:|---:|
+| Mapped area decrease from 9,188.704 | 46.24% | 2.11–82.55% |
+| Gate cycles / original | 1.1554× | 1.0000–1.1927× |
+| Absolute relative area prediction error | 9.93% | 1.68–41.53% |
+| Absolute relative cycle prediction error | <0.001% | 0–1.30% |
+| Optimization seconds including gate checks | 82.80 | 57.45–146.75 |
+
+Area is measured in Yosys/ABC library units. Optimization time excludes replay. The corrected baselines fetched fewer instructions in eight programs. For example, `qrduino` dropped from 2,911,233 to 2,904,973 fetches and `sglib-combined` dropped from 3,015,008 to 2,977,932. Three selected STOKE sites appeared in `md5sum`. The corrected sweep used 599 searches and recorded eight local cost improvements. The ablations below belong to the earlier sweep.
+
+To reproduce, set `EMBENCH` to the credited checkout and run from the branch root. Choose fresh paths for both the output directory and database. The parallel worker order can affect the recipes available to each search.
+
+```sh
+CAP=1.2 BUDGET=360 JOBS=4 OUT=bench-results/corrected \
+  DATABASE=bench-results/corrected.json scripts/embench.sh \
+  qrduino sglib-combined wikisort picojpeg \
+  $(ls "$EMBENCH/src" | grep -vE '^(qrduino|sglib-combined|wikisort|picojpeg)$')
+cargo run --locked --example embench_summary -- bench-results/corrected --full-only
+```
+
 ## Earlier core with software flag guards
 
 The following results use revision `2900de3` and the older netlist. The historical CSV and ablations include the software workaround for conditional flag writes.
