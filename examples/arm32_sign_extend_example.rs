@@ -1,9 +1,8 @@
-#[allow(dead_code)]
-#[path = "arm32/isa.rs"]
-mod arm32;
+use isa_minimization::arm32::definitions as arm32;
 
 use std::time::{Duration, Instant};
 
+use isa_minimization::decoded_program::Program;
 use isa_minimization::instruction_semantics::{
     Effect, Expr, Register, extract, fixed_register, read_fixed_register, sign_extend,
 };
@@ -11,7 +10,6 @@ use isa_minimization::isa_specification::{DecodedInstruction, ISA, StackDirectio
 use isa_minimization::semantic_matching::{
     BddEquality, BddManager, evaluate_expr, instruction_seq_to_effects,
 };
-use isa_minimization::superoptimization::Program;
 
 const ASR_R1_R0_31: &str = "11100001101000000001111111000000";
 const ARM_REGISTER_IDENTIFIER_WIDTH: u16 = 4;

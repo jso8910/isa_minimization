@@ -115,7 +115,7 @@ fn read(path: &Path) -> Result<Policy> {
     }
     // Preserve the TAILOR field disjunctions when serializing the result.
     // The port's base exclusions and the usual basis check still apply.
-    let target = stoke_arm::isa();
+    let target = isa_minimization::arm32::definitions::isa();
     let cand = isa_minimization::candidate_io::read_candidate(path, &target)
         .map_err(anyhow::Error::msg)?;
     let forms = isa_minimization::field_policy::fields(&target, &cand)?;
@@ -715,7 +715,7 @@ mod tests {
         use isa_minimization::{candidate_io, field_policy};
         let mut a = arm();
         let path = Path::new("tests/fixtures/arraysum.json");
-        let target = stoke_arm::isa();
+        let target = isa_minimization::arm32::definitions::isa();
         let cand = candidate_io::read_candidate(path, &target).map_err(anyhow::Error::msg)?;
         let raw = field_policy::compile(&mut a.b, &field_policy::fields(&target, &cand)?);
         assert_eq!(a.b.count(raw), 934801140);

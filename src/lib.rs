@@ -1,8 +1,6 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-// Share the example ISA declarations with the runtime and test fixtures.
-extern crate self as isa_minimization;
 pub mod arm32;
 pub mod bdd;
 pub mod field_policy;
@@ -10,6 +8,7 @@ pub mod field_policy;
 pub mod bit;
 pub mod candidate_io;
 pub mod constants;
+pub mod decoded_program;
 pub mod instruction_semantics;
 pub mod isa_optimization;
 pub mod isa_specification;

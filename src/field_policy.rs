@@ -98,7 +98,7 @@ mod tests {
     use super::*;
     #[test]
     fn arraysum_matches_expanded_candidate() -> Result<()> {
-        let isa = crate::arm32::stoke_arm::isa();
+        let isa = crate::arm32::definitions::isa();
         let cand = crate::candidate_io::read_candidate(
             std::path::Path::new("tests/fixtures/arraysum.json"),
             &isa,

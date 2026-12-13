@@ -1,13 +1,9 @@
-#[allow(dead_code)]
-#[path = "../examples/arm32/isa.rs"]
-mod arm32;
-#[allow(dead_code, unused_variables)]
-#[path = "../examples/arm32/rewrite_util.rs"]
-mod rewrite_util;
+use isa_minimization::arm32::assembly as rewrite_util;
+use isa_minimization::arm32::definitions as arm32;
 
 use isa_minimization::{
     isa_optimization::ISACandidate,
-    isa_specification::{DecodedInstruction, FieldUses, ISA, StackDirection, StackPointer},
+    isa_specification::{DecodedInstruction, FieldUses, ISA},
     program_analysis::{BasicBlock, ProgramAnalysis},
     program_rewrite::ProgramRewriteUtil,
     semantic_matching::{BitWord, ConcreteProgram, MachineState},
@@ -40,16 +36,7 @@ impl Fixture {
         Self {
             util: Arm32Rewrite::new(root.join("newlib"), &root),
             root,
-            isa: ISA {
-                registers: arm32::registers(),
-                instructions: arm32::instructions(),
-                sp: StackPointer {
-                    register: arm32::gpr(13),
-                    stack_size: 32,
-                    direction: StackDirection::Downwards,
-                },
-                pc: arm32::gpr(15),
-            },
+            isa: arm32::isa(),
         }
     }
 

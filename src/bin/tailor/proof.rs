@@ -3,42 +3,53 @@
 use crate::bdd::{Bdd, Id, Node};
 use crate::hardware::Binding;
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
+use isa_minimization::parser::{Expr, StatementKind, parse_netlist_source};
 use std::{fmt::Write, fs, path::Path, process::Command};
 
 fn cut(binding: &Binding, src: &str, name: &str) -> Result<(String, Vec<String>)> {
-    let top = Regex::new(&format!(r"\bmodule\s+{}\s*\(", binding.module))?;
-    let types = binding
-        .state_outputs
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("|");
-    let re = Regex::new(&format!(r"(?m)^[ \t]*({types})\s+[^;]*;"))?;
-    let pin = Regex::new(r"\.(\w+)\s*\(\s*([^\s)]+)\s*\)")?;
+    let parsed = parse_netlist_source(src)?;
+    ensure!(
+        parsed.netlist.name == binding.module,
+        "missing module {}",
+        binding.module
+    );
     let mut state = vec![];
+    let mut cuts = vec![];
     let (mut ni, mut no) = (0, 0);
-    let comb = if types.is_empty() {
-        src.into()
-    } else {
-        re.replace_all(src, |c: &regex::Captures| {
-            state.push(c[0].trim().to_owned());
-            let mut eq = String::new();
-            for p in pin.captures_iter(&c[0]) {
-                if binding.state_outputs[&c[1]].iter().any(|q| q == &p[1]) {
-                    writeln!(eq, "assign {} = current[{ni}];", &p[2]).unwrap();
+    for stmt in parsed.statements {
+        let StatementKind::Instance { name, pins } = stmt.kind else {
+            continue;
+        };
+        let instance = &parsed.netlist.instances[&name];
+        let Some(output_pins) = binding.state_outputs.get(&instance.cell_type) else {
+            continue;
+        };
+        state.push(stmt.text.trim().to_owned());
+        let mut equations = String::new();
+        for pin in pins {
+            let is_output = output_pins.contains(&pin.name);
+            match &instance.connections[&pin.name] {
+                Some(Expr::Net(net)) if is_output => {
+                    writeln!(equations, "assign {net} = current[{ni}];")?;
                     ni += 1;
-                } else {
-                    writeln!(eq, "assign future[{no}] = {};", &p[2]).unwrap();
+                }
+                Some(Expr::Net(net) | Expr::Const(net)) if !is_output => {
+                    writeln!(equations, "assign future[{no}] = {net};")?;
                     no += 1;
                 }
+                None if is_output => (),
+                _ => anyhow::bail!("unsupported state connection {name}.{}", pin.name),
             }
-            eq
-        })
-    };
+        }
+        cuts.push((stmt.offset..stmt.offset + stmt.text.len(), equations));
+    }
+    let mut comb = src.to_owned();
+    for (span, equations) in cuts.into_iter().rev() {
+        comb.replace_range(span, &equations);
+    }
+    let start = parsed.module_name_offset;
+    comb.replace_range(start..start + binding.module.len(), name);
     let (head, body) = comb.split_once(");").context("module")?;
-    ensure!(top.is_match(head), "missing module {}", binding.module);
-    let head = top.replace(head, format!("module {name}("));
     ensure!(
         (ni == 0 && no == 0 && state.is_empty()) || (ni > 0 && no > 0),
         "invalid state boundary"

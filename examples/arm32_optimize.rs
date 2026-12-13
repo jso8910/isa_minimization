@@ -1,7 +1,5 @@
-#[path = "arm32/isa.rs"]
-mod arm32;
-#[path = "arm32/rewrite_util.rs"]
-mod rewrite_util;
+use isa_minimization::arm32::assembly as rewrite_util;
+use isa_minimization::arm32::definitions as arm32;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +12,7 @@ use isa_minimization::{
     bit::BitPattern,
     candidate_io::{read_candidate, write_candidate},
     isa_optimization::IsaOptimizationManager,
-    isa_specification::{DecodedInstruction, FieldUses, ISA, StackDirection, StackPointer},
+    isa_specification::{DecodedInstruction, FieldUses},
     program_rewrite::ProgramRewriteUtil,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -119,16 +117,7 @@ fn main() {
     if netlist_output == output || netlist_output == netlist {
         usage();
     }
-    let isa = ISA {
-        registers: arm32::registers(),
-        instructions: arm32::instructions(),
-        sp: StackPointer {
-            register: arm32::gpr(13),
-            stack_size: 32,
-            direction: StackDirection::Downwards,
-        },
-        pc: arm32::gpr(15),
-    };
+    let isa = arm32::isa();
     let mut decoded_program = match (program, source, workdir) {
         (Some(program), None, None) => DecodedInstruction::decode_program(
             program.to_str().expect("program path must be UTF-8"),

@@ -1,5 +1,4 @@
-#[path = "../examples/arm32/isa.rs"]
-mod arm32;
+use isa_minimization::arm32::definitions as arm32;
 
 use std::collections::{HashMap, HashSet};
 

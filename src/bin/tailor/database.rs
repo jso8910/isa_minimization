@@ -2,8 +2,8 @@
 //! legality or correctness from similarity. Only the scheduler uses neighbors.
 use crate::{
     bdd::{Bdd, Id},
-    rewrite::{self, Group},
-    stoke_arm, superopt,
+    rewrite::{self, Group, Replacement},
+    stoke_arm,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -232,30 +232,25 @@ impl Database {
             return false;
         }
         let mut jobs = BTreeMap::new();
+        let total_fetches = profile.iter().map(|g| g.frequency.fetched).sum::<u64>();
         for &l in policies {
-            for &(w, live, f, _, ref pairs) in profile {
-                if !stoke_arm::eligible(w) || b.test(l, w) || rewrite::single(b, l, w).is_some() {
+            for group in profile {
+                let (w, live, f) = (group.word, group.live, group.frequency);
+                if !stoke_arm::eligible(w) {
                     continue;
                 }
-                let old = self.book.get(w, live, b, l);
-                if old.is_some_and(|r| r.cost() == 1) {
-                    continue;
-                }
-                let fallback = rewrite::expansion(w, live, b, l);
-                let before = if old.is_some() || superopt::select(pairs, b, l).is_some() {
-                    4.
-                } else {
-                    fallback.map_or(26., |n| {
-                        1. + n as f64 + f.loop_extra as f64 / f.taken.max(1) as f64
-                    })
-                };
-                let frequency = if fallback.is_none()
-                    && old.is_none()
-                    && superopt::select(pairs, b, l).is_none()
-                {
-                    profile.iter().map(|g| g.2.fetched).sum()
-                } else {
-                    f.taken
+                let (before, frequency) = match group.replacement(b, l, &self.book) {
+                    Replacement::Keep | Replacement::Single(_) => continue,
+                    Replacement::Learned(r) if r.cost() == 1 => continue,
+                    Replacement::Learned(_) | Replacement::Pair(_) => (4., f.taken),
+                    Replacement::Lower => match rewrite::expansion(w, live, b, l) {
+                        Some(n) => (
+                            1. + n as f64 + f.loop_extra as f64 / f.taken.max(1) as f64,
+                            f.taken,
+                        ),
+                        // A recipe could avoid virtualizing the entire image.
+                        None => (26., total_fetches),
+                    },
                 };
                 if frequency == 0 || before <= 1. {
                     continue;

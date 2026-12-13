@@ -1,6 +1,10 @@
 //! Combinational analysis between sequential boundaries of the flat Nangate netlist.
 use crate::bdd::*;
 use anyhow::{Context, Result, bail, ensure};
+use isa_minimization::{
+    parser::{Expr, StatementKind, parse_netlist_source},
+    stdcell_library::StandardCellLibrary,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,100 +46,15 @@ use std::{
     path::Path,
 };
 type Net = usize;
-struct Cell {
-    area: f64,
-    functions: HashMap<String, String>,
-    state: bool,
-}
-fn library(path: &Path) -> Result<HashMap<String, Cell>> {
-    let lib = fs::read_to_string(path)?;
-    let mut cells = HashMap::new();
-    for block in lib.split("\n  cell (").skip(1) {
-        let name = block.split(')').next().unwrap();
-        let area = block
-            .split_once("area")
-            .context("area")?
-            .1
-            .split_once(':')
-            .unwrap()
-            .1
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .parse()?;
-        let mut functions = HashMap::new();
-        for pin in block.split("\n\tpin (").skip(1) {
-            if let Some(f) = pin
-                .lines()
-                .map(str::trim)
-                .find(|s| s.starts_with("function"))
-            {
-                functions.insert(
-                    pin.split(')').next().unwrap().to_owned(),
-                    f.split('"').nth(1).context("function")?.to_owned(),
-                );
-            }
-        }
-        cells.insert(
-            name.to_owned(),
-            Cell {
-                area,
-                functions,
-                state: block.contains("ff (")
-                    || block.contains("latch (")
-                    || name.starts_with("DLH")
-                    || name.starts_with("DFF")
-                    || name.starts_with("SDFF"),
-            },
-        );
-    }
-    Ok(cells)
-}
-// The supplied Liberty uses fully parenthesized Boolean expressions.
-fn truth(s: &mut &str, pins: &[&str]) -> Result<u64> {
-    *s = s.trim_start();
-    if let Some(t) = s.strip_prefix('!') {
-        *s = t;
-        return Ok(!truth(s, pins)?);
-    }
-    if let Some(t) = s.strip_prefix('(') {
-        *s = t;
-        let a = truth(s, pins)?;
-        *s = s.trim_start();
-        if let Some(t) = s.strip_prefix(')') {
-            *s = t;
-            return Ok(a);
-        }
-        let op = s.as_bytes()[0];
-        *s = &s[1..];
-        let b = truth(s, pins)?;
-        *s = s
-            .trim_start()
-            .strip_prefix(')')
-            .context("Liberty parentheses")?;
-        return Ok(match op {
-            b'&' => a & b,
-            b'|' => a | b,
-            b'^' => a ^ b,
-            _ => bail!("unexpected operator"),
-        });
-    }
-    let n = s.find(|c: char| !c.is_alphanumeric()).unwrap_or(s.len());
-    let key = &s[..n];
-    *s = &s[n..];
-    let j = pins
-        .iter()
-        .position(|&p| p == key)
-        .with_context(|| format!("missing pin {key} in {pins:?}"))?;
-    Ok((0..64).fold(0u64, |t, i| t | (((i >> j) & 1) << i)))
-}
 struct Gate {
+    leading: String,
     raw: String,
     area: f64,
     inputs: Vec<Net>,
     outputs: Vec<(Net, u64)>,
     state: bool,
+    // Ranges within raw for combinational input connection text.
+    pins: Vec<(String, std::ops::Range<usize>)>,
 }
 struct Absorption {
     gate: usize,
@@ -162,6 +81,7 @@ fn partitions(width: usize, table: u64) -> Vec<usize> {
 
 pub struct Core {
     header: String,
+    footer: String,
     gates: Vec<Gate>,
     names: Vec<String>,
     instruction: [Net; 32],
@@ -183,31 +103,28 @@ pub struct Trim {
     absorb: bool,
 }
 
-fn nets(re: &Regex, header: &str) -> Vec<String> {
-    let mut v = vec![];
-    for c in re.captures_iter(header) {
-        for n in c[2].split(',').map(str::trim) {
-            if let Some(x) = c.get(1) {
-                for i in 0..=x.as_str().parse::<u32>().unwrap() {
-                    v.push(format!("{n}[{i}]"))
-                }
-            } else {
-                v.push(n.into())
-            }
-        }
-    }
-    v
-}
 impl Core {
     pub fn load(v: &Path, lib: &Path, binding: &Binding, b: &mut Bdd) -> Result<Self> {
-        let cells = library(lib)?;
+        let library = StandardCellLibrary::new(lib).map_err(|e| anyhow::anyhow!("{e}"))?;
         let file = fs::read_to_string(v)?;
-        let top = Regex::new(&format!(r"\bmodule\s+{}\s*\(", binding.module))?;
-        ensure!(top.is_match(&file), "expected module {}", binding.module);
-        let start = Regex::new(r"(?m)^[ \t]*(?:assign\s+|[a-zA-Z_]\w*\s+[^\s;(]+\s*\(\s*\.)")?
-            .find(&file)
-            .context("expected flat netlist with named pins")?
-            .start();
+        let source = parse_netlist_source(&file)?;
+        let netlist = &source.netlist;
+        ensure!(
+            netlist.name == binding.module,
+            "expected module {}",
+            binding.module
+        );
+        ensure!(!netlist.outputs.is_empty(), "no output pins");
+        let first = source
+            .statements
+            .first()
+            .context("netlist has no statements")?;
+        let line_start = file[..first.offset].rfind('\n').map_or(0, |i| i + 1);
+        let start = if file[line_start..first.offset].trim().is_empty() {
+            line_start
+        } else {
+            first.offset
+        };
         let header = file[..start].to_owned();
         let mut names = vec![];
         let mut ids = HashMap::new();
@@ -219,105 +136,146 @@ impl Core {
         };
         intern("1'b0");
         intern("1'b1");
-        let mut roots: Vec<_> = nets(
-            &Regex::new(r"\boutput\s+(?:\[(\d+):0\]\s+)?([^;]+);")?,
-            &header,
-        )
-        .iter()
-        .map(|s| intern(s))
-        .collect();
-        // Never allow an unrecognized declaration dialect to produce a
-        // vacuous proof with no observable outputs.
-        ensure!(
-            !roots.is_empty(),
-            "no outputs found, expected flat non-ANSI Verilog"
-        );
-        let mut ready = HashSet::from([0, 1]);
-        for s in nets(
-            &Regex::new(r"\binput\s+(?:\[(\d+):0\]\s+)?([^;]+);")?,
-            &header,
-        ) {
-            ready.insert(intern(&s));
-        }
+        let mut roots: Vec<_> = netlist.outputs.iter().map(|s| intern(s)).collect();
+        let mut ready: HashSet<_> = netlist.inputs.iter().map(|s| intern(s)).collect();
+        ready.extend([0, 1]);
         let mut instruction = [0; 32];
         for (bit, n) in instruction.iter_mut().enumerate() {
             let key = format!("{}[{bit}]", binding.instruction);
             *n = intern(&key);
             ensure!(ready.contains(n), "missing instruction input {key}");
         }
-        let pins = Regex::new(r"\.(\w+)\s*\(\s*([^\s)]+)\s*\)")?;
+
+        // Keep source order for reproducible analysis and Verilog emission.
+        fn scalar(expr: &Expr) -> Result<&str> {
+            match expr {
+                Expr::Net(s) => Ok(s),
+                Expr::Const(s) => match s.as_str() {
+                    "0" | "1'b0" => Ok("1'b0"),
+                    "1" | "1'b1" => Ok("1'b1"),
+                    _ => bail!("unsupported scalar constant {s}"),
+                },
+                _ => bail!("expected scalar connection, got {expr:?}"),
+            }
+        }
         let mut gates = vec![];
-        for statement in file[start..].split(';') {
-            let raw = statement.trim().to_string();
-            if raw == "endmodule" || raw.is_empty() {
-                continue;
-            }
-            if let Some(a) = raw.strip_prefix("assign ") {
-                let (dst, src) = a.split_once('=').context("assign")?;
-                gates.push(Gate {
-                    inputs: vec![intern(src.trim())],
-                    outputs: vec![(intern(dst.trim()), 2)],
-                    raw,
-                    area: 0.,
-                    state: false,
-                });
-                continue;
-            }
-            let typ = raw.split_whitespace().next().unwrap();
-            let cell = cells
+        let mut previous_end = first.offset;
+        for statement in source.statements {
+            let leading = file[previous_end..statement.offset].trim().to_owned();
+            previous_end = statement.offset + statement.text.len();
+            let raw = statement
+                .text
+                .strip_suffix(';')
+                .context("missing semicolon")?
+                .trim_end()
+                .to_owned();
+            let (name, pins) = match statement.kind {
+                StatementKind::Assignment(index) => {
+                    let assign = &netlist.assignments[index];
+                    ensure!(
+                        matches!(assign.lhs, Expr::Net(_)),
+                        "assignment destination is not a net"
+                    );
+                    gates.push(Gate {
+                        leading,
+                        inputs: vec![intern(scalar(&assign.rhs)?)],
+                        outputs: vec![(intern(scalar(&assign.lhs)?), 2)],
+                        raw,
+                        area: 0.,
+                        state: false,
+                        pins: vec![],
+                    });
+                    continue;
+                }
+                StatementKind::Instance { name, pins } => (name, pins),
+            };
+            let instance = &netlist.instances[&name];
+            let typ = &instance.cell_type;
+            let cell = library
+                .cells
                 .get(typ)
                 .with_context(|| format!("unknown cell {typ}"))?;
+            ensure!(
+                instance.parameters.is_empty(),
+                "parameter override on standard cell {name}"
+            );
+            let bound_outputs = binding.state_outputs.get(typ);
+            ensure!(
+                cell.is_sequential == bound_outputs.is_some(),
+                "state classification disagrees for {typ}"
+            );
+            if let Some(bound) = bound_outputs {
+                ensure!(
+                    bound.len() == cell.sequential_output_pins.len()
+                        && cell
+                            .sequential_output_pins
+                            .iter()
+                            .all(|pin| bound.contains(pin)),
+                    "state output mismatch for {typ}"
+                );
+            }
+
             let mut inputs = vec![];
-            let mut outs = vec![];
-            let mut ipins = vec![];
-            for c in pins.captures_iter(&raw) {
-                let name = c.get(1).unwrap().as_str();
-                let wire = intern(&c[2]);
-                if let Some(expr) = cell.functions.get(name) {
-                    outs.push((wire, expr.as_str()))
+            let mut connected_inputs = vec![];
+            let mut outputs = vec![];
+            let mut pin_ranges = vec![];
+            for pin in &pins {
+                let p = &pin.name;
+                let expr = instance.connections[p].as_ref();
+                if cell.input_pins.contains(p) {
+                    let expr = expr.with_context(|| format!("unconnected input {name}.{p}"))?;
+                    inputs.push(intern(scalar(expr)?));
+                    connected_inputs.push(p.as_str());
+                    let offset = pin.offset - statement.offset;
+                    pin_ranges.push((p.clone(), offset..offset + pin.text.len()));
+                } else if cell.sequential_output_pins.contains(p)
+                    || cell.output_pins.iter().any(|out| out.name == *p)
+                {
+                    if let Some(expr) = expr {
+                        ensure!(
+                            matches!(expr, Expr::Net(_)),
+                            "output {name}.{p} is not a net"
+                        );
+                        outputs.push((intern(scalar(expr)?), p));
+                    }
                 } else {
-                    ipins.push(name);
-                    inputs.push(wire)
+                    bail!("unknown pin {name}.{p}");
                 }
             }
             ensure!(
-                !outs.is_empty()
-                    && inputs.len() <= 6
-                    && outs.len() + inputs.len() == raw.matches('.').count(),
-                "unparsed pins {raw}"
+                inputs.len() == cell.input_pins.len() && inputs.len() <= 6 && !outputs.is_empty(),
+                "missing or unsupported pins on {name}"
             );
-            let mut outputs = vec![];
-            for (wire, mut f) in outs {
-                let t = if cell.state {
-                    ready.insert(wire);
-                    0
-                } else {
-                    let t = truth(&mut f, &ipins)?;
-                    ensure!(f.trim().is_empty());
-                    t
-                };
-                outputs.push((wire, t))
-            }
-            ensure!(
-                cell.state == binding.state_outputs.contains_key(typ),
-                "state classification disagrees for {typ}"
-            );
-            if cell.state {
-                let pins = &binding.state_outputs[typ];
-                ensure!(
-                    pins.iter().all(|p| cell.functions.contains_key(p))
-                        && cell.functions.keys().all(|p| pins.contains(p)),
-                    "state output mismatch for {typ}"
-                );
-                roots.extend_from_slice(&inputs)
+            let outputs = outputs
+                .into_iter()
+                .map(|(wire, p)| {
+                    let truth = if cell.is_sequential {
+                        ready.insert(wire);
+                        0
+                    } else {
+                        cell.output_pins
+                            .iter()
+                            .find(|out| out.name == *p)
+                            .and_then(|out| out.function.binary_truth(&connected_inputs))
+                            .with_context(|| format!("unsupported function for {name}.{p}"))?
+                    };
+                    Ok((wire, truth))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if cell.is_sequential {
+                roots.extend_from_slice(&inputs);
             }
             gates.push(Gate {
+                leading,
                 raw,
-                area: cell.area,
+                area: cell
+                    .area
+                    .with_context(|| format!("missing area for {typ}"))?,
                 inputs,
                 outputs,
-                state: cell.state,
-            })
+                state: cell.is_sequential,
+                pins: pin_ranges,
+            });
         }
         let mut order = vec![];
         let mut todo: Vec<_> = (0..gates.len()).filter(|&i| !gates[i].state).collect();
@@ -440,22 +398,13 @@ impl Core {
                 }
             }
             if let Some((score, guard, tie)) = best {
-                let mut j = 0;
-                let replacement = pins
-                    .replace_all(&g.raw, |c: &regex::Captures| {
-                        if names[out] == c[2] {
-                            return c[0].to_owned();
-                        }
-                        let replace = tie >> j & 1 == 1;
-                        j += 1;
-                        if replace {
-                            format!(".{}(1'b1)", &c[1])
-                        } else {
-                            c[0].to_owned()
-                        }
-                    })
-                    .into_owned();
-                ensure!(j == width, "pin mismatch in absorption");
+                let mut replacement = g.raw.clone();
+                // Edit from right to left so preceding pin offsets are stable.
+                for (j, (name, span)) in g.pins.iter().enumerate().rev() {
+                    if tie >> j & 1 != 0 {
+                        replacement.replace_range(span.clone(), &format!(".{name}(1'b1)"));
+                    }
+                }
                 proposals.push((
                     score,
                     Absorption {
@@ -546,6 +495,7 @@ impl Core {
         let count = gates.iter().filter(|g| g.area > 0.).count();
         Ok(Self {
             header,
+            footer: file[previous_end..].trim().to_owned(),
             gates,
             names,
             instruction,
@@ -635,17 +585,26 @@ impl Core {
         let mut s = self.header.clone();
         s.push('\n');
         for (i, g) in self.gates.iter().enumerate() {
+            if !g.leading.is_empty() {
+                writeln!(s, "{}", g.leading).unwrap();
+            }
             if t.live[i]
                 && t.absorb
                 && let Some(alt) = self.absorption.iter().find(|a| a.gate == i)
             {
-                writeln!(s, "  /* absorbed: {}; */\n  {};", g.raw, alt.replacement).unwrap();
+                writeln!(
+                    s,
+                    "  /* absorbed: {}; */\n  {};",
+                    g.raw.replace("*/", "* /"),
+                    alt.replacement
+                )
+                .unwrap();
                 continue;
             }
             if t.live[i] {
                 writeln!(s, "  {};", g.raw).unwrap()
             } else {
-                writeln!(s, "  /* isaopt removed: {}; */", g.raw).unwrap();
+                writeln!(s, "  /* isaopt removed: {}; */", g.raw.replace("*/", "* /")).unwrap();
                 for &(n, _) in &g.outputs {
                     if let Some(v) = t.fixed[n] {
                         writeln!(s, "  assign {} = 1'b{};", self.names[n], v as u8).unwrap()
@@ -653,7 +612,7 @@ impl Core {
                 }
             }
         }
-        s.push_str("endmodule\n");
+        writeln!(s, "{}", self.footer).unwrap();
         s
     }
 }

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use isa_minimization::{
+use crate::{
     isa_optimization::ISACandidate,
     isa_specification::{ArchitecturalRegister, DecodedInstruction},
     program_rewrite::LabelAllocator,
@@ -74,11 +74,13 @@ impl ScratchReplacementProcessor {
         Some(self.wrap_predicated(cond, body, labels)?.trim().to_string())
     }
 
-    pub fn template_count(&self) -> usize {
+    #[cfg(test)]
+    fn template_count(&self) -> usize {
         self.catalog.templates.len()
     }
 
-    pub fn template_metadata(&self, relative_path: &str) -> Option<&BTreeMap<String, String>> {
+    #[cfg(test)]
+    fn template_metadata(&self, relative_path: &str) -> Option<&BTreeMap<String, String>> {
         self.catalog
             .templates
             .get(&normalize_template_key(relative_path))
@@ -1682,7 +1684,7 @@ fn normalize_template_key(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use isa_minimization::isa_specification::{DecodedField, InstructionForm};
+    use crate::isa_specification::{DecodedField, InstructionForm};
 
     #[test]
     fn allocator_reuses_registers_for_non_overlapping_template_scopes() {
@@ -1869,7 +1871,7 @@ mod tests {
                 .map(|(name, value, width)| DecodedField {
                     name: Some((*name).to_string()),
                     value: bit_pattern(*value, *width),
-                    merge_mode: isa_minimization::isa_specification::MergeMode::Uses,
+                    merge_mode: crate::isa_specification::MergeMode::Uses,
                     is_immediate: false,
                     is_register_read: false,
                     is_register_write: false,
@@ -1883,17 +1885,17 @@ mod tests {
         }
     }
 
-    fn bit_pattern(value: u128, width: usize) -> isa_minimization::bit::BitPattern {
+    fn bit_pattern(value: u128, width: usize) -> crate::bit::BitPattern {
         let bits = (0..width)
             .rev()
             .map(|idx| {
                 if ((value >> idx) & 1) == 0 {
-                    isa_minimization::bit::Bit::Low
+                    crate::bit::Bit::Low
                 } else {
-                    isa_minimization::bit::Bit::High
+                    crate::bit::Bit::High
                 }
             })
             .collect();
-        isa_minimization::bit::BitPattern::new(bits)
+        crate::bit::BitPattern::new(bits)
     }
 }

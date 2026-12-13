@@ -92,6 +92,35 @@ pub enum Expr {
     },
 }
 
+/// Source references for transformations that must preserve spelling and
+/// statement order. Simulation uses the same connectivity without these spans.
+pub struct NetlistSource<'a> {
+    pub netlist: ModuleNetlist,
+    pub module_name_offset: usize,
+    pub statements: Vec<StatementSource<'a>>,
+}
+
+pub struct StatementSource<'a> {
+    pub text: &'a str,
+    pub offset: usize,
+    pub kind: StatementKind<'a>,
+}
+
+pub enum StatementKind<'a> {
+    Assignment(usize),
+    Instance {
+        name: String,
+        // The spelling and position of named connections in the statement.
+        pins: Vec<PinSource<'a>>,
+    },
+}
+
+pub struct PinSource<'a> {
+    pub name: String,
+    pub text: &'a str,
+    pub offset: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Range {
     msb: usize,
@@ -99,6 +128,10 @@ struct Range {
 }
 
 pub fn parse_netlist(src: &str) -> Result<ModuleNetlist, NetlistError> {
+    Ok(parse_netlist_source(src)?.netlist)
+}
+
+pub fn parse_netlist_source(src: &str) -> Result<NetlistSource<'_>, NetlistError> {
     let file = MinNetlistParser::parse(Rule::file, src)
         .map_err(|e| NetlistError::Parse(e.to_string()))?
         .next()
@@ -116,7 +149,7 @@ pub fn parse_netlist(src: &str) -> Result<ModuleNetlist, NetlistError> {
     visit_module_declaration(modules.into_iter().next().unwrap())
 }
 
-fn visit_module_declaration(pair: Pair<Rule>) -> Result<ModuleNetlist, NetlistError> {
+fn visit_module_declaration(pair: Pair<'_, Rule>) -> Result<NetlistSource<'_>, NetlistError> {
     debug_assert_eq!(pair.as_rule(), Rule::module_decl);
 
     let mut inner = pair.into_inner();
@@ -124,25 +157,27 @@ fn visit_module_declaration(pair: Pair<Rule>) -> Result<ModuleNetlist, NetlistEr
     let name = inner
         .find(|p| p.as_rule() == Rule::ident)
         .ok_or(NetlistError::Internal("module missing name"))?
-        .as_str()
-        .to_string();
-
-    let mut module = ModuleNetlist {
-        name,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        wires: Vec::new(),
-        instances: HashMap::new(),
-        assignments: Vec::new(),
+        .as_span();
+    let mut parsed = NetlistSource {
+        netlist: ModuleNetlist {
+            name: name.as_str().to_string(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            wires: Vec::new(),
+            instances: HashMap::new(),
+            assignments: Vec::new(),
+        },
+        module_name_offset: name.start(),
+        statements: Vec::new(),
     };
 
     for item in inner {
         match item.as_rule() {
             Rule::port_header => {
-                visit_port_header(item, &mut module)?;
+                visit_port_header(item, &mut parsed.netlist)?;
             }
             Rule::module_item => {
-                visit_module_item(item, &mut module)?;
+                visit_module_item(item, &mut parsed)?;
             }
             Rule::attribute | Rule::directive => {
                 // Ignore attributes and directives.
@@ -151,7 +186,7 @@ fn visit_module_declaration(pair: Pair<Rule>) -> Result<ModuleNetlist, NetlistEr
         }
     }
 
-    Ok(module)
+    Ok(parsed)
 }
 
 fn visit_port_header(pair: Pair<Rule>, module: &mut ModuleNetlist) -> Result<(), NetlistError> {
@@ -214,26 +249,44 @@ fn visit_inline_port_decl(
     Ok(())
 }
 
-fn visit_module_item(pair: Pair<Rule>, module: &mut ModuleNetlist) -> Result<(), NetlistError> {
+fn visit_module_item<'a>(
+    pair: Pair<'a, Rule>,
+    parsed: &mut NetlistSource<'a>,
+) -> Result<(), NetlistError> {
     debug_assert_eq!(pair.as_rule(), Rule::module_item);
 
     for child in pair.into_inner() {
-        match child.as_rule() {
+        let span = child.as_span();
+        let kind = match child.as_rule() {
             Rule::declaration => {
-                visit_declaration(child, module)?;
+                visit_declaration(child, &mut parsed.netlist)?;
+                continue;
             }
             Rule::assign_stmt => {
-                module.assignments.push(visit_assign(child)?);
+                let index = parsed.netlist.assignments.len();
+                parsed.netlist.assignments.push(visit_assign(child)?);
+                StatementKind::Assignment(index)
             }
             Rule::instance => {
-                let instance = visit_instance(child)?;
-                module.instances.insert(instance.name.clone(), instance);
+                let (instance, pins) = visit_instance(child)?;
+                let name = instance.name.clone();
+                if parsed
+                    .netlist
+                    .instances
+                    .insert(name.clone(), instance)
+                    .is_some()
+                {
+                    return Err(NetlistError::Parse(format!("duplicate instance {name}")));
+                }
+                StatementKind::Instance { name, pins }
             }
-            Rule::attribute | Rule::directive => {
-                // Ignore.
-            }
-            _ => {}
-        }
+            _ => continue,
+        };
+        parsed.statements.push(StatementSource {
+            text: span.as_str(),
+            offset: span.start(),
+            kind,
+        });
     }
 
     Ok(())
@@ -400,7 +453,7 @@ fn visit_assign(pair: Pair<Rule>) -> Result<Assign, NetlistError> {
     })
 }
 
-fn visit_instance(pair: Pair<Rule>) -> Result<Instance, NetlistError> {
+fn visit_instance(pair: Pair<'_, Rule>) -> Result<(Instance, Vec<PinSource<'_>>), NetlistError> {
     debug_assert_eq!(pair.as_rule(), Rule::instance);
 
     let mut children = pair.into_inner();
@@ -434,19 +487,23 @@ fn visit_instance(pair: Pair<Rule>) -> Result<Instance, NetlistError> {
     let name = name_pair.as_str().to_string();
 
     let mut connections = HashMap::new();
+    let mut pins = Vec::new();
 
     for child in children {
         if child.as_rule() == Rule::connection_list {
-            connections = visit_connection_list(child)?;
+            visit_connection_list(child, &mut connections, &mut pins)?;
         }
     }
 
-    Ok(Instance {
-        cell_type,
-        name,
-        connections,
-        parameters,
-    })
+    Ok((
+        Instance {
+            cell_type,
+            name,
+            connections,
+            parameters,
+        },
+        pins,
+    ))
 }
 
 fn visit_param_override(pair: Pair<Rule>) -> Result<HashMap<String, Option<Expr>>, NetlistError> {
@@ -475,10 +532,12 @@ fn visit_param_override(pair: Pair<Rule>) -> Result<HashMap<String, Option<Expr>
     Ok(params)
 }
 
-fn visit_connection_list(pair: Pair<Rule>) -> Result<HashMap<String, Option<Expr>>, NetlistError> {
+fn visit_connection_list<'a>(
+    pair: Pair<'a, Rule>,
+    connections: &mut HashMap<String, Option<Expr>>,
+    pins: &mut Vec<PinSource<'a>>,
+) -> Result<(), NetlistError> {
     debug_assert_eq!(pair.as_rule(), Rule::connection_list);
-
-    let mut conns = HashMap::new();
 
     for conn in pair.into_inner() {
         if conn.as_rule() != Rule::connection {
@@ -492,8 +551,16 @@ fn visit_connection_list(pair: Pair<Rule>) -> Result<HashMap<String, Option<Expr
 
         match inner.as_rule() {
             Rule::named_connection => {
-                let (port, expr) = visit_named_connection(inner)?;
-                conns.insert(port, expr);
+                let span = inner.as_span();
+                let (name, expr) = visit_named_connection(inner)?;
+                if connections.insert(name.clone(), expr).is_some() {
+                    return Err(NetlistError::Parse(format!("duplicate pin {name}")));
+                }
+                pins.push(PinSource {
+                    name,
+                    text: span.as_str(),
+                    offset: span.start(),
+                });
             }
             Rule::positional_connection => {
                 return Err(NetlistError::UnsupportedPositionalConnection {
@@ -504,7 +571,7 @@ fn visit_connection_list(pair: Pair<Rule>) -> Result<HashMap<String, Option<Expr
         }
     }
 
-    Ok(conns)
+    Ok(())
 }
 
 fn visit_named_connection(pair: Pair<Rule>) -> Result<(String, Option<Expr>), NetlistError> {

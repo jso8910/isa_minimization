@@ -5,12 +5,13 @@ Only 32-bit ARM state on the supplied ARM7TDMI-style core has an end-to-end back
 | Files | What a port must supply |
 |---|---|
 | `isa/arm.json`, `src/bin/tailor/isa.rs` | Form masks, shared slices, reserved encodings, backend ID, search rules and synthesis anchor. |
-| `examples/arm32/isa.rs`, `src/arm32/stoke_arm.rs` | TAILOR's register identifiers, decoder, symbolic effects, concrete probes, vocabulary, legal operands and live outputs. |
+| `src/arm32/definitions.rs`, `src/arm32/stoke_arm.rs` | TAILOR's register identifiers, decoder, symbolic effects, concrete probes, vocabulary, legal operands and live outputs. |
 | `src/arm32/{arm,flow,lower}.rs` | Execution, PC and flag behavior, control flow, liveness, ABI, scratch convention and constructive fallback. |
 | `src/arm32/program.rs`, `runtime/{start.S,link.ld,board.c}` | Compiler, ABI, ELF mapping symbols, relocation strategy, memory map, syscalls and I/O. |
 | `src/bin/tailor/{rewrite,superopt,database}.rs` | Single-word identities, pair proofs, branch layout, costs and ARM-specific legality probes. Use a new database for each port. |
-| `examples/arm32_rewrite.rs`, `examples/arm32/` | Optional assembly frontend, register templates, toolchain, source mapping, spill and scratch support. |
-| `src/bin/tailor/{hardware,probe,proof,rtl}.rs`, `runtime/{model.sh,cycle_tb.v}` | Netlist and Liberty dialects, state pins, ports, external register file and memory interface, timing, top module and mapping calibration. |
+| `src/arm32/{assembly,scratch_replacements}.rs`, `examples/arm32/` | Optional assembly frontend, register templates, toolchain, source mapping, spill and scratch support. |
+| `src/bin/tailor/{hardware,probe,proof,rtl}.rs`, `runtime/{model.sh,cycle_tb.v}` | Hardware bindings, state pins, ports, external register file and memory interface, timing, top module and mapping calibration. |
+| `src/{parser,stdcell_library}.rs` | Shared Verilog connectivity, source spans and Liberty cell models. |
 | `src/bin/tailor/{main,search}.rs`, tests and policies | Bind the new backend, define measured objectives and change the application and hardware fixtures. |
 
 The stochastic walk in `src/stoke.rs` is independent of ARM effects. The BDD, field compiler and policy interface currently assume 32-bit words. A new word width requires changing those too. No second ISA has been validated.

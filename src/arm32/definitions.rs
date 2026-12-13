@@ -1,10 +1,8 @@
-// Contains arm32 specification
-// Simply an example of what you can do with isa_specification
+//! ARM-state instruction effects and encoding forms shared by the two frontends.
+//! Unaligned memory accesses are outside the effect model.
 
-// NOTE: for semantics, unaligned memory reads/writes don't work
-
-use isa_minimization::bit::Bit;
-use isa_minimization::instruction_semantics::{
+use crate::bit::Bit;
+use crate::instruction_semantics::{
     Effect, Expr, Register, ValueName, add, add_carry_out, add_overflow, and_expr,
     arithmetic_shift_right, bool_const, concat, constant, count_ones, derived_value, equal,
     extract, field_is, fixed_register, immediate_field, logical_shift_right, mul as mul_expr,
@@ -12,9 +10,10 @@ use isa_minimization::instruction_semantics::{
     register_field, rotate_right, select, shift_left, sign_extend, sub, sub_carry_out,
     sub_overflow, unsigned_less_than, xor_expr, zero_extend,
 };
-use isa_minimization::isa_specification::{
-    ArchitecturalRegister, BranchOffset, DerivedValue, Instruction, InstructionField,
-    InstructionForm, Predicate, and, bit_eq, c, field_eq, field_in,
+use crate::isa_specification::{
+    ArchitecturalRegister, BranchOffset, DecodedInstruction, DerivedValue, ISA, Instruction,
+    InstructionField, InstructionForm, Predicate, StackDirection, StackPointer, and, bit_eq, c,
+    field_eq, field_in,
 };
 pub const REG_N: Register = Register(16);
 pub const REG_Z: Register = Register(17);
@@ -2257,4 +2256,30 @@ pub fn flags() -> Vec<ArchitecturalRegister> {
 
 pub fn registers() -> Vec<ArchitecturalRegister> {
     gprs().into_iter().chain(flags()).collect()
+}
+
+/// Architectural registers and ABI used by the default ARM-state frontend.
+/// Tests with a synthetic stack can adjust this context explicitly.
+pub fn isa() -> ISA {
+    ISA {
+        registers: registers(),
+        instructions: instructions(),
+        sp: StackPointer {
+            register: gpr(13),
+            stack_size: 32,
+            direction: StackDirection::Downwards,
+        },
+        pc: gpr(15),
+    }
+}
+
+pub fn decode_word(isa: &ISA, word: u32) -> Option<DecodedInstruction> {
+    let bits: [Bit; 32] = std::array::from_fn(|i| {
+        if word & (1 << (31 - i)) != 0 {
+            Bit::High
+        } else {
+            Bit::Low
+        }
+    });
+    isa.decode(&bits)
 }

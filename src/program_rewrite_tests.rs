@@ -5,9 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[allow(dead_code)]
-#[path = "../examples/arm32/isa.rs"]
-mod arm32;
+use crate::arm32::definitions as arm32;
 
 fn gpr(identifier: u8) -> ArchitecturalRegister {
     ArchitecturalRegister {
@@ -1355,9 +1353,7 @@ fn completed_search_supplies_a_template_to_an_already_running_jobs_next_retry() 
 
 #[test]
 fn real_stoke_result_is_learned_and_reused_without_another_search() {
-    #[allow(dead_code, unused_variables)]
-    #[path = "../examples/arm32/rewrite_util.rs"]
-    mod arm_util;
+    use crate::arm32::assembly as arm_util;
     let fixture = split_fixture();
     let mut util =
         arm_util::Arm32Rewrite::new(fixture.util.root.join("newlib"), &fixture.util.root);

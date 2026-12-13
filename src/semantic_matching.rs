@@ -30,6 +30,7 @@ use z3::{
 
 use crate::{
     constants::*,
+    decoded_program::Program,
     instruction_semantics::{
         Effect, Expr, OperandRef, RegisterRef, add, concat, constant, extract, or_expr,
         read_memory, read_register, select,
@@ -37,7 +38,6 @@ use crate::{
     isa_specification::{
         ArchitecturalRegister, DecodedInstruction, ISA, StackDirection, StackPointer,
     },
-    superoptimization::Program,
 };
 
 pub type InstructionIdx = u32;

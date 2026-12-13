@@ -1,6 +1,4 @@
-#[allow(dead_code, unused_imports)]
-#[path = "../examples/arm32/isa.rs"]
-mod arm32;
+use isa_minimization::arm32::definitions as arm32;
 
 use isa_minimization::{
     isa_specification::{

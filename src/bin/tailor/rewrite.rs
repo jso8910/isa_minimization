@@ -116,6 +116,36 @@ pub fn single(b: &Bdd, l: Id, w: u32) -> Option<u32> {
     }
     None
 }
+/// The same priority order drives search costs, STOKE scheduling and emission.
+pub enum Replacement<'a> {
+    Keep,
+    Single(u32),
+    Learned(&'a Recipe),
+    Pair([u32; 2]),
+    Lower,
+}
+
+pub fn choose<'a>(
+    w: u32,
+    live: u32,
+    b: &Bdd,
+    legal: Id,
+    book: &'a Book,
+    pair: impl FnOnce() -> Option<[u32; 2]>,
+) -> Replacement<'a> {
+    if b.test(legal, w) {
+        Replacement::Keep
+    } else if let Some(word) = single(b, legal, w) {
+        Replacement::Single(word)
+    } else if let Some(recipe) = book.get(w, live, b, legal) {
+        Replacement::Learned(recipe)
+    } else if let Some(pair) = pair() {
+        Replacement::Pair(pair)
+    } else {
+        Replacement::Lower
+    }
+}
+
 fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Plan> {
     let mut plan = Plan {
         patches: vec![],
@@ -127,15 +157,20 @@ fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Pla
     let live = crate::flow::liveness(&p.code);
     for (index, &(pc, w)) in p.code.iter().enumerate() {
         let at = EXTRA + plan.extra.len() as u32 * 4;
-        if !virt {
-            if b.test(l, w) {
+        let replacement = if virt {
+            Replacement::Lower
+        } else {
+            choose(w, live[index], b, l, book, || {
+                superopt::select(&superopt::enumerate(w), b, l)
+            })
+        };
+        match replacement {
+            Replacement::Keep => continue,
+            Replacement::Single(word) => {
+                plan.patches.push((pc, word));
                 continue;
             }
-            if let Some(x) = single(b, l, w) {
-                plan.patches.push((pc, x));
-                continue;
-            }
-            if let Some(r) = book.get(w, live[index], b, l) {
+            Replacement::Learned(r) => {
                 let mut chosen = r.clone();
                 chosen.live = live[index];
                 plan.learned.push(chosen);
@@ -149,13 +184,16 @@ fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Pla
                 }
                 continue;
             }
+            Replacement::Pair(_) | Replacement::Lower => (),
+        }
+
+        // Preserve the predicate on the entry branch. The body may use AL.
+        if !virt {
             ensure!(pc != TEXT || w == 0xe3a0d401, "unexpected startup");
-            // Predication stays on the original word. Failed conditions never enter
-            // the snippet, so all generated arithmetic can use the AL condition.
         }
         let jump = branch(if virt { 14 } else { w >> 28 }, pc, at);
         ensure!(b.test(l, jump), "entry branch forbidden");
-        if !virt && let Some(pair) = superopt::select(&superopt::enumerate(w), b, l) {
+        if let Replacement::Pair(pair) = replacement {
             plan.patches.push((pc, jump));
             plan.pairs.push((index, plan.extra.len()));
             plan.extra.extend(pair);
@@ -175,7 +213,22 @@ pub fn rewrite(p: &Program, b: &Bdd, l: Id, book: &Book) -> Result<Plan> {
 }
 // Reuse one expansion per distinct instruction word and cost it at its
 // measured frequency. Predicated instructions count on both taken paths.
-pub type Group = (u32, u32, Frequency, usize, Vec<Pair>);
+pub struct Group {
+    pub word: u32,
+    pub live: u32,
+    pub frequency: Frequency,
+    sites: usize,
+    pairs: Vec<Pair>,
+}
+
+impl Group {
+    pub fn replacement<'a>(&self, b: &Bdd, legal: Id, book: &'a Book) -> Replacement<'a> {
+        choose(self.word, self.live, b, legal, book, || {
+            superopt::select(&self.pairs, b, legal)
+        })
+    }
+}
+
 pub fn expansion(w: u32, live: u32, b: &Bdd, l: Id) -> Option<usize> {
     Emit::new(b, l, TEXT + 4, EXTRA, false)
         .with_live(live)
@@ -186,38 +239,36 @@ pub fn expansion(w: u32, live: u32, b: &Bdd, l: Id) -> Option<usize> {
 pub fn estimate(profile: &[Group], b: &Bdd, l: Id, book: &Book) -> (u64, usize) {
     let mut cycles = 0;
     let mut size = 0;
-    for &(w, live, count, n, ref pairs) in profile {
-        let extra = if b.test(l, w) || single(b, l, w).is_some() {
-            0
-        } else if let Some(r) = book.get(w, live, b, l) {
-            let fetched = r.cost();
-            cycles += count.fetched + count.taken * (fetched - 1);
-            size += n * fetched as usize;
-            continue;
-        } else if superopt::select(pairs, b, l).is_some() {
-            3
-        } else {
-            match Emit::new(b, l, TEXT + 4, EXTRA, false)
-                .with_live(live)
-                .lower(w)
-            {
-                Ok(words) => words.len(),
-                // One unlowerable native instruction forces the whole image
-                // through the register bank, even when that instruction is cold.
-                Err(_) => {
-                    return profile
-                        .iter()
-                        .fold((0, 0), |(cycles, size), &(_, _, freq, n, _)| {
-                            (cycles + 22 * freq.fetched + freq.loop_extra, size + 26 * n)
-                        });
-                }
+    for group in profile {
+        let count = group.frequency;
+        let extra = match group.replacement(b, l, book) {
+            Replacement::Keep | Replacement::Single(_) => 0,
+            Replacement::Learned(r) => {
+                let fetched = r.cost();
+                cycles += count.fetched + count.taken * (fetched - 1);
+                size += group.sites * fetched as usize;
+                continue;
             }
+            Replacement::Pair(_) => 3,
+            Replacement::Lower => match expansion(group.word, group.live, b, l) {
+                Some(words) => words,
+                // Treat a native lowering failure as whole-image virtualization,
+                // even when the instruction is cold.
+                None => {
+                    return profile.iter().fold((0, 0), |(cycles, size), g| {
+                        (
+                            cycles + 22 * g.frequency.fetched + g.frequency.loop_extra,
+                            size + 26 * g.sites,
+                        )
+                    });
+                }
+            },
         };
         cycles += count.fetched;
         if extra != 0 {
             cycles += count.taken * extra as u64 + count.loop_extra
         }
-        size += n * (1 + extra)
+        size += group.sites * (1 + extra)
     }
     (cycles, size)
 }
@@ -225,14 +276,18 @@ pub fn profile(p: &Program, run: &Run) -> Vec<Group> {
     let mut map = std::collections::BTreeMap::new();
     let live = crate::flow::liveness(&p.code);
     for (&(pc, w), live) in p.code.iter().zip(live) {
-        let x = map
-            .entry((w, live))
-            .or_insert_with(|| (w, live, Frequency::default(), 0, superopt::enumerate(w)));
+        let group = map.entry((w, live)).or_insert_with(|| Group {
+            word: w,
+            live,
+            frequency: Frequency::default(),
+            sites: 0,
+            pairs: superopt::enumerate(w),
+        });
         let c = run.counts[(pc - TEXT) as usize / 4];
-        x.2.fetched += c.fetched;
-        x.2.taken += c.taken;
-        x.2.loop_extra += c.loop_extra;
-        x.3 += 1
+        group.frequency.fetched += c.fetched;
+        group.frequency.taken += c.taken;
+        group.frequency.loop_extra += c.loop_extra;
+        group.sites += 1
     }
     map.into_values().collect()
 }

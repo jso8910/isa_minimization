@@ -2,11 +2,13 @@
 
 The new default command combines the Rust ISA and Z3 machinery with isaopt's linked-image translator, genetic search and netlist analysis. The modified GreenThumb dependency, subprocesses, generator and fork-specific tests were retired. No external optimizer or imported recipe database is required.
 
+The ARM declarations in `src/arm32/definitions.rs` supply one decoder and effect model to both frontends and STOKE. The assembly frontend lives in `src/arm32/assembly.rs`. The executables and examples build the shared library. The verifier consumes the shared decoded program type through `src/decoded_program.rs`. The original experimental optimizer re-exports the shared program type for existing callers.
+
 ## Two rewriting paths
 
 **Default workflow.** Compile with ARM GCC and installed newlib. Scan ELF mapping symbols, including library and cold code. The default flow uses the December 2026 Genus netlist with predicated NZCV writes fixed in hardware. The original ELF keeps the compiler's predicated flag writes.
 
-The interpreter records fetches, predicate passes and loop costs. Backward liveness conservatively requires all state at unknown successors. Group sites by word and live mask. Keep legal instructions, try equivalent single words, proved cached bodies, bounded immediate pairs, then deterministic lowering. Redirect longer replacements out of line, preserving code addresses. Charge a fetch for the entry and charge the body and return on predicate passes. A failed native lowering triggers whole-image register virtualization. Estimates include a heuristic penalty for this case.
+The interpreter records fetches, predicate passes and loop costs. The ELF emitter, estimator and search scheduler use the same replacement selector. Backward liveness conservatively requires all state at unknown successors. Group sites by word and live mask. Keep legal instructions, try equivalent single words, proved cached bodies, bounded immediate pairs, then deterministic lowering. Redirect longer replacements out of line, preserving code addresses. Charge a fetch for the entry and charge the body and return on predicate passes. A failed native lowering triggers whole-image register virtualization. Estimates include a heuristic penalty for this case.
 
 **Assembly example.** The original Clang/newlib source editing, assembly labels, spill retries, splitting and relinking remain available through `cargo run --example arm32_rewrite -- program.c --candidate candidate.json --workdir /tmp/arm-work`. Initialize the newlib submodule for this path. It uses TAILOR's candidate format, register templates and scratch rules. STOKE tries short windows and rechecks assembled text with Z3. Unsupported windows can still fail. This example bypasses GA admission and has its own template cache. The default workflow uses a separate exact-word cache and the general fallback.
 
@@ -23,6 +25,8 @@ Every fourth generation, consider product and area leaders and designs near the 
 ## Hardware and checks
 
 TAILOR fields compile as OR over forms, AND over fields and OR over allowed patterns. Both formats intersect the ARM base and must contain the complete fallback basis. One BDD governs translation, monitoring and hardware.
+
+The original simulator, symbolic optimizer and SAT miter use the same Verilog parser. Source spans keep edits in source order. Both optimizers use the same Liberty cell and truth-table reader. The original optimizer and BDD optimizer still use different pruning algorithms.
 
 Forward symbolic simulation bounds where each net may be zero or one. Backward sensitivity tracks observable values. Unknowns retain logic. Truth-table partitioning and shared OR trees detect implications such as B implying A in NAND(A, B). Only tie A high if every unmatched term is impossible. One group of compatible guards is precomputed for speed. Backward reachability counts shared cells once. Two matched ABC maps calibrate the estimate using retained full adders.
 

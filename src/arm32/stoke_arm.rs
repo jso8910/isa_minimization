@@ -1,12 +1,15 @@
 //! ARM bindings for the portable STOKE walk. This first vocabulary excludes
 //! conditionals, flag setters, memory and PC/SP. The ELF translator handles those.
-use super::{arm, definitions, lower::dp};
-use isa_minimization::{
-    bit::BitPattern,
-    isa_specification::{ISA, StackDirection, StackPointer},
+use super::{
+    arm,
+    definitions::{decode_word, isa},
+    lower::dp,
+};
+use crate::{
+    decoded_program::Program,
+    isa_specification::ISA,
     semantic_matching::{BddEquality, Z3EquivalenceManager},
     stoke::{self, Problem, Verdict},
-    superoptimization::Program,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
@@ -14,18 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn isa() -> ISA {
-    ISA {
-        registers: definitions::registers(),
-        instructions: definitions::instructions(),
-        sp: StackPointer {
-            register: definitions::gpr(13),
-            stack_size: 32,
-            direction: StackDirection::Downwards,
-        },
-        pc: definitions::gpr(15),
-    }
-}
 thread_local! { static ISA_DEF:ISA=isa(); }
 
 /// Input and output register masks for the supported, flag-independent subset.
@@ -72,11 +63,7 @@ fn decode(words: &[u32], target: &ISA) -> Option<Program> {
         .iter()
         .map(|&w| {
             effects(w)?;
-            let bits = BitPattern::parse(&format!("{w:032b}"));
-            target
-                .instructions
-                .iter()
-                .find_map(|i| i.find_match(&bits.bits))
+            decode_word(target, w)
         })
         .collect::<Option<Vec<_>>>()?;
     Some(Program::from_instructions(instructions, words.len()))

@@ -6,19 +6,15 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-#[allow(dead_code)]
-#[path = "scratch_replacements.rs"]
-pub mod scratch_replacements;
-
-use self::scratch_replacements::ScratchReplacementProcessor;
-use colored::*;
-use glob::{MatchOptions, glob_with};
-use isa_minimization::{
+use super::{definitions::decode_word, scratch_replacements::ScratchReplacementProcessor};
+use crate::{
     bit::Bit,
     isa_specification::{ArchitecturalRegister, DecodedInstruction, ISA, StackDirection},
     program_analysis::BasicBlock,
     program_rewrite::{LabelAllocator, ProgramRewriteUtil, ScratchSpillPlan},
 };
+use colored::*;
+use glob::{MatchOptions, glob_with};
 use regex::Regex;
 
 #[derive(Clone)]
@@ -320,9 +316,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
 
     fn write_live_out_info(
         &self,
-        live_out_regs: &std::collections::HashSet<
-            isa_minimization::isa_specification::ArchitecturalRegister,
-        >,
+        live_out_regs: &std::collections::HashSet<crate::isa_specification::ArchitecturalRegister>,
         info_file: &PathBuf,
     ) {
         let mut registers = live_out_regs
@@ -366,8 +360,8 @@ impl ProgramRewriteUtil for Arm32Rewrite {
 
     fn scratch_replacement(
         &mut self,
-        instruction: &isa_minimization::isa_specification::DecodedInstruction,
-        candidate: &isa_minimization::isa_optimization::ISACandidate,
+        instruction: &crate::isa_specification::DecodedInstruction,
+        candidate: &crate::isa_optimization::ISACandidate,
         scratchable_regs: &HashSet<ArchitecturalRegister>,
     ) -> Option<String> {
         self.scratch_processor.replacement(
@@ -380,7 +374,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
 
     fn replace_assembly(
         &self,
-        basic_block: &isa_minimization::program_analysis::BasicBlock,
+        basic_block: &crate::program_analysis::BasicBlock,
         rewrite: String,
         _assembly_path: &PathBuf,
     ) {
@@ -545,10 +539,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             .expect("linked ARM32 image size overflow")
     }
 
-    fn adjust_analysis(
-        &self,
-        analysis: &mut isa_minimization::program_analysis::ProgramAnalysis<'_>,
-    ) {
+    fn adjust_analysis(&self, analysis: &mut crate::program_analysis::ProgramAnalysis<'_>) {
         for block in &mut analysis.program {
             let Some(last) = block.instructions.last() else {
                 continue;
@@ -592,11 +583,11 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         input: &PathBuf,
         info: &PathBuf,
         isa: &ISA,
-        candidate: &isa_minimization::isa_optimization::ISACandidate,
+        candidate: &crate::isa_optimization::ISACandidate,
         output: &PathBuf,
         seconds: u32,
     ) -> Result<Option<String>, String> {
-        use isa_minimization::{arm32::stoke_arm, bdd::Bdd, field_policy};
+        use crate::{arm32::stoke_arm, bdd::Bdd, field_policy};
         use std::time::{Duration, Instant};
         let src =
             self.decode_rewrite(&fs::read_to_string(input).map_err(|e| e.to_string())?, isa)?;
@@ -678,9 +669,9 @@ impl ProgramRewriteUtil for Arm32Rewrite {
         dir: &PathBuf,
         _stack_scratch: bool,
     ) -> Result<bool, String> {
-        use isa_minimization::{
+        use crate::{
+            decoded_program::Program,
             semantic_matching::{BddEquality, Z3EquivalenceManager},
-            superoptimization::Program,
         };
         let decode = |text: &str| -> Result<Program, String> {
             let ins = self.decode_rewrite(text, isa)?;
@@ -774,7 +765,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             .copied()
             .collect::<Vec<_>>();
         borrowable.sort_unstable_by_key(|register| std::cmp::Reverse(register.identifier));
-        let first_count = (isa_minimization::constants::REWRITE_MIN_SCRATCH_REGS as usize)
+        let first_count = (crate::constants::REWRITE_MIN_SCRATCH_REGS as usize)
             .saturating_sub(free_count)
             .max(1);
         (first_count..=borrowable.len())
@@ -830,19 +821,7 @@ impl ProgramRewriteUtil for Arm32Rewrite {
             .chunks_exact(4)
             .map(|bytes| {
                 let word = u32::from_le_bytes(bytes.try_into().expect("four-byte instruction"));
-                let bits = (0..32)
-                    .rev()
-                    .map(|index| {
-                        if word & (1 << index) == 0 {
-                            Bit::Low
-                        } else {
-                            Bit::High
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                isa.instructions
-                    .iter()
-                    .find_map(|instruction| instruction.find_match(&bits))
+                decode_word(isa, word)
                     .map(|mut instruction| {
                         preserve_pc_dependent_instruction(&mut instruction);
                         instruction
@@ -905,23 +884,9 @@ impl ProgramRewriteUtil for Arm32Rewrite {
                 panic!("unmapped linked instruction at {address:#x}: {line}");
             };
             let word = u32::from_str_radix(&captures[2], 16).unwrap();
-            let bits: Vec<Bit> = (0..32)
-                .rev()
-                .map(|index| {
-                    if word & (1 << index) != 0 {
-                        Bit::High
-                    } else {
-                        Bit::Low
-                    }
-                })
-                .collect();
-            let mut decoded = isa
-                .instructions
-                .iter()
-                .find_map(|instruction| instruction.find_match(&bits))
-                .unwrap_or_else(|| {
-                    panic!("cannot decode linked instruction at {address:#x}: {line}")
-                });
+            let mut decoded = decode_word(isa, word).unwrap_or_else(|| {
+                panic!("cannot decode linked instruction at {address:#x}: {line}")
+            });
             decoded.mem_addr = address;
             decoded.assembly_line = id;
             preserve_pc_dependent_instruction(&mut decoded);
@@ -947,7 +912,8 @@ impl ProgramRewriteUtil for Arm32Rewrite {
 /// is an ordinary GPR. In particular, `mov{cond} lr, pc; bx{cond} Rm` must
 /// remain adjacent: inserting a spill epilogue between them breaks the return
 /// address. Isolating the PC read lets the preceding block spill independently.
-pub(crate) fn preserve_pc_dependent_instruction(instruction: &mut DecodedInstruction) {
+#[doc(hidden)]
+pub fn preserve_pc_dependent_instruction(instruction: &mut DecodedInstruction) {
     if instruction
         .fields
         .iter()
@@ -981,7 +947,8 @@ fn library_assembly_has_source_markers(build_dir: &Path) -> bool {
         })
 }
 
-pub(crate) fn restore_or_snapshot_library_assembly(
+#[doc(hidden)]
+pub fn restore_or_snapshot_library_assembly(
     build_dir: &Path,
     baseline_dir: &Path,
     files: &[PathBuf],

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, error::Error, fs};
+use std::{collections::HashMap, error::Error, fs, path::Path};
 
 use liberty_db::{DefaultCtx, Library, pin::Direction};
 
@@ -10,7 +10,7 @@ pub struct StandardCellLibrary {
 }
 
 impl StandardCellLibrary {
-    pub fn new(filename: &str) -> Result<Self, Box<dyn Error>> {
+    pub fn new(filename: impl AsRef<Path>) -> Result<Self, Box<dyn Error>> {
         let lib_text = fs::read_to_string(filename)?;
         let library = Library::<DefaultCtx>::parse_lib(&lib_text, None)?;
         let mut cells = HashMap::new();
@@ -48,10 +48,9 @@ impl StandardCellLibrary {
             }
 
             let pins = inputs.into_iter().chain(outs).collect();
-            cells.insert(
-                cell.name.clone(),
-                StandardCell::new(cell.name.clone(), pins, is_sequential),
-            );
+            let mut model = StandardCell::new(cell.name.clone(), pins, is_sequential);
+            model.area = cell.area;
+            cells.insert(cell.name.clone(), model);
         }
         Ok(Self { cells })
     }
@@ -61,6 +60,7 @@ impl StandardCellLibrary {
 pub struct StandardCell {
     pub name: String,
     pub pins: Vec<Pin>,
+    pub area: Option<f64>,
 
     // New cached views
     pub input_pins: Vec<String>,
@@ -109,6 +109,7 @@ impl StandardCell {
         Self {
             name,
             pins,
+            area: None,
             input_pins,
             output_pins,
             sequential_output_pins,

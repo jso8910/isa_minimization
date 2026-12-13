@@ -1,30 +1,14 @@
 #[path = "arm32/cycle_measure.rs"]
 mod cycle_measure;
-#[path = "arm32/isa.rs"]
-mod isa;
-#[path = "arm32/rewrite_util.rs"]
-mod rewrite_util;
+use isa_minimization::arm32::assembly as rewrite_util;
+use isa_minimization::arm32::definitions::isa as arm32_isa;
 
 use std::{env, fs, path::PathBuf, process::Command};
 
 use isa_minimization::{
     candidate_io::{read_candidate, write_max_candidate},
-    isa_specification::{ISA, StackDirection, StackPointer},
     program_rewrite::{RewriteGrouping, rewrite_program},
 };
-
-fn arm32_isa() -> ISA {
-    ISA {
-        registers: isa::registers(),
-        instructions: isa::instructions(),
-        sp: StackPointer {
-            register: isa::gpr(13),
-            stack_size: 32,
-            direction: StackDirection::Downwards,
-        },
-        pc: isa::gpr(15),
-    }
-}
 
 fn usage() -> ! {
     eprintln!(

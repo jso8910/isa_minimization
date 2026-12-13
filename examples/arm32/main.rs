@@ -1,10 +1,7 @@
-mod isa;
-mod rewrite_util;
-
 use std::collections::HashSet;
 use std::time::Instant;
 
-use isa::*;
+use isa_minimization::arm32::definitions::*;
 use isa_minimization::bit::Bit;
 use isa_minimization::isa_optimization::{ISACandidate, write_commented_gatelist};
 use isa_minimization::isa_specification::{

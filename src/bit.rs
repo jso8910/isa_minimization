@@ -411,6 +411,31 @@ impl LookupTable {
         }
     }
 
+    /// Encode Boolean rows in the caller's pin order. Repeat the table to
+    /// fill a word so complement operations also work on short tables.
+    pub fn binary_truth(&self, pin_order: &[&str]) -> Option<u64> {
+        if pin_order.len() > 6 || pin_order.len() != self.input_count {
+            return None;
+        }
+        let positions = self
+            .input_names
+            .iter()
+            .map(|name| pin_order.iter().position(|pin| *pin == name))
+            .collect::<Option<Vec<_>>>()?;
+        let mut truth = 0;
+        for row in 0..64 {
+            let value = self.evaluate_iter(positions.iter().map(|&pos| {
+                if row & (1 << pos) == 0 {
+                    Bit::Low
+                } else {
+                    Bit::High
+                }
+            }));
+            truth |= u64::from(value == Bit::High) << row;
+        }
+        Some(truth)
+    }
+
     /// Evaluates the expression in the LUT
     /// # Arguments
     /// * `operands` - a HashMap which contains key-value pairs of the inputs and outputs in the expression

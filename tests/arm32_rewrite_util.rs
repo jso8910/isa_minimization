@@ -1,6 +1,4 @@
-#[allow(dead_code, unused_variables)]
-#[path = "../examples/arm32/rewrite_util.rs"]
-mod rewrite_util;
+use isa_minimization::arm32::assembly as rewrite_util;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

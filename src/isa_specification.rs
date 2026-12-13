@@ -19,6 +19,15 @@ pub struct ISA {
     pub pc: ArchitecturalRegister,
 }
 
+impl ISA {
+    /// Forms are tried in definition order, which preserves alias priority.
+    pub fn decode(&self, bits: &[Bit]) -> Option<DecodedInstruction> {
+        self.instructions
+            .iter()
+            .find_map(|instruction| instruction.find_match(bits))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StackPointer {
     /// Which register is used as the stack pointer
@@ -317,16 +326,7 @@ impl DecodedInstruction {
                 })
                 .collect();
 
-            // Try to decode the instruction
-            let mut decoded = None;
-            for instr in isa.instructions.iter() {
-                if let Some(decoded_instr) = instr.find_match(&bits) {
-                    decoded = Some(decoded_instr);
-                    break;
-                }
-            }
-
-            let Some(mut decoded) = decoded else {
+            let Some(mut decoded) = isa.decode(&bits) else {
                 panic!("Instruction {}: Failed to decode", i);
             };
 
