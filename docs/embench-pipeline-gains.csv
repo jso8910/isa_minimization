@@ -1,0 +1,11 @@
+program,selection,excluded,mapping,baseline_area,specialized_area,baseline_clocks,specialized_clocks,baseline_words,specialized_words,removed_resources,tied_inputs,outcome
+md5sum,fixed,block and half_*,fast,37550.954,35569.786,2856707,2857770,516,640,0,1467,passed
+md5sum,fixed,"mul, long, block, half_*",fast,37550.954,24017.938,2856707,2863644,516,667,7,1665,passed
+md5sum,fixed,"mul, long, block, half_*",standard,32829.986,20007.988,2856707,2863644,516,667,7,1665,passed
+matmult-int,fixed,"long, block, half_*",fast,37550.954,33558.56,3727270,3870198,392,540,0,1547,passed
+matmult-int,fixed,"long, block, half_*, dp_reg",fast,37550.954,32405.45,3727270,3870198,392,580,0,1548,passed
+matmult-int,fixed,"long, block, half_*, dp_reg, mul.s=1",standard,32829.986,28832.804,3727270,3870198,392,580,0,1548,passed
+matmult-int,GA,mixed forms and field restrictions,fast,37550.954,33453.224,3727270,3905171,392,838,0,2075,passed
+qrduino,fixed,"long, block, half_*",fast,37550.954,33558.56,4307184,4313361,3146,3538,0,1547,passed
+picojpeg,fixed,"long, block",fast,37550.954,33931.492,4524396,4565147,4105,4551,0,1113,passed
+picojpeg,fixed,"long, block, half_*",fast,37550.954,33558.56,4524396,15562597,4105,,0,1547,rejected by clock cap

@@ -217,3 +217,81 @@ With odd instruction words excluded, the fixture mapped from 437.304 to
 395.010 Nangate units. Eight of the nine accepted pin ties came from
 the trace pass. The regression also checks a reconvergent edit using the exact miter and a rejected
 edit to architectural state that is written during reset.
+
+## Area-focused follow-up
+
+The fixed policies below all passed ELF legality, application
+self-checks, unbounded hardware proof, and mapped gate execution. The
+clock column uses the unrestricted seven-stage ARM processor running the
+same Embench workload as its denominator. The standard and fast mapping
+columns each use their own unrestricted mapped baseline. See
+[raw measurements](embench-pipeline-gains.csv) for exact counts.
+
+| Workload and policy | Mapping | Baseline → specialized area | Area reduction | Baseline → specialized clocks | ARM words |
+|---|---|---:|---:|---:|---:|
+| `md5sum`, omit all multiply, block and `half_*` forms | Standard | 32,829.986 → 20,007.988 | 39.06% | 2,856,707 → 2,863,644 | 516 → 667 |
+| `md5sum`, same policy | Fast | 37,550.954 → 24,017.938 | 36.04% | 2,856,707 → 2,863,644 | 516 → 667 |
+| `matmult-int`, omit long multiply, block, `half_*`, and `dp_reg` | Fast | 37,550.954 → 32,405.450 | 13.70% | 3,727,270 → 3,870,198 | 392 → 580 |
+| `matmult-int`, same four forms plus flag-setting short multiply | Standard | 32,829.986 → 28,832.804 | 12.18% | 3,727,270 → 3,870,198 | 392 → 580 |
+| `matmult-int`, automatic search at 1.2× | Fast | 37,550.954 → 33,453.224 | 10.91% | 3,727,270 → 3,905,171 | 392 → 838 |
+| `matmult-int`, keep `dp_reg` | Fast | 37,550.954 → 33,558.560 | 10.63% | 3,727,270 → 3,870,198 | 392 → 540 |
+| `qrduino`, omit long multiply, block and `half_*` forms | Fast | 37,550.954 → 33,558.560 | 10.63% | 4,307,184 → 4,313,361 | 3,146 → 3,538 |
+| `picojpeg`, omit long multiply and block transfers | Fast | 37,550.954 → 33,931.492 | 9.64% | 4,524,396 → 4,565,147 | 4,105 → 4,551 |
+
+The original 5.28% `md5sum` result kept multiply. Combining the no-multiply
+policy with the block and `half_*` exclusions accounts for the 36.04% fast
+mapping result. Standard mapping lowers the absolute area further. The
+`matmult-int` and `qrduino` policies retain short multiplication. In an
+exploratory `matmult-int` software run, removing all multiply and imposing
+the tested shift restrictions expanded the executed instruction count
+by 10.37×. The capped hardware results use short multiply.
+
+Reproduce the fixed trials with `specialize policy.json --application
+"$EMBENCH/src/<program>"`. Use a Boolean exclusion per form listed in
+the table. The flag-setting restriction is scoped to `mul` with
+`s == 1`. Use `--pipeline-mapping fast` for the historical mapping.
+Use the same seven-stage core JSON, binding, and Embench revision as
+above. `verify` reuses the mapping mode recorded in the run.
+
+The automatic `matmult-int` run evaluated 4,328 candidates and
+selected a mixed policy at 1.0477× measured clocks in 691 seconds,
+including profiling, mapping and gate simulation. It used seed 42, a 740-second budget, no persistent cache, and no new
+STOKE walks. The fixed policies
+were selected in separate experiments. Arithmetic-width pruning passed
+a directed proof regression. The full ARM width experiments timed out,
+so the reported gains use the proved form and field edits and the
+matched mapper.
+
+An aggressive `picojpeg` policy removed long multiply, block, and
+`half_*` forms. Its gates passed the application self-check and
+mapped to 33,558.560, but it exceeded the 1.2× cap at 15,562,597
+clocks versus 4,524,396. Keeping the `half_*` forms brought overhead
+down to 0.90%. The geometric mean of the best fast-map area ratios
+across these four workloads corresponds to an 18.29% reduction.
+This small set uses the evaluated fixed policies.
+
+### Comparison with æSIP
+
+| Embench workload | TAILOR ARM area reduction under 1.2× measured clocks | æSIP Ibex SKY130 area reduction at 1.2× latency | æSIP uncapped |
+|---|---:|---:|---:|
+| `md5sum` | 39.06% | 0.5% | 0.5% |
+| `matmult-int` | 13.70% | 8.5% | 24.0% |
+| `qrduino` | 10.63% | — | — |
+| `picojpeg` | 9.64% | 0.5% | 18.8% |
+
+TAILOR's denominator is its unrestricted ARM core. The Ibex columns
+use æSIP's already specialized PDAG baseline at iso-frequency. The
+paper reports 5.9% capped and 17.0% uncapped geometric-mean improvements
+over PDAG in SKY130. Its Rocket experiment uses the unrestricted Rocket
+core as its denominator and reports 13.0% capped and 24.6% uncapped
+geometric-mean reductions. TAILOR measured mapped gate clocks without
+estimating frequency, energy, or routed area. These differences prevent
+a head-to-head ranking. [æSIP, Table III](https://jerrygao.me/assets/papers/aesip.pdf#page=10)
+[æSIP, Figure 13](https://jerrygao.me/assets/papers/aesip.pdf#page=13)
+
+The current TAILOR proof admits every legal instruction stream and every
+data response under the ARM binding. It groups circuit edits by resource,
+arithmetic precision, or wire. æSIP derives external don't-cares from
+selected program variants and also uses sequential node-equivalence and
+stuck-at checks. Its global rewrite selection and larger benchmark suite
+remain substantive differences. [æSIP, Sections IV–V](https://jerrygao.me/assets/papers/aesip.pdf#page=6)
