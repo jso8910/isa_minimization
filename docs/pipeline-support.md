@@ -60,6 +60,11 @@ TAILOR_CORE=target/pipeline/core.json TAILOR_PIPELINE_BINDING=isa/arm-pipeline.j
   BUDGET=1800 VERIFY_BUDGET=1600 scripts/embench.sh matmult-int md5sum qrduino
 ```
 
+For a quick end-to-end test, optimize
+`tests/fixtures/pipeline-control.c` with `--max-slowdown 100 --searches 0`,
+then verify the resulting directory. The loose cap lets the run select
+the smaller multiplier-free map for this deliberately short program.
+
 See [pipeline results](pipeline-results.md) for the measurements and
 [porting](porting.md) for the files and estimated implementation effort.
 

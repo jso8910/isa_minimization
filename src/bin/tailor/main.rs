@@ -406,7 +406,7 @@ impl Job<'_> {
                 }
             };
             if let Some((clocks, cap)) = pipeline_baseline.zip(self.cfg.max_slowdown) {
-                // This board retires at most one instruction per cycle.
+                // This core issues at most one instruction per cycle.
                 // A candidate above the cap even at that rate cannot qualify.
                 if sw["cycles"].as_u64().unwrap() as f64 > cap * clocks as f64 {
                     eprintln!(
@@ -518,8 +518,8 @@ impl Job<'_> {
         }
         for (_, _, i, mut item, dir) in trials {
             let (policy, legal) = if let Some(c) = found.front.get(i) {
-                eprintln!("Proving trial {i} against original state boundaries");
                 if let Some(core) = &core {
+                    eprintln!("Proving trial {i} against original state boundaries");
                     if let Err(e) = self.prove(&dir, isa, c.legal, core) {
                         eprintln!("{e}");
                         continue;

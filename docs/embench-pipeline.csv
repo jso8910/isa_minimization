@@ -1,0 +1,4 @@
+program,baseline_mapped_area,restricted_mapped_area,baseline_clocks,restricted_clocks,original_instructions,restricted_instructions,candidates,eliminated_resources
+matmult-int,37550.954,37550.954,3727270,3727270,2409565,2409565,1472,0
+md5sum,37550.954,26300.484,2856707,2862581,2486718,2491272,1476,7
+qrduino,37550.954,37550.954,4307184,4307184,2904973,2904973,1486,0

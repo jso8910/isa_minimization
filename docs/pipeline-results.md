@@ -38,6 +38,33 @@ specialization kept the datapath at the baseline area. This is a
 field-level legality and proof regression. The pipeline search does
 not yet split a shared operator into narrower field-dependent logic.
 
+## Embench with a 1.2× clock cap
+
+| Workload | Selected area | Area reduction | Original → selected pipeline clocks | Candidates |
+|---|---:|---:|---:|---:|
+| `matmult-int` | 37,550.954 | 0.00% | 3,727,270 → 3,727,270 | 1,472 |
+| `md5sum` | 26,300.484 | 29.96% | 2,856,707 → 2,862,581 | 1,476 |
+| `qrduino` | 37,550.954 | 0.00% | 4,307,184 → 4,307,184 | 1,486 |
+
+The `md5sum` rewrite took **0.206% more clocks** and used 543 ARM words
+instead of 516. For the other two programs, the shortlisted restricted
+ELFs already exceeded the cap at one issued instruction per clock. TAILOR
+therefore selected the unrestricted reference. The cap constrains cycles.
+These runs do not establish a frequency, energy or elapsed-time gain.
+The search used cold caches with STOKE walks disabled to isolate the
+pipeline hardware comparison. Optimization wall time, including mapping
+and selected gate runs and excluding replay, was 183–272 seconds per
+workload with the programs running concurrently. All three designs passed
+full proof, remapping and mapped gate replay. See
+[raw measurements](embench-pipeline.csv).
+
+The [control fixture](../tests/fixtures/pipeline-control.c) exercised
+volatile loads, multiply, conditional arithmetic and stores. It selected the same reduced map at a loose cap,
+with 155 → 308 clocks. The field-only policy rewrote the same program to
+187 ARM words from 133 and ran in 214 clocks while keeping its multiply.
+These cases exercise the proof and gate paths separately from the Embench
+search.
+
 ## Software and hardware methods
 
 | | TAILOR single-cycle | TAILOR pipeline | æSIP |
@@ -83,3 +110,34 @@ results](results.md), alongside the comparable local Yosys measurements.
 The fixed no-multiply design is a hardware experiment. Application
 selection only adopts that policy when its rewritten program meets the
 cap. See [corrected single-cycle measurements](embench-corrected.csv).
+
+
+## Verification scope
+
+- The fixed no-multiply proof is unbounded. It checks the bound control
+  decisions, fetch address, architectural state transitions, and enabled
+  data transactions under every legal fetch sequence and shared data
+  response. The program needs no artificial scheduling to avoid a
+  load-use stall, flush or wrong-path operation. The verified ARM core
+  uses sequential fetch prediction and in-order redirects.
+- A separate core-side differential suite passed a directed program,
+  three generated programs, the five repository workloads, and the
+  three Embench images. It compares retirement against the single-cycle
+  reference. Directed cases cover consecutive issue, stalls, forwarded
+  operands and flags, wrong-path stores, and a 16-word block transfer.
+  The baseline control assertions passed induction, and its retirement
+  miter passed 58 formal steps.
+- The TAILOR regression rejects removal of a multiply that can become
+  live after a stall and rejects a non-register decode-valid binding.
+  A real saved specialization with an AND gate changed to an OR gate
+  inside its protected control module was rejected on replay.
+- Rust formatting and all 171 tests passed. The single-cycle matmult
+  design passed full gate replay, and all 19 saved corrected-core
+  designs passed replay with gate simulation disabled.
+
+The PDR proof covers the elaborated edit. Reproducible remapping,
+protected-partition identity, and mapped execution checks are separate.
+An exploratory whole-design Yosys equivalence run between the
+elaborated and technology-mapped no-multiply implementations did not
+close within its 100-second limit. Baseline ARM architectural conformance
+and global minimality of the mapped design remain separate questions.
