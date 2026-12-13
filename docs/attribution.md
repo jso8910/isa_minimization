@@ -13,6 +13,30 @@
 - Jason Rosenzweig, [arm32_single_cycle cf97b016](https://github.com/jso8910/arm32_single_cycle/tree/cf97b016cbd29c2e504b18aca382324c587b2378). Its README credits [TaylorEssien/forecast](https://github.com/TaylorEssien/forecast) for module interfaces. No root RTL license found. `runtime/cycle_tb.v` adapts TAILOR's cycle harness to the linked memory map and UART, checks globals/heap and uses the original register file. `runtime/model.sh` adjusts address width in the build directory and generates cell models from Liberty.
 - The archived assembly path at `a685009` used [Cygwin/newlib c2ccfae9](https://github.com/cygwin/cygwin/tree/c2ccfae99752ce1f52806efd1b06bbb2cc60b849) with the designer's local `libgloss/arm/crt0.S` edit for NO_MODE_STACK_INIT. The archived patch captures that change. See COPYING.NEWLIB and COPYING.LIBGLOSS. The precise build provenance of the copied assembly cache is unknown. The current GCC path links the installed newlib.
 
+## Pipeline support
+
+- Jason Rosenzweig and OpenAI Codex, local `arm32_single_cycle` core at
+  `3ca38de`, based on the original ARM implementation credited above.
+  `isa/arm-pipeline.json` binds this core. No RTL from the pipeline repository
+  is copied into TAILOR. `runtime/pipeline_tb.v` adapts the existing TAILOR
+  memory board to the scalar data port and loads the ELF's instruction map
+  separately.
+- Codex wrote the taint propagation, protected partitioning, and policy
+  certificate integration for this branch. Yosys and Berkeley ABC are used
+  as external tools, with the notices listed below. ABC's PDR engine certifies
+  the absence of a reachable observable difference. The branch uses its
+  engine directly through a generated AIGER model.
+- Aaron R. Bradley, [SAT-Based Model Checking without Unrolling](https://theory.stanford.edu/~arbrad/papers/IC3.pdf),
+  VMCAI 2011, pp. 70–87, DOI
+  [10.1007/978-3-642-18275-4_7](https://doi.org/10.1007/978-3-642-18275-4_7).
+  Background for unbounded SAT reachability. TAILOR invokes ABC's engine.
+- Mohit Tiwari, Hassan M. G. Wassel, Bita Mazloom, Shashidhar Mysore,
+  Frederic T. Chong, and Timothy Sherwood,
+  [Complete Information Flow Tracking from the Gates Up](https://people.cs.uchicago.edu/~ftchong/papers/ASPLOS-09-glift.pdf),
+  ASPLOS 2009, pp. 109–120, © ACM. Background precedent for propagating
+  hardware dependency tags. No implementation was imported. TAILOR works
+  on word-level RTL cells and certifies edits under an instruction policy.
+
 ## STOKE and local changes
 
 - Eric Schkufza, Rahul Sharma and Alex Aiken, [Stochastic Superoptimization](https://theory.stanford.edu/~aiken/publications/papers/asplos13.pdf), ASPLOS 2013, © ACM. Sections 3.2 and 4.1–4.6 inform `src/stoke.rs` and `src/arm32/stoke_arm.rs`. These use the four proposal types, symmetric Metropolis–Hastings, two phases, live bit error, wrong-register credit, symbolic validation and counterexamples. Local adaptations include two slots, a policy-filtered finite ARM vocabulary, disjoint mutation buckets, 12 initial tests, fixed inverse temperature 0.5, fetched instruction cost, a 250 ms proof limit and fail-closed timeouts.
@@ -30,12 +54,20 @@
 
 These are credits for the methods and standards used. Some were located retrospectively to document the underlying ideas. They do not imply the authors supplied project code or endorsed these implementation choices.
 
+[Logic optimization](logic-optimization.md) places the citations next to the relevant methods. Papers cited as precedents are reference material only. Their publication notices apply, and no paper code or figures were copied. Yosys and ABC are used directly as external programs under the notices below.
+
 | Method used here | Reference |
 |---|---|
 | Reduced ordered decision diagrams, unique tables and Boolean apply in `bdd.rs` | R. E. Bryant, [Graph-Based Algorithms for Boolean Function Manipulation](https://doi.org/10.1109/TC.1986.1676819), 1986 |
 | Symbolic simulation with conservative sets of values in `hardware.rs` | R. E. Bryant and C.-J. H. Seger, [Digital Circuit Verification using Partially-Ordered State Models](https://www.cs.cmu.edu/~bryant/pubdir/ismvl94.pdf), 1994 |
+| External input restrictions as synthesis don’t-cares | Hamid Savoj and Robert K. Brayton, [The Use of Observability and External Don't Cares for the Simplification of Multi-Level Networks](https://doi.org/10.1145/123186.123280), DAC 1990, pp. 297–301. TAILOR applies this idea to legal instruction words in `hardware.rs`. |
+| Boolean difference used in the pin-sensitivity test in `hardware.rs` | Sheldon B. Akers Jr., [On a Theory of Boolean Functions](https://doi.org/10.1137/0107041), SIAM, 1959, pp. 487–498, © SIAM. |
 | Ordered propagation of observability and compatible changes | R. K. Brayton, [Compatible Observability Don’t Cares Revisited](https://www.cecs.uci.edu/~papers/compendium94-03/papers/2001/iccad01/pdffiles/10a_3.pdf), 2001, including discussion of Savoj's earlier work |
+| Historical precedent for paired signal values in `hardware.rs` | J. Paul Roth, [Diagnosis of Automata Failures: A Calculus and a Method](https://doi.org/10.1147/rd.104.0278), IBM Journal of Research and Development, 1966, pp. 278–291. TAILOR uses its own instruction-indexed BDD proof. |
 | SAT comparison of combinational logic between state boundaries in `proof.rs` | E. I. Goldberg, M. R. Prasad and R. K. Brayton, [Using SAT for Combinational Equivalence Checking](https://doi.org/10.1109/DATE.2001.915010), 2001 |
+| Circuit information-flow tracking as a precedent for may-differ tags in `pipeline/taint.rs` | Mohit Tiwari, Hassan M. G. Wassel, Bita Mazloom, Shashidhar Mysore, Frederic T. Chong and Timothy Sherwood, [Complete Information Flow Tracking from the Gates Up](https://doi.org/10.1145/1508284.1508258), ASPLOS 2009, pp. 109–120, © ACM. The word-level propagation and resource abstraction are TAILOR code. |
+| Inductive sequential safety checking in `pipeline/taint.rs` | Aaron R. Bradley, [SAT-Based Model Checking without Unrolling](https://doi.org/10.1007/978-3-642-18275-4_7), VMCAI 2011, pp. 70–87, and Niklas Eén, Alan Mishchenko and Robert K. Brayton, [Efficient Implementation of Property Directed Reachability](https://people.eecs.berkeley.edu/~alanmi/publications/2011/fmcad11_pdr.pdf), FMCAD 2011, pp. 125–134. TAILOR invokes ABC’s PDR engine. |
+| Synthesis and mapping in `proof.rs` and `pipeline.rs` | Clifford Wolf and Johann Glaser, [Yosys – A Free Verilog Synthesis Suite](https://research.jku.at/de/publications/yosys-a-free-verilog-synthesis-suite/), Austrochip 2013, and Robert K. Brayton and Alan Mishchenko, [ABC: An Academic Industrial-Strength Verification Tool](https://doi.org/10.1007/978-3-642-14295-6_5), CAV 2010, pp. 24–40. Tool versions and licenses are under External tools. |
 | Pareto ranking, crowding and elitist selection in `search.rs` | K. Deb, A. Pratap, S. Agarwal and T. Meyarivan, [NSGA-II](https://doi.org/10.1109/4235.996017), 2002 |
 | Pseudorandom shifts and XORs in the search and tests | G. Marsaglia, [Xorshift RNGs](https://www.jstatsoft.org/article/view/v008i14), 2003 |
 | Backward dataflow and fixed-point liveness in `flow.rs` | G. A. Kildall, [A Unified Approach to Global Program Optimization](https://doi.org/10.1145/512927.512945), 1973 |

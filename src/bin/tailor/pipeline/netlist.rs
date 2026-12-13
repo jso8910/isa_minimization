@@ -1,0 +1,495 @@
+//! The JSON port bit IDs are canonical across wire aliases. Keep the original
+//! document for Yosys emission and use typed views for analysis.
+use super::Binding;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::Path,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Bit {
+    Net(u32),
+    Zero,
+    One,
+    Undef,
+}
+
+fn bit(value: &Value) -> Result<Bit> {
+    match value {
+        Value::Number(n) => Ok(Bit::Net(n.as_u64().context("invalid wire ID")?.try_into()?)),
+        Value::String(s) => match s.as_str() {
+            "0" => Ok(Bit::Zero),
+            "1" => Ok(Bit::One),
+            "x" => Ok(Bit::Undef),
+            _ => bail!("unsupported wire value {s}"),
+        },
+        _ => bail!("invalid wire in Yosys JSON"),
+    }
+}
+
+fn bits(values: &[Value]) -> Result<Vec<Bit>> {
+    values.iter().map(bit).collect()
+}
+
+pub fn identifier(name: &str) -> bool {
+    let mut cs = name.bytes();
+    cs.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+#[derive(Deserialize)]
+struct CellJson {
+    #[serde(rename = "type")]
+    kind: String,
+    port_directions: BTreeMap<String, String>,
+    connections: BTreeMap<String, Vec<Value>>,
+    #[serde(default)]
+    parameters: BTreeMap<String, String>,
+}
+
+pub struct Cell {
+    pub kind: String,
+    pub pins: BTreeMap<String, Vec<Bit>>,
+    pub inputs: Vec<Bit>,
+    pub outputs: Vec<Bit>,
+    pub parameters: BTreeMap<String, String>,
+}
+
+impl Cell {
+    pub fn state(&self) -> bool {
+        matches!(self.kind.as_str(), "$dff" | "$adff")
+    }
+    pub fn pin(&self, p: &str) -> &[Bit] {
+        &self.pins[p]
+    }
+}
+
+#[derive(Deserialize)]
+struct Wire {
+    bits: Vec<Value>,
+}
+
+pub struct Design {
+    pub module: String,
+    pub raw: Value,
+    pub cells: BTreeMap<String, Cell>,
+    pub ports: Vec<(String, usize)>,
+    names: BTreeMap<String, Wire>,
+    protected: BTreeSet<String>,
+}
+
+impl Design {
+    pub fn load(path: &Path, binding: &Binding) -> Result<Self> {
+        let mut raw: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let mut top = raw["modules"]
+            .as_object_mut()
+            .context("missing Yosys modules")?
+            .remove(&binding.module)
+            .context("missing pipeline module")?;
+        ensure!(
+            top["memories"].as_object().is_none_or(|m| m.is_empty()),
+            "elaborate memories with memory_map"
+        );
+        let names = serde_json::from_value(top["netnames"].clone())?;
+        let raw_cells = top["cells"]
+            .as_object_mut()
+            .context("missing Yosys cells")?;
+        raw_cells.retain(|_, c| c["type"] != "$scopeinfo");
+        let mut cells = BTreeMap::new();
+        for (name, c) in raw_cells.iter_mut() {
+            // One fixed completion for explicit synthesis don't-cares is used
+            // by both the proof and the mapper.
+            for pin in c["connections"]
+                .as_object_mut()
+                .context("missing cell connections")?
+                .values_mut()
+            {
+                for b in pin.as_array_mut().context("invalid connection")? {
+                    if b == "x" {
+                        *b = json!("0");
+                    }
+                }
+            }
+            let j: CellJson = serde_json::from_value(c.clone())?;
+            ensure!(
+                matches!(
+                    j.kind.as_str(),
+                    "$dff"
+                        | "$adff"
+                        | "$mux"
+                        | "$pmux"
+                        | "$add"
+                        | "$sub"
+                        | "$mul"
+                        | "$div"
+                        | "$mod"
+                        | "$pow"
+                        | "$eq"
+                        | "$eqx"
+                        | "$ne"
+                        | "$nex"
+                        | "$lt"
+                        | "$le"
+                        | "$gt"
+                        | "$ge"
+                        | "$and"
+                        | "$or"
+                        | "$xor"
+                        | "$xnor"
+                        | "$not"
+                        | "$neg"
+                        | "$pos"
+                        | "$logic_and"
+                        | "$logic_or"
+                        | "$logic_not"
+                        | "$reduce_and"
+                        | "$reduce_or"
+                        | "$reduce_xor"
+                        | "$reduce_xnor"
+                        | "$reduce_bool"
+                        | "$shl"
+                        | "$shr"
+                        | "$sshl"
+                        | "$sshr"
+                        | "$shift"
+                        | "$shiftx"
+                        | "$slice"
+                        | "$concat"
+                ),
+                "unsupported word-level pipeline cell {}",
+                j.kind
+            );
+            let pins = j
+                .connections
+                .iter()
+                .map(|(n, v)| Ok((n.clone(), bits(v)?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let by_dir = |dir| {
+                pins.iter()
+                    .filter(|(n, _)| j.port_directions[*n] == dir)
+                    .flat_map(|(_, v)| v.iter().copied())
+                    .collect()
+            };
+            let inputs = by_dir("input");
+            let outputs = by_dir("output");
+            cells.insert(
+                name.clone(),
+                Cell {
+                    kind: j.kind,
+                    pins,
+                    inputs,
+                    outputs,
+                    parameters: j.parameters,
+                },
+            );
+        }
+        let mut ports = Vec::new();
+        for (name, p) in top["ports"].as_object().context("missing ports")? {
+            ensure!(identifier(name), "unsupported port name {name}");
+            let width = p["bits"].as_array().context("missing port bits")?.len();
+            let expect = if [&binding.clock, &binding.reset].contains(&name) {
+                ("input", 1)
+            } else if [&binding.instruction, &binding.memory.read_data].contains(&name) {
+                ("input", 32)
+            } else if [
+                &binding.memory.fetch_address,
+                &binding.memory.data_address,
+                &binding.memory.write_data,
+            ]
+            .contains(&name)
+            {
+                ("output", 32)
+            } else if name == &binding.memory.mode {
+                ("output", 3)
+            } else if [&binding.memory.read_enable, &binding.memory.write_enable].contains(&name) {
+                ("output", 1)
+            } else {
+                bail!("unbound pipeline port {name}");
+            };
+            ensure!(
+                p["direction"] == expect.0 && width == expect.1,
+                "bad direction or width of {name}"
+            );
+            ports.push((name.clone(), width));
+        }
+        ensure!(ports.len() == 10, "pipeline requires ten distinct ports");
+        let raw = json!({"modules": {binding.module.clone(): top}});
+        let mut this = Self {
+            module: binding.module.clone(),
+            raw,
+            cells,
+            ports,
+            names,
+            protected: BTreeSet::new(),
+        };
+        ensure!(
+            this.net(&binding.decode_word)?.len() == 32
+                && this.net(&binding.decode_valid)?.len() == 1,
+            "bad decode tap widths"
+        );
+        for range in &binding.architectural_state {
+            this.range(range)?;
+        }
+        let flops: HashSet<_> = this
+            .cells
+            .values()
+            .filter(|c| c.state())
+            .flat_map(|c| c.pin("Q").iter().copied())
+            .collect();
+        for name in [&binding.decode_word, &binding.decode_valid]
+            .into_iter()
+            .chain(&binding.architectural_state)
+        {
+            ensure!(
+                this.range(name)?.iter().all(|b| flops.contains(b)),
+                "pipeline state alias {name} must name registers"
+            );
+        }
+        let clk = this.net(&binding.clock)?;
+        let reset = this.net(&binding.reset)?;
+        for (name, c) in &this.cells {
+            if c.state() {
+                ensure!(
+                    c.pin("CLK") == clk && c.parameters["CLK_POLARITY"].ends_with('1'),
+                    "pipeline state {name} uses a different clock"
+                );
+                if c.kind == "$adff" {
+                    ensure!(
+                        c.pin("ARST") == reset
+                            && c.parameters["ARST_POLARITY"].ends_with('0')
+                            && c.parameters["ARST_VALUE"]
+                                .bytes()
+                                .all(|b| b == b'0' || b == b'1'),
+                        "pipeline state {name} uses unsupported asynchronous reset"
+                    );
+                }
+            }
+        }
+        let mut driver = HashMap::new();
+        for (n, c) in &this.cells {
+            for &b in &c.outputs {
+                if let Bit::Net(_) = b {
+                    ensure!(driver.insert(b, n).is_none(), "multiple drivers on {b:?}");
+                }
+            }
+        }
+        let mut todo = Vec::new();
+        for n in &binding.protected_controls {
+            todo.extend(this.range(n)?);
+        }
+        let mut seen = HashSet::new();
+        while let Some(b) = todo.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            if let Some(n) = driver.get(&b) {
+                let c = &this.cells[*n];
+                if !c.state() && this.protected.insert((*n).clone()) {
+                    todo.extend(&c.inputs);
+                }
+            }
+        }
+        // Synthesis maps this same combinational partition independently of
+        // the edited datapath. Raw aliases preserve its external boundaries.
+        for name in &this.protected {
+            this.raw["modules"][&this.module]["cells"][name]["attributes"]["submod"] =
+                json!("tailor_protected");
+        }
+        Ok(this)
+    }
+
+    pub fn net(&self, n: &str) -> Result<Vec<Bit>> {
+        bits(
+            &self
+                .names
+                .get(n)
+                .with_context(|| format!("missing pipeline alias {n}"))?
+                .bits,
+        )
+    }
+
+    pub fn range(&self, n: &str) -> Result<Vec<Bit>> {
+        if let Some((p, s)) = n.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+            if let Some((lo, hi)) = s.split_once("..") {
+                let lo: u8 = lo.parse()?;
+                let hi: u8 = hi.parse()?;
+                ensure!(lo <= hi, "invalid alias range {n}");
+                return (lo..=hi)
+                    .map(|i| self.net(&format!("{p}[{i}]")))
+                    .collect::<Result<Vec<_>>>()
+                    .map(|items| items.into_iter().flatten().collect());
+            }
+        }
+        self.net(n)
+    }
+
+    pub fn protected_count(&self) -> usize {
+        self.protected.len()
+    }
+
+    pub fn resources(&self) -> Vec<String> {
+        self.cells
+            .iter()
+            .filter(|(n, c)| {
+                matches!(c.kind.as_str(), "$mul" | "$div" | "$mod" | "$pow")
+                    && !self.protected.contains(*n)
+            })
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// Structural support across sequential boundaries. Conditional
+    /// sensitivity is recovered in the proof, never assumed by this walk.
+    pub fn reachable(
+        &self,
+        mut bits: HashSet<Bit>,
+        cut: &HashSet<Bit>,
+        stop_at_controls: bool,
+    ) -> HashSet<Bit> {
+        loop {
+            let prior = bits.len();
+            for (name, cell) in &self.cells {
+                if stop_at_controls && self.protected.contains(name) {
+                    continue;
+                }
+                let reaches = |b: &Bit| bits.contains(b);
+                let outputs: Vec<_> = match cell.kind.as_str() {
+                    "$dff" | "$adff" => cell
+                        .pin("Q")
+                        .iter()
+                        .zip(cell.pin("D"))
+                        .filter_map(|(&q, d)| (reaches(d) && !cut.contains(&q)).then_some(q))
+                        .collect(),
+                    "$mux" if !reaches(&cell.pin("S")[0]) => cell
+                        .pin("Y")
+                        .iter()
+                        .zip(cell.pin("A").iter().zip(cell.pin("B")))
+                        .filter_map(|(&y, (a, b))| (reaches(a) || reaches(b)).then_some(y))
+                        .collect(),
+                    _ if cell.inputs.iter().any(reaches) => cell.outputs.clone(),
+                    _ => vec![],
+                };
+                bits.extend(outputs.into_iter().filter(|b| matches!(b, Bit::Net(_))));
+            }
+            if bits.len() == prior {
+                return bits;
+            }
+        }
+    }
+
+    pub fn proposals(&self) -> Result<Vec<Vec<String>>> {
+        let resources = self.resources();
+        if resources.is_empty() {
+            return Ok(vec![]);
+        }
+        let reachable = self.reachable(self.seeds(&resources)?, &HashSet::new(), true);
+        // Remove unused follow-on arithmetic as well as the original
+        // operation. The control partition terminates this discovery walk.
+        let mut expanded = resources.clone();
+        expanded.extend(
+            self.cells
+                .iter()
+                .filter(|(name, c)| {
+                    !self.protected.contains(*name)
+                        && matches!(c.kind.as_str(), "$add" | "$sub")
+                        && c.inputs.iter().any(|b| reachable.contains(b))
+                })
+                .map(|(n, _)| n.clone()),
+        );
+        Ok(if expanded.len() == resources.len() {
+            vec![resources]
+        } else {
+            vec![expanded, resources]
+        })
+    }
+
+    pub fn seeds(&self, names: &[String]) -> Result<HashSet<Bit>> {
+        let mut seeds = HashSet::new();
+        for n in names {
+            let cell = self
+                .cells
+                .get(n)
+                .with_context(|| format!("unknown edit {n}"))?;
+            ensure!(
+                matches!(
+                    cell.kind.as_str(),
+                    "$mul" | "$div" | "$mod" | "$pow" | "$add" | "$sub"
+                ) && !self.protected.contains(n),
+                "unsupported or protected edit {n}"
+            );
+            for &b in &cell.outputs {
+                if let Bit::Net(_) = b {
+                    seeds.insert(b);
+                }
+            }
+        }
+        Ok(seeds)
+    }
+
+    pub fn abstracted(&self, names: &[String], symbolic: bool) -> Result<Value> {
+        self.seeds(names)?;
+        let mut raw = self.raw.clone();
+        substitute(&mut raw, &self.module, names, symbolic)?;
+        Ok(raw)
+    }
+}
+
+/// Apply edits to either export of the same elaborated design. Yosys can
+/// renumber the wires when it extracts the protected partition.
+pub fn substitute(raw: &mut Value, module: &str, names: &[String], symbolic: bool) -> Result<()> {
+    let top = &mut raw["modules"][module];
+    let cells = top["cells"].as_object_mut().context("missing cells")?;
+    let mut seeds = HashSet::new();
+    for n in names {
+        let cell = cells
+            .remove(n)
+            .with_context(|| format!("missing or protected edit cell {n}"))?;
+        for (name, p) in cell["connections"]
+            .as_object()
+            .context("bad edit connections")?
+        {
+            if cell["port_directions"][name] == "output" {
+                seeds.extend(
+                    p.as_array()
+                        .context("bad edit output")?
+                        .iter()
+                        .filter_map(Value::as_u64),
+                );
+            }
+        }
+    }
+    if symbolic {
+        let mut s = seeds.into_iter().collect::<Vec<_>>();
+        s.sort_unstable();
+        if !s.is_empty() {
+            top["ports"]["tailor_free"] = json!({"direction":"input","bits":s});
+            top["netnames"]["tailor_free"] = json!({"hide_name":0,"bits":s,"attributes":{}});
+        }
+    } else {
+        let replace = |wire: &mut Value| {
+            if wire.as_u64().is_some_and(|b| seeds.contains(&b)) {
+                *wire = json!("0");
+            }
+        };
+        for c in cells.values_mut() {
+            for pin in c["connections"].as_object_mut().unwrap().values_mut() {
+                pin.as_array_mut().unwrap().iter_mut().for_each(replace);
+            }
+        }
+        for key in ["ports", "netnames"] {
+            for wire in top[key].as_object_mut().unwrap().values_mut() {
+                wire["bits"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .for_each(replace);
+            }
+        }
+    }
+    Ok(())
+}

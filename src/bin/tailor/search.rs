@@ -2,7 +2,6 @@
 //! Evaluation of the resulting immutable roots is parallel and deterministic.
 use crate::{
     bdd::Id,
-    hardware::Core,
     isa::{Expr, Isa, Policy},
     rewrite,
 };
@@ -159,9 +158,8 @@ pub struct Search {
 pub fn run(
     isa: &mut Isa,
     basis: Id,
-    core: &Core,
+    estimate_area: impl Fn(&crate::bdd::Bdd, Id) -> f64 + Sync,
     profile: &[rewrite::Group],
-    calibration: [f64; 2],
     db: &mut crate::database::Database,
     cap: Option<f64>,
     seed: u64,
@@ -214,10 +212,7 @@ pub fn run(
         let batch: Vec<_> = work
             .into_par_iter()
             .map(|(legal, genes, policy)| {
-                let t = core.trim(&isa.b, legal);
-                // ABC decomposes the multi-output full adders. Interpolate the mapping
-                // overhead from the original and a multiplier-free anchor design.
-                let estimated_area = t.area + calibration[0] + calibration[1] * t.adders as f64;
+                let estimated_area = estimate_area(&isa.b, legal);
                 let (estimated_cycles, estimated_words) =
                     rewrite::estimate(profile, &isa.b, legal, &db.book);
                 Candidate {

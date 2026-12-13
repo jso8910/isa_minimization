@@ -1,5 +1,9 @@
 # Validation on ARM
 
+The [pipeline results](pipeline-results.md) give the matched pipeline
+measurements, the single-cycle comparison, and the comparison with æSIP.
+
+
 ## Corrected core
 
 The updated 32-bit Genus netlist preserves NZCV when a predicate fails and updates the flags when it passes. The previous netlist fails the same direct-core regression at the first `MOVNE` after a skipped `CMPNE`. Run `scripts/check-flags.sh` from the TAILOR root.

@@ -6,6 +6,7 @@ use isa_minimization::{
 // isaopt driver. Candidate estimates never substitute for a verified result.
 mod hardware;
 mod isa;
+mod pipeline;
 mod proof;
 mod rewrite;
 mod rtl;
@@ -57,6 +58,9 @@ struct Cli {
     out: PathBuf,
     #[arg(long, default_value = "isa/arm.json", global = true)]
     isa: PathBuf,
+    /// Optional pipeline binding. With this option --core is elaborated Yosys JSON.
+    #[arg(long, global = true)]
+    pipeline_binding: Option<PathBuf>,
     #[arg(long, default_value = "examples/arm32_core_syn.v", global = true)]
     core: PathBuf,
     #[arg(
@@ -267,54 +271,92 @@ impl Job<'_> {
     fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id) -> Result<()> {
         let out = &self.cfg.out;
         let (p, baseline) = self.compile(input, isa)?;
-        let core = self.core(isa)?;
-        let area = proof::synth(
-            &isa.def.hardware,
-            out,
-            &self.cfg.core,
-            &self.cfg.lib,
-            "baseline",
-            remaining(self.deadline)?.min(30),
-        )?;
-        // Calibrate on a second datapath size instead of assuming all library
-        // cells have a uniform mapping penalty.
+        let mut pipeline = self.pipeline(out)?;
+        let core = if pipeline.is_none() {
+            Some(self.core(isa)?)
+        } else {
+            None
+        };
         let anchor = isa.def.search.anchor.clone();
         let small = certified(isa, &anchor, basis)?;
-        let t = core.trim(&isa.b, small);
-        let full = core.trim(&isa.b, isa.base);
-        let src = out.join("anchor.v");
-        fs::write(&src, core.emit(&t))?;
-        let low = proof::synth(
-            &isa.def.hardware,
-            out,
-            &src,
-            &self.cfg.lib,
-            "anchor_mapped",
-            remaining(self.deadline)?.min(30),
-        )?;
-        let slope = ((area - full.area) - (low - t.area))
-            / (full.adders.saturating_sub(t.adders).max(1) as f64);
-        let calibration = [low - t.area - slope * t.adders as f64, slope];
+        let (area, calibration) = if let Some(model) = pipeline.as_mut() {
+            pipeline::check_fetch(&isa.b, isa.base)?;
+            ensure!(
+                !(self.cfg.no_rtl && self.cfg.max_slowdown.is_some()),
+                "pipeline cycle caps require gate simulation"
+            );
+            let until =
+                Instant::now() + Duration::from_secs((remaining(self.deadline)? / 3).max(1));
+            model.propose(&mut isa.b, small, &self.cfg.lib, until)?;
+            (model.baseline, [0., 0.])
+        } else {
+            let core = core.as_ref().unwrap();
+            let area = proof::synth(
+                &isa.def.hardware,
+                out,
+                &self.cfg.core,
+                &self.cfg.lib,
+                "baseline",
+                remaining(self.deadline)?.min(30),
+            )?;
+            let t = core.trim(&isa.b, small);
+            let full = core.trim(&isa.b, isa.base);
+            let src = out.join("anchor.v");
+            fs::write(&src, core.emit(&t))?;
+            let low = proof::synth(
+                &isa.def.hardware,
+                out,
+                &src,
+                &self.cfg.lib,
+                "anchor_mapped",
+                remaining(self.deadline)?.min(30),
+            )?;
+            let slope = ((area - full.area) - (low - t.area))
+                / (full.adders.saturating_sub(t.adders).max(1) as f64);
+            (area, [low - t.area - slope * t.adders as f64, slope])
+        };
+        let pipeline_baseline = if let Some(model) = pipeline.as_ref().filter(|_| !self.cfg.no_rtl)
+        {
+            Some(self.pipeline_gate(
+                &model.binding,
+                &out.join("gate-original"),
+                &out.join("baseline.v"),
+                &out.join("application_original.elf"),
+                &baseline,
+                isa,
+                isa.base,
+            )?)
+        } else {
+            None
+        };
         let until = self.started + Duration::from_secs(self.cfg.budget * 2 / 3);
         let profile = rewrite::profile(&p, &baseline);
         let mut db = Database::open(self.cfg)?;
+        let search_started = Instant::now();
         let found = search::run(
             isa,
             basis,
-            &core,
+            |bdd, legal| {
+                if let Some(model) = &pipeline {
+                    model.estimate(bdd, legal)
+                } else {
+                    let t = core.as_ref().unwrap().trim(bdd, legal);
+                    t.area + calibration[0] + calibration[1] * t.adders as f64
+                }
+            },
             &profile,
-            calibration,
             &mut db,
             self.cfg.max_slowdown.map(|v| v * baseline.cycles as f64),
             self.cfg.seed,
             until,
         )?;
+        let search_seconds = search_started.elapsed().as_secs_f64();
         eprintln!(
             "{} candidates, {} generations, {} Pareto points in {:.2}s",
             found.evaluated,
             found.generations,
             found.front.len(),
-            self.started.elapsed().as_secs_f64()
+            search_seconds
         );
         db.save(self.cfg)?;
         write(&out.join("pareto.json"), &found.front)?;
@@ -336,7 +378,13 @@ impl Job<'_> {
         // Re-rank a shortlist using actual linked executions and matched ABC maps.
         let mut trials = vec![];
         let mut measured = vec![];
-        for (trial, (i, c)) in shortlist.into_iter().take(5).enumerate() {
+        let reference_isa = isa.base;
+        for (trial, (i, c)) in shortlist
+            .into_iter()
+            .filter(|(_, c)| pipeline.is_none() || c.legal != reference_isa)
+            .take(5)
+            .enumerate()
+        {
             if trial > 0
                 && self
                     .deadline
@@ -357,17 +405,73 @@ impl Job<'_> {
                     continue;
                 }
             };
-            let hw = self.hardware(&dir, &core, isa, l)?;
-            let score = hw["mapped_area"].as_f64().unwrap() / area * sw["cycles"].as_f64().unwrap()
-                / baseline.cycles as f64;
+            if let Some((clocks, cap)) = pipeline_baseline.zip(self.cfg.max_slowdown) {
+                // This board retires at most one instruction per cycle.
+                // A candidate above the cap even at that rate cannot qualify.
+                if sw["cycles"].as_u64().unwrap() as f64 > cap * clocks as f64 {
+                    eprintln!(
+                        "pipeline candidate {i}: instruction-count lower bound exceeds clock cap"
+                    );
+                    continue;
+                }
+            }
+            let hw = if let Some(model) = &pipeline {
+                match self.pipeline_trial(model, &dir, isa, l) {
+                    Ok(hw) => hw,
+                    Err(err) => {
+                        eprintln!("pipeline candidate {i}: {err}");
+                        continue;
+                    }
+                }
+            } else {
+                self.hardware(&dir, core.as_ref().unwrap(), isa, l)?
+            };
+            let mut cycles = sw["cycles"].as_u64().unwrap();
+            let mut reference_cycles = baseline.cycles;
+            let mut measured_cycles = None;
+            if let Some(model) = &pipeline {
+                if let Some(n) = pipeline_baseline {
+                    reference_cycles = n;
+                    match self.pipeline_gate(
+                        &model.binding,
+                        &dir.join("gate-specialized"),
+                        &dir.join("core_resynthesized.v"),
+                        &dir.join("application_rewritten.elf"),
+                        &baseline,
+                        isa,
+                        l,
+                    ) {
+                        Ok(measured) => {
+                            cycles = measured;
+                            measured_cycles = Some(json!({"original":n,"restricted":measured}));
+                        }
+                        Err(err) => {
+                            eprintln!("pipeline gate candidate {i}: {err}");
+                            write(&dir.join("gate-failure.json"), &err.to_string())?;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let score = hw["mapped_area"].as_f64().unwrap() / area * cycles as f64
+                / reference_cycles as f64;
             eprintln!(
-                "trial {i}: area {}, cycles {}, normalized product {score:.4}",
-                hw["mapped_area"], sw["cycles"]
+                "trial {i}: area {}, cost {cycles}, normalized product {score:.4}",
+                hw["mapped_area"]
             );
             let words = sw["words"].as_u64().unwrap();
-            let item = json!({"trial":i,"hardware":hw,"software":sw,"normalized_product":score,"estimated_mapped_area":c.estimated_area,"estimated_cycles":c.estimated_cycles,"estimated_words":c.estimated_words});
+            let mut item = json!({"trial":i,"hardware":hw,"software":sw,"normalized_product":score,
+                "estimated_mapped_area":c.estimated_area,"estimated_cycles":c.estimated_cycles,
+                "estimated_words":c.estimated_words});
+            if let Some(cycles) = measured_cycles {
+                item["gate_cycles"] = cycles;
+            }
             measured.push(item.clone());
-            if sw["cycles"].as_u64().unwrap() as f64 <= cap {
+            if self
+                .cfg
+                .max_slowdown
+                .is_none_or(|cap| cycles as f64 <= cap * reference_cycles as f64)
+            {
                 let objective = if self.cfg.max_slowdown.is_some() {
                     hw["mapped_area"].as_f64().unwrap() / area
                 } else {
@@ -376,22 +480,32 @@ impl Job<'_> {
                 trials.push((objective, words, i, item, dir));
             }
         }
-        // Never select a known regression just because it made the
-        // estimated Pareto frontier. The original remains a valid design.
+        // Keep the original as an explicit fallback for failed or slower trials.
         {
             let dir = out.join("reference");
             fs::create_dir_all(&dir)?;
             let sw = self.translate(&dir, isa, isa.base, &p, &baseline, &db.book)?;
-            fs::copy(&self.cfg.core, dir.join("core_specialized.v"))?;
-            fs::copy(out.join("baseline.v"), dir.join("core_resynthesized.v"))?;
-            fs::copy(out.join("baseline.log"), dir.join("core_resynthesized.log"))?;
-            let item = json!({"trial":"reference","hardware":{"input_cells":core.count,"input_area":core.area,"estimated_area":core.area,"kept_cells":core.count,"mapped_area":area},"software":sw,"normalized_product":1.0,"estimated_cycles":baseline.cycles,"estimated_words":p.code().len(),"estimated_mapped_area":area});
+            let hw = if let Some(model) = &pipeline {
+                self.pipeline_trial(model, &dir, isa, isa.base)?
+            } else {
+                let core = core.as_ref().unwrap();
+                fs::copy(&self.cfg.core, dir.join("core_specialized.v"))?;
+                fs::copy(out.join("baseline.v"), dir.join("core_resynthesized.v"))?;
+                fs::copy(out.join("baseline.log"), dir.join("core_resynthesized.log"))?;
+                json!({"input_cells":core.count,"input_area":core.area,"estimated_area":core.area,
+                    "kept_cells":core.count,"mapped_area":area})
+            };
+            let mut item = json!({"trial":"reference","hardware":hw,"software":sw,"normalized_product":1.0,
+                "estimated_mapped_area":area,"estimated_cycles":baseline.cycles,"estimated_words":p.code().len()});
+            if let Some(cycles) = pipeline_baseline {
+                item["gate_cycles"] = json!({"original":cycles,"restricted":cycles});
+            }
             measured.push(item.clone());
             trials.push((1., p.code().len() as u64, found.front.len(), item, dir));
         }
         write(&out.join("measured.json"), &measured)?;
         trials.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        if !self.cfg.no_rtl {
+        if pipeline.is_none() && !self.cfg.no_rtl {
             rtl::measure(
                 &out.join("gate-original"),
                 &self.cfg.core,
@@ -405,20 +519,24 @@ impl Job<'_> {
         for (_, _, i, mut item, dir) in trials {
             let (policy, legal) = if let Some(c) = found.front.get(i) {
                 eprintln!("Proving trial {i} against original state boundaries");
-                if let Err(e) = self.prove(&dir, isa, c.legal, &core) {
-                    eprintln!("{e}");
-                    continue;
+                if let Some(core) = &core {
+                    if let Err(e) = self.prove(&dir, isa, c.legal, core) {
+                        eprintln!("{e}");
+                        continue;
+                    }
                 }
                 (c.policy.clone(), c.legal)
             } else {
-                ensure!(fs::read(&self.cfg.core)? == fs::read(dir.join("core_specialized.v"))?);
-                fs::write(
-                    dir.join("proof.log"),
-                    "Reference selected. Netlists are identical.\n",
-                )?;
+                if pipeline.is_none() {
+                    ensure!(fs::read(&self.cfg.core)? == fs::read(dir.join("core_specialized.v"))?);
+                    fs::write(
+                        dir.join("proof.log"),
+                        "Reference selected. Netlists are identical.\n",
+                    )?;
+                }
                 (Policy::default(), isa.base)
             };
-            if !self.cfg.no_rtl {
+            if pipeline.is_none() && !self.cfg.no_rtl {
                 let n = item["software"]["cycles"].as_u64().unwrap();
                 match rtl::measure(
                     &dir.join("gate-specialized"),
@@ -453,17 +571,32 @@ impl Job<'_> {
             ] {
                 fs::copy(dir.join(f), out.join(f))?;
             }
+            if pipeline.is_some() {
+                for f in [
+                    "core_specialized.json",
+                    "pipeline-edits.json",
+                    "core_resynthesized-logic-audit.json",
+                ] {
+                    fs::copy(dir.join(f), out.join(f))?;
+                }
+            }
             program::disasm(out)?;
             describe(out, &policy, isa, legal)?;
             item["baseline_mapped_area"] = json!(area);
             item["evaluated"] = json!(found.evaluated);
+            item["search_seconds"] = json!(search_seconds);
             item["generations"] = json!(found.generations);
             item["seed"] = json!(self.cfg.seed);
             item["seconds"] = json!(self.started.elapsed().as_secs_f64());
             let hw = &item["hardware"];
             let sw = &item["software"];
+            let product_metric = if pipeline_baseline.is_some() {
+                "pipeline clocks"
+            } else {
+                "executed instructions"
+            };
             let report = format!(
-                "# ARM specialization\n\n| Metric | Original | Specialized |\n|---|---:|---:|\n| Mapped area | {area:.3} | {} |\n| Executed instructions | {} | {} |\n| ARM words | {} | {} |\n\nThe search evaluated {} ISAs. Normalized area × executed instructions is {:.4}. Lower is better.\n\nFormal verification proved the commented core equivalent under the restricted input predicate. The two ELF runs agreed on exit status, output and globals/heap. See restricted-isa.md for exclusions and measured.json for shortlist results.\n",
+                "# ARM specialization\n\n| Metric | Original | Specialized |\n|---|---:|---:|\n| Mapped area | {area:.3} | {} |\n| Executed instructions | {} | {} |\n| ARM words | {} | {} |\n\nThe search evaluated {} ISAs. Normalized area × {product_metric} is {:.4}. Lower is better.\n\nFormal verification proved the commented core equivalent under the restricted input predicate. The two ELF runs agreed on exit status, output and globals/heap. See restricted-isa.md for exclusions and measured.json for shortlist results.\n",
                 hw["mapped_area"],
                 sw["original_cycles"],
                 sw["cycles"],
@@ -472,12 +605,26 @@ impl Job<'_> {
                 found.evaluated,
                 item["normalized_product"].as_f64().unwrap()
             );
+            let report = if let Some(cycles) =
+                item.get("gate_cycles").filter(|_| pipeline.is_some())
+            {
+                format!(
+                    "{report}\nMeasured pipeline clocks are {} original and {} specialized. Selection uses mapped area and measured clocks.\n",
+                    cycles["original"], cycles["restricted"]
+                )
+            } else if pipeline.is_some() {
+                format!(
+                    "{report}\nInstruction counts are proxies. Pipeline clocks were not measured.\n"
+                )
+            } else {
+                report
+            };
             let report = format!(
                 "{report}\nSelection objective is {}. Gate simulation {}. STOKE sites {}.\n",
                 self.cfg
                     .max_slowdown
-                    .map(|x| format!("minimum mapped area under {x}x execution"))
-                    .unwrap_or_else(|| "minimum area times fetches".into()),
+                    .map(|x| format!("minimum mapped area under {x}× {product_metric}"))
+                    .unwrap_or_else(|| format!("minimum area times {product_metric}")),
                 if self.cfg.no_rtl { "skipped" } else { "passed" },
                 sw["stoke_sites"]
             );
@@ -541,13 +688,24 @@ fn main() -> Result<()> {
         )
         .map_err(anyhow::Error::msg),
         Action::Probe => {
-            println!("{}", job.core(&mut isa)?.probes()?);
+            if let Some(binding) = &cfg.pipeline_binding {
+                println!("{}", pipeline::inspect(binding, &cfg.core)?);
+            } else {
+                println!("{}", job.core(&mut isa)?.probes()?);
+            }
             Ok(())
         }
         Action::Optimize { input } => job.optimize(input, &mut isa, basis),
         Action::Specialize { policy } => {
             let pol = read(policy)?;
             let l = certified(&mut isa, &pol, basis)?;
+            if cfg.pipeline_binding.is_some() {
+                let hw = job.pipeline_specialize(out, &mut isa, l)?;
+                describe(out, &pol, &isa, l)?;
+                write(&out.join("metrics.json"), &hw)?;
+                println!("{hw}");
+                return verified(out, true, false, false);
+            }
             let core = job.core(&mut isa)?;
             let mut hw = job.hardware(out, &core, &isa, l)?;
             hw["baseline_mapped_area"] = json!(proof::synth(
@@ -568,6 +726,12 @@ fn main() -> Result<()> {
             let pol = read(policy)?;
             let l = certified(&mut isa, &pol, basis)?;
             let (p, baseline) = job.compile(input, &isa)?;
+            if let Some(binding) = &cfg.pipeline_binding {
+                write(
+                    &out.join(pipeline::MANIFEST),
+                    &pipeline::Binding::load(binding)?,
+                )?;
+            }
             let mut db = Database::open(&cfg)?;
             db.improve(
                 &rewrite::profile(&p, &baseline),
@@ -608,6 +772,13 @@ fn main() -> Result<()> {
                     == proof::monitor(&isa.b, l),
                 "instruction monitor does not match policy"
             );
+            if directory.join(pipeline::MANIFEST).is_file()
+                && !*software_only
+                && !directory.join("application_original.elf").exists()
+                && !directory.join("application_rewritten.elf").exists()
+            {
+                return job.pipeline_verify_specialization(directory, &isa, l);
+            }
             let p = Program::load(&directory.join("application_original.elf"))?;
             let q = Program::load(&directory.join("application_rewritten.elf"))?;
             rewrite::validate(&p, &isa.b, isa.base)?;
@@ -637,6 +808,16 @@ fn main() -> Result<()> {
                     && sw["status"] == original.status,
                 "saved execution metrics differ"
             );
+            if directory.join(pipeline::MANIFEST).is_file() || cfg.pipeline_binding.is_some() {
+                return job.pipeline_verify(
+                    directory,
+                    &isa,
+                    l,
+                    &original,
+                    &metrics,
+                    *software_only,
+                );
+            }
             if let Some(cap) = metrics["max_slowdown"].as_f64() {
                 ensure!(
                     rewritten.cycles as f64 <= cap * original.cycles as f64,

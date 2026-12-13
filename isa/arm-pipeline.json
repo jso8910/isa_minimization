@@ -1,0 +1,23 @@
+{
+  "module": "arm32_pipeline_core",
+  "clock": "clk",
+  "reset": "rst",
+  "instruction": "inst",
+  "decode_word": "id_inst",
+  "decode_valid": "id_valid",
+  "architectural_state": ["regs[0..14]", "nzcv"],
+  "protected_controls": [
+    "hazard", "issue_ready", "hold_mem",
+    "redirect_ex", "redirect_mem", "oa", "ob", "oc", "od",
+    "prior_flags"
+  ],
+  "memory": {
+    "fetch_address": "pc",
+    "data_address": "data_addr",
+    "read_data": "dram_dout",
+    "write_data": "data_out",
+    "mode": "data_mode",
+    "read_enable": "data_read",
+    "write_enable": "data_write"
+  }
+}

@@ -63,20 +63,7 @@ pub fn measure(
         )?;
         fs::write(stamp, inputs)?;
     }
-    // Write the loaded bytes directly, including the enlarged executable segment.
-    let program = Program::load(elf)?;
-    use std::fmt::Write;
-    let mut image = String::new();
-    for (addr, off, len) in program.segments {
-        if len == 0 {
-            continue;
-        }
-        writeln!(image, "@{addr:x}")?;
-        for b in &program.bytes[off..off + len] {
-            writeln!(image, "{b:02x}")?;
-        }
-    }
-    fs::write(dir.join("image.mem"), image)?;
+    write_image(dir, &Program::load(elf)?)?;
     fs::write(dir.join("expected.bin"), &reference.data)?;
     let log = checked(
         Command::new(format!("./{exe}"))
@@ -98,4 +85,20 @@ pub fn measure(
         dir.display()
     );
     Ok(expected)
+}
+
+// Both boards load the same linked bytes, including out-of-line snippets.
+pub fn write_image(dir: &Path, program: &Program) -> Result<()> {
+    use std::fmt::Write;
+    let mut image = String::new();
+    for &(addr, off, len) in &program.segments {
+        if len == 0 {
+            continue;
+        }
+        writeln!(image, "@{addr:x}")?;
+        for b in &program.bytes[off..off + len] {
+            writeln!(image, "{b:02x}")?;
+        }
+    }
+    Ok(fs::write(dir.join("image.mem"), image)?)
 }
