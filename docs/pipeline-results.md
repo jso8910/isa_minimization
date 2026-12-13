@@ -1,5 +1,8 @@
 # Pipeline results and comparison
 
+See [the benchmark rerun](pipeline-benchmark-rerun.md) for the latest
+measurements and independent replays.
+
 ## What was compared
 
 TAILOR uses the seven-stage scalar ARM core at `3ca38de`, the existing ARM

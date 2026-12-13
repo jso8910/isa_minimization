@@ -1,0 +1,18 @@
+case,program,selection,mapping,policy,outcome,baseline_area,specialized_area,area_saved_pct,baseline_clocks,specialized_clocks,clock_change_pct,original_words,specialized_words,candidates,removed_resources,tied_inputs,precision_ties,trace_ties,primary_gate_checked,independent_replay,seconds
+md5-standard,md5sum,fixed,standard,mul-block-half,passed,32829.986,20007.988,39.0558,2856707,2863644,0.2428,516,667,,7,1665,0,0,True,passed,278.9
+matmult-fast,matmult-int,fixed,fast,long-block-half-dpreg,passed,37550.954,32405.45,13.7027,3727270,3870198,3.8347,392,580,,0,1548,0,0,True,passed,357.92
+qrduino-fast,qrduino,fixed,fast,long-block-half,passed,37550.954,33558.56,10.6319,4307184,4313361,0.1434,3146,3538,,0,1547,0,0,True,passed,383.08
+picojpeg-fast,picojpeg,fixed,fast,long-block,passed,37550.954,33931.492,9.6388,4524396,4565147,0.9007,4105,4551,,0,1113,0,0,True,passed,387.25
+ga-matmult-int,matmult-int,GA,fast,,passed,37550.954,33453.224,10.9125,3727270,3905171,4.773,392,838,4328,0,2075,0,0,True,passed,689.6
+ga-md5sum,md5sum,GA,fast,,passed,37550.954,24004.638,36.0745,2856707,2863644,0.2428,516,667,1681,7,1940,0,0,True,passed,689.73
+md5-multiply-retained,md5sum,fixed,fast,block-half,passed,37550.954,35569.786,5.2759,2856707,2857770,0.0372,516,640,,0,1467,0,0,True,passed,344.03
+md5-fast,md5sum,fixed,fast,mul-block-half,passed,37550.954,24017.938,36.0391,2856707,2863644,0.2428,516,667,,7,1665,0,0,True,passed,228.77
+matmult-standard,matmult-int,fixed,standard,long-block-half-dpreg-noflags,passed,32829.986,28832.804,12.1754,3727270,3870198,3.8347,392,580,,0,1548,0,0,True,passed,403.37
+matmult-fast-keep-dpreg,matmult-int,fixed,fast,long-block-half,passed,37550.954,33558.56,10.6319,3727270,3870198,3.8347,392,540,,0,1547,0,0,True,passed,357.2
+picojpeg-aggressive,picojpeg,fixed,fast,long-block-half,clock cap rejected,37550.954,33558.56,10.6319,4524396,15562597,243.9707,,,,,,,,True,,535.79
+ga-qrduino,qrduino,GA,fast,,passed,37550.954,35556.22,5.3121,4307184,4313361,0.1434,3146,3538,3930,0,1742,0,0,True,passed,687.37
+ga-picojpeg,picojpeg,GA,fast,,passed,37550.954,24217.172,35.5085,4524396,4850568,7.2092,4105,4863,5069,7,1618,0,0,True,passed,622.25
+single-matmult-int,matmult-int,GA,single-cycle,,passed,9188.704,5290.208,42.427,2409565,2606485,8.1724,392,1867,4513,,,,,True,passed,80.59
+single-md5sum,md5sum,GA,single-cycle,,passed,9188.704,2559.186,72.1486,2486718,2894481,16.3976,516,748,1886,,,,,True,passed,70.43
+single-qrduino,qrduino,GA,single-cycle,,passed,9188.704,5990.852,34.802,2904973,2999198,3.2436,3146,4307,1574,,,,,True,passed,84.41
+single-picojpeg,picojpeg,GA,single-cycle,,passed,9188.704,2569.826,72.0328,3353017,3975173,18.5551,4105,5129,2207,,,,,True,passed,81.76
