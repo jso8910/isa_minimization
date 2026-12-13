@@ -61,6 +61,9 @@ struct Cli {
     /// Optional pipeline binding. With this option --core is elaborated Yosys JSON.
     #[arg(long, global = true)]
     pipeline_binding: Option<PathBuf>,
+    /// Mapping quality for new pipeline designs. Replay uses the saved mode.
+    #[arg(long, global = true, value_enum)]
+    pipeline_mapping: Option<pipeline::Mapping>,
     #[arg(long, default_value = "examples/arm32_core_syn.v", global = true)]
     core: PathBuf,
     #[arg(
@@ -378,6 +381,7 @@ impl Job<'_> {
             &profile,
             &mut db,
             self.cfg.max_slowdown.map(|v| v * baseline.cycles as f64),
+            pipeline.is_some(),
             self.cfg.seed,
             until,
         )?;
@@ -396,7 +400,16 @@ impl Job<'_> {
             .max_slowdown
             .map(|ratio| ratio * baseline.cycles as f64)
             .unwrap_or(f64::INFINITY);
-        let mut shortlist: Vec<_> = found.front.iter().enumerate().collect();
+        let mut candidates = found.front.clone();
+        let form_index = found.form_probe.as_ref().map(|probe| {
+            if let Some(index) = candidates.iter().position(|c| c.legal == probe.legal) {
+                index
+            } else {
+                candidates.push(probe.clone());
+                candidates.len() - 1
+            }
+        });
+        let mut shortlist: Vec<_> = candidates.iter().enumerate().collect();
         if self.cfg.max_slowdown.is_some() {
             // Preserve the unconstrained Pareto set for later comparisons.
             shortlist.sort_by(|(_, a), (_, b)| {
@@ -405,6 +418,13 @@ impl Job<'_> {
                     .then_with(|| a.estimated_area.total_cmp(&b.estimated_area))
                     .then(a.estimated_cycles.cmp(&b.estimated_cycles))
             });
+        }
+        if let Some(index) = form_index {
+            // Give the lower-complexity fallback a measured trial before
+            // expensive policies with uncertain area and execution estimates.
+            if let Some(slot) = shortlist.iter().position(|(i, _)| *i == index) {
+                shortlist[..=slot].rotate_right(1);
+            }
         }
         // Re-rank a shortlist using actual linked executions and matched ABC maps.
         let mut trials = vec![];
@@ -425,9 +445,11 @@ impl Job<'_> {
         for (trial, (i, c)) in shortlist
             .into_iter()
             .filter(|(_, c)| pipeline.is_none() || c.legal != reference_isa)
-            .take(5)
             .enumerate()
         {
+            if measured.len() == 5 || (pipeline.is_none() && trial == 5) {
+                break;
+            }
             let time = trial_job.deadline.saturating_duration_since(Instant::now());
             if (pipeline.is_some() || trial > 0) && time.as_secs() < 12 {
                 break;
@@ -498,7 +520,7 @@ impl Job<'_> {
                 hw["mapped_area"]
             );
             let words = sw["words"].as_u64().unwrap();
-            let mut item = json!({"trial":i,"hardware":hw,"software":sw,"normalized_product":score,
+            let mut item = json!({"trial":i,"policy":c.policy,"hardware":hw,"software":sw,"normalized_product":score,
                 "estimated_mapped_area":c.estimated_area,"estimated_cycles":c.estimated_cycles,
                 "estimated_words":c.estimated_words});
             if let Some(cycles) = measured_cycles {
@@ -539,7 +561,7 @@ impl Job<'_> {
                 item["gate_cycles"] = json!({"original":cycles,"restricted":cycles});
             }
             measured.push(item.clone());
-            trials.push((1., p.code().len() as u64, found.front.len(), item, dir));
+            trials.push((1., p.code().len() as u64, candidates.len(), item, dir));
         }
         write(&out.join("measured.json"), &measured)?;
         trials.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
@@ -555,7 +577,7 @@ impl Job<'_> {
             )?;
         }
         for (_, _, i, mut item, dir) in trials {
-            let (policy, legal) = if let Some(c) = found.front.get(i) {
+            let (policy, legal) = if let Some(c) = candidates.get(i) {
                 if let Some(core) = &core {
                     eprintln!("Proving trial {i} against original state boundaries");
                     if let Err(e) = self.prove(&dir, isa, c.legal, core) {
@@ -697,6 +719,10 @@ fn main() -> Result<()> {
     ensure!(
         cfg.max_slowdown.is_none_or(|v| v.is_finite() && v >= 1.),
         "max-slowdown must be finite and >= 1"
+    );
+    ensure!(
+        cfg.pipeline_mapping.is_none() || cfg.pipeline_binding.is_some(),
+        "--pipeline-mapping requires --pipeline-binding"
     );
     let started = Instant::now();
     let job = Job {

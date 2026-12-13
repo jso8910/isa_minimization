@@ -78,7 +78,14 @@ pub struct Tie {
     pub pin: String,
     pub index: usize,
     pub value: bool,
+    /// Prove the edge unobservable even if its value always differs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconditional_taint: bool,
 }
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Edit {
@@ -412,6 +419,14 @@ impl Design {
                         .zip(cell.pin("A").iter().zip(cell.pin("B")))
                         .filter_map(|(&y, (a, b))| (reaches(a) || reaches(b)).then_some(y))
                         .collect(),
+                    "$add" | "$sub" | "$mul" => {
+                        let first = ["A", "B"]
+                            .into_iter()
+                            .filter_map(|pin| cell.pin(pin).iter().position(reaches))
+                            .min()
+                            .unwrap_or(cell.outputs.len());
+                        cell.outputs.iter().skip(first).copied().collect()
+                    }
                     _ if cell.inputs.iter().any(reaches) => cell.outputs.clone(),
                     _ => vec![],
                 };
@@ -464,6 +479,120 @@ impl Design {
             }
         }
         Ok(proposals)
+    }
+
+    /// Bits feeding high positions of an arithmetic consumer may be dead
+    /// even when its producer is live. Try natural word boundaries and the
+    /// following bit, which can carry into a separately observed flag.
+    pub fn precision_proposals(&self, edits: &[Edit]) -> Vec<Vec<Tie>> {
+        let removed: HashSet<_> = edits.iter().filter_map(Edit::removed).collect();
+        let tied: HashSet<_> = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                Edit::Tie(t) => Some((t.cell.as_str(), t.pin.as_str(), t.index)),
+                _ => None,
+            })
+            .collect();
+        let mut products: HashSet<_> = self
+            .resources()
+            .into_iter()
+            .filter(|name| !removed.contains(name.as_str()))
+            .flat_map(|name| self.cells[&name].outputs.iter().copied())
+            .filter(|b| matches!(b, Bit::Net(_)))
+            .collect();
+        let mut proposals = vec![];
+        for _ in 0..2 {
+            // Follow the payload through registers, hold muxes and the
+            // bitwise portion of a carry-save adder. Measuring a later
+            // arithmetic consumer first keeps the proof's changed cone small.
+            loop {
+                let before = products.len();
+                for (name, cell) in &self.cells {
+                    if self.protected(name) || removed.contains(name.as_str()) {
+                        continue;
+                    }
+                    for (index, &out) in cell.outputs.iter().enumerate() {
+                        if !matches!(out, Bit::Net(_)) || products.contains(&out) {
+                            continue;
+                        }
+                        let from_product = |pin: &str, i: usize| {
+                            !tied.contains(&(name.as_str(), pin, i))
+                                && cell.pin(pin).get(i).is_some_and(|b| products.contains(b))
+                        };
+                        let carries_product = match cell.kind.as_str() {
+                            "$dff" | "$adff" => from_product("D", index),
+                            "$mux" | "$pmux" => {
+                                from_product("A", index)
+                                    || (index..cell.pin("B").len())
+                                        .step_by(cell.outputs.len())
+                                        .any(|i| from_product("B", i))
+                            }
+                            "$and" | "$or" | "$xor" | "$xnor" => {
+                                from_product("A", index) || from_product("B", index)
+                            }
+                            "$not" => from_product("A", index),
+                            _ => false,
+                        };
+                        if carries_product {
+                            products.insert(out);
+                        }
+                    }
+                }
+                if products.len() == before {
+                    break;
+                }
+            }
+            let mut edges = vec![];
+            let mut next = HashSet::new();
+            for (name, cell) in &self.cells {
+                if !matches!(cell.kind.as_str(), "$add" | "$sub")
+                    || self.protected(name)
+                    || removed.contains(name.as_str())
+                {
+                    continue;
+                }
+                let start = edges.len();
+                for pin in &cell.input_pins {
+                    for (index, bit) in cell.pin(pin).iter().enumerate() {
+                        if products.contains(bit)
+                            && !tied.contains(&(name.as_str(), pin.as_str(), index))
+                        {
+                            edges.push(Tie {
+                                cell: name.clone(),
+                                pin: pin.clone(),
+                                index,
+                                value: false,
+                                unconditional_taint: true,
+                            });
+                        }
+                    }
+                }
+                if start != edges.len() {
+                    next.extend(
+                        cell.outputs
+                            .iter()
+                            .copied()
+                            .filter(|b| matches!(b, Bit::Net(_))),
+                    );
+                }
+            }
+            let max = edges.iter().map(|t| t.index).max().unwrap_or(0);
+            let mut width = (max + 1).next_power_of_two() / 2;
+            let mut round = vec![];
+            while width >= 8 {
+                for keep in [width, width + 1] {
+                    let group: Vec<_> = edges.iter().filter(|t| t.index >= keep).cloned().collect();
+                    if !group.is_empty() && !round.contains(&group) && !proposals.contains(&group) {
+                        round.push(group);
+                    }
+                }
+                width /= 2;
+            }
+            round.extend(proposals);
+            proposals = round;
+            products = next;
+        }
+        proposals
     }
 
     pub fn seeds<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<HashSet<Bit>> {

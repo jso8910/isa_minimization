@@ -192,6 +192,7 @@ impl Fields {
                                     pin: pin.clone(),
                                     index,
                                     value: fixed,
+                                    unconditional_taint: false,
                                 },
                                 blocked,
                             ));

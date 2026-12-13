@@ -4,7 +4,7 @@
 //! The actual original behavior is a subset of this nondeterministic model.
 use super::{
     Binding, formal_aig, legality,
-    netlist::{Bit, Cell, Design, Edit},
+    netlist::{Bit, Cell, Design, Edit, Tie},
     run,
 };
 use crate::bdd::{Bdd, Id};
@@ -69,7 +69,7 @@ struct Witness<'a> {
     affected: HashSet<Bit>,
     seeds: HashSet<Bit>,
     cut: HashSet<Bit>,
-    ties: BTreeMap<(&'a str, &'a str, usize), bool>,
+    ties: BTreeMap<(&'a str, &'a str, usize), &'a Tie>,
     // The index is assigned at first use. The exported port is sorted by it.
     values: BTreeMap<u32, usize>,
 }
@@ -86,7 +86,7 @@ impl<'a> Witness<'a> {
         let mut ties = BTreeMap::new();
         for e in edits {
             if let Edit::Tie(t) = e {
-                ties.insert((t.cell.as_str(), t.pin.as_str(), t.index), t.value);
+                ties.insert((t.cell.as_str(), t.pin.as_str(), t.index), t);
                 let cell = &design.cells[&t.cell];
                 if cell.state() {
                     let q = cell.pin("Q")[t.index];
@@ -94,9 +94,15 @@ impl<'a> Witness<'a> {
                         affected.insert(q);
                     }
                 } else {
+                    let first = if matches!(cell.kind.as_str(), "$add" | "$sub" | "$mul") {
+                        t.index
+                    } else {
+                        0
+                    };
                     affected.extend(
                         cell.outputs
                             .iter()
+                            .skip(first)
                             .copied()
                             .filter(|b| matches!(b, Bit::Net(_))),
                     );
@@ -151,11 +157,16 @@ impl<'a> Witness<'a> {
     fn pin_tag(&mut self, name: &str, c: &Cell, pin: &str, index: usize) -> String {
         let bit = c.pin(pin)[index];
         let from_source = self.tag(bit);
-        if let Some(&fixed) = self.ties.get(&(name, pin, index)) {
+        if let Some(tie) = self.ties.get(&(name, pin, index)).copied() {
+            // Width cuts are proposed only where the value looks unused.
+            // Avoid pulling the upstream arithmetic into this witness.
+            if tie.unconditional_taint {
+                return "1'b1".into();
+            }
             let original = self.value(bit);
             // Even if its upstream driver is changed, the original value
             // and the fixed value determine this edge's disagreement.
-            format!("({original} ^ 1'b{})", fixed as u8)
+            format!("({original} ^ 1'b{})", tie.value as u8)
         } else {
             from_source
         }
@@ -171,6 +182,34 @@ impl<'a> Witness<'a> {
         } else {
             format!("({})", tags.into_iter().collect::<Vec<_>>().join(" | "))
         }
+    }
+
+    // A controlling operand masks a difference only when its own value
+    // cannot also change. Binary taint can otherwise flow through both inputs.
+    fn gate_tag(&mut self, name: &str, c: &Cell, index: usize) -> Option<String> {
+        let kind = c.kind.as_str();
+        if !matches!(kind, "$and" | "$or" | "$xor" | "$xnor" | "$not") {
+            return None;
+        }
+        let a = *c.pin("A").get(index)?;
+        let ta = self.pin_tag(name, c, "A", index);
+        if kind == "$not" {
+            return Some(ta);
+        }
+        let b = *c.pin("B").get(index)?;
+        let tb = self.pin_tag(name, c, "B", index);
+        if matches!(kind, "$xor" | "$xnor") || (ta == "1'b0" && tb == "1'b0") {
+            return Some(Self::tags_or([ta, tb]));
+        }
+        let mask = if kind == "$and" { "" } else { "!" };
+        let mut terms = vec![];
+        if ta != "1'b0" {
+            terms.push(format!("({ta} & ({mask}{} | {tb}))", self.value(b)));
+        }
+        if tb != "1'b0" {
+            terms.push(format!("({tb} & ({mask}{} | {ta}))", self.value(a)));
+        }
+        Some(Self::tags_or(terms))
     }
 
     fn cell(
@@ -252,6 +291,24 @@ impl<'a> Witness<'a> {
                 cases.push(select_taint.clone());
                 writeln!(lines, "assign {} = {};", self.tag(y), cases.join(" | ")).unwrap();
             }
+        } else if matches!(c.kind.as_str(), "$add" | "$sub" | "$mul") {
+            // Modular arithmetic only carries from low bits to high bits.
+            // Sign extension reuses a lower input bit, already in the prefix.
+            let mut prefix = "1'b0".to_string();
+            for (index, &out) in c.outputs.iter().enumerate() {
+                let tags = ["A", "B"].into_iter().filter_map(|pin| {
+                    (index < c.pin(pin).len()).then(|| self.pin_tag(name, c, pin, index))
+                });
+                let tag = Self::tags_or(std::iter::once(prefix.clone()).chain(tags));
+                if tag != prefix {
+                    let next = format!("prefix_{state}_{index}");
+                    writeln!(lines, "wire {next} = {tag};").unwrap();
+                    prefix = next;
+                }
+                if self.affected.contains(&out) {
+                    writeln!(lines, "assign {} = {prefix};", self.tag(out)).unwrap();
+                }
+            }
         } else {
             // Any unmodeled combinational dependency can propagate
             // disagreement, including carry chains and reconvergence.
@@ -261,8 +318,12 @@ impl<'a> Witness<'a> {
                     .flat_map(|pin| (0..c.pin(pin).len()).map(move |i| (pin, i)))
                     .map(|(p, i)| self.pin_tag(name, c, p, i)),
             );
-            for &out in c.outputs.iter().filter(|b| self.affected.contains(b)) {
-                writeln!(lines, "assign {} = {source};", self.tag(out)).unwrap();
+            for (index, &out) in c.outputs.iter().enumerate() {
+                if self.affected.contains(&out) {
+                    let tag = self.gate_tag(name, c, index);
+                    let expression = tag.as_deref().unwrap_or(&source);
+                    writeln!(lines, "assign {} = {expression};", self.tag(out)).unwrap();
+                }
             }
         }
     }
@@ -400,21 +461,23 @@ module demo(input clk,rst,input [31:0] inst,dram,
             output reg [31:0] pc,output [31:0] addr,data,
             output [2:0] mode, output read,write);
     reg [31:0] decode;
-    reg valid, live;
-    reg [7:0] product, architect;
+    reg valid, live, wide;
+    reg [15:0] product;
+    reg [7:0] architect;
     wire hold = dram[31];
     always @(posedge clk or negedge rst) begin
-        if (!rst) begin pc<=0; decode<=0; valid<=0; live<=0; architect<=0; end
+        if (!rst) begin pc<=0; decode<=0; valid<=0; live<=0; wide<=0; architect<=0; end
         else if (!hold) begin
             decode<=inst; valid<=1; pc<=pc+4;
             live<=valid && decode[0];
-            if (live) architect<=product;
+            wide<=decode[1];
+            if (live) architect<=wide ? product[15:8] : product[7:0];
         end
     end
     wire [7:0] operand=decode[0] ? decode[15:8] : 8'h00;
-    wire [7:0] product_next=operand*decode[23:16];
+    wire [15:0] product_next=operand*decode[23:16];
     always @(posedge clk) if (!hold)
-        product<=product_next;
+        product<=product_next + {8'b0,dram[7:0]};
     assign addr=0;
     assign mode=2;
     assign data={24'b0,architect};
@@ -515,6 +578,27 @@ endmodule
                 )
                 .is_err()
             );
+            // The lower byte still uses multiplication and addition.
+            // Cutting higher operand bits must preserve its carry chain.
+            let precision = design.precision_proposals(&[]);
+            let edits = precision[0]
+                .iter()
+                .cloned()
+                .map(Edit::Tie)
+                .collect::<Vec<_>>();
+            assert!(precision[0].iter().all(|tie| tie.index >= 8));
+            let short = bdd.cube(2, 0);
+            certify(
+                &design,
+                &binding,
+                &edits,
+                &bdd,
+                short,
+                &dir.join("short"),
+                end,
+            )?;
+            assert!(certify(&design, &binding, &edits, &bdd, 1, &dir.join("wide"), end).is_err());
+            assert!(fs::read_to_string(dir.join("wide/proof.log"))?.contains("was asserted"));
             // An output that drives a protected port is never an edit root.
             let mut changed = binding.clone();
             changed.protected_controls.push("product_next".into());

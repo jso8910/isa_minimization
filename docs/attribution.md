@@ -37,6 +37,13 @@
   for the screen and the exact two-copy miter in `src/bin/tailor/pipeline/miter.rs`.
   Both use the same external Yosys/ABC tools. No simulator, solver, or miter
   implementation code was imported.
+- Codex implemented arithmetic precision proposals in
+  `src/bin/tailor/pipeline/netlist.rs` and carry-aware taint propagation in
+  `pipeline/taint.rs`. They use the low-bit dependency of modular
+  arithmetic and Yosys's word-cell connections. No arithmetic or formal
+  checker implementation was imported. The optional standard mapping mode
+  invokes the default Yosys `abc` script using the tools and Liberty file
+  credited below.
 - Aaron R. Bradley, [SAT-Based Model Checking without Unrolling](https://theory.stanford.edu/~arbrad/papers/IC3.pdf),
   VMCAI 2011, pp. 70–87, DOI
   [10.1007/978-3-642-18275-4_7](https://doi.org/10.1007/978-3-642-18275-4_7).

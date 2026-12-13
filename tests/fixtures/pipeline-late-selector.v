@@ -13,8 +13,9 @@ module late_selector(input clk,rst,input [31:0] inst,dram,
     wire [7:0] a = dram[23:16] + 8'd1;
     wire [7:0] b = 8'd1 + dram[23:16];
     reg reset_captured;
+    wire reset_data = !rst && dram[24];
     always @(posedge clk) if (!rst)
-        reset_captured <= dram[24];
+        reset_captured <= reset_data;
     // This direct state input is outside the combinational decode walk.
     // A stall holds decode, so the sampled bit remains aligned.
     always @(posedge clk or negedge rst)

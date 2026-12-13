@@ -99,14 +99,27 @@ register D inputs. When a wire appears fixed under the policy and has a
 different signature under the full ISA, TAILOR proposes tying its editable
 consumers together. Separate runs exercise reset and pipeline fill.
 
-Sampling only proposes edits. If a large batch fails, a multi-property
-reachability query can discard sampled constants with counterexamples.
-TAILOR splits failing batches to recover independent savings within the
-time budget.
+Sampling only proposes edits. Before proving a large batch, a
+multi-property reachability query screens proposed constants across
+both active and reset cycles. TAILOR splits failing batches to recover
+independent savings within the time budget.
 The final proof covers every legal fetch sequence and every memory response
 under the port contract. Verilator runs the sampling harness on the
 elaborated reference. The existing symbolic proposals still run if sampling
 is unavailable or times out.
+
+The arithmetic-width pass follows products through register inputs, mux
+data arms, and bitwise carry-save logic to nearby adds and subtracts.
+It tries the later consumers first, where a smaller changed cone can
+make the proof cheaper. It tries cutting high
+operand bits around word boundaries, including a variant that preserves
+one extra carry bit. It proves these cuts with an arbitrary disagreement at
+each edited pin, so the proof can ignore the original upper operand bits.
+The proof tracks carries from low bits to high bits
+and handles controlling values at bitwise AND and OR gates. This lets
+TAILOR check a full precision reduction while preserving lower results
+and any live flags. The pass uses connectivity and cell types without
+ARM-specific multiplier signal names.
 
 The resource pass proposes zero substitution for multiplication,
 division, remainder and power cells outside the protected partition.
@@ -176,10 +189,17 @@ Data memory still sees literal bytes from the ELF. Gate checks compare
 status, UART and the globals/heap image with the interpreter, and record
 actual clock cycles, including fill and the launch branch.
 
-The GA uses instruction counts as its cheap software proxy. Pipeline
-shortlist selection uses mapped area and actual gate cycles when
-simulation is enabled. A pipeline cycle cap requires gate simulation.
+The GA uses instruction counts as its cheap software proxy. The pipeline
+search also tries combinations of up to three whole-form exclusions and
+measures one promising whole-form policy even if a more complex policy
+dominated it in the estimates. Pipeline shortlist selection uses mapped
+area and actual gate cycles when simulation is enabled. A pipeline cycle cap requires gate simulation.
 With `--no-rtl`, the report labels executed instructions as a proxy.
+New pipeline runs use the full Yosys/ABC logic optimization script for
+both maps. Use `--pipeline-mapping fast` for the short script or to
+reproduce historical area results. The run saves its mapping mode.
+Replay reads the saved mode and uses the short script for older artifacts.
+
 `--sat` selects the legacy single-cycle SAT checker. Pipeline proofs
 use PDR. No frequency or elapsed-time speedup is inferred from cycles.
 

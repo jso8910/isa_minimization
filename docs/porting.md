@@ -69,4 +69,6 @@ speculative-fetch contracts.
 The post-decode proposal pass in `src/bin/tailor/pipeline/trace.rs`
 uses the existing binding and legal-word predicate. A new core under the
 same port contract requires no trace code or manual stage-by-stage liveness
-annotations. This pass uses Verilator with timing support.
+annotations. This pass uses Verilator with timing support. Arithmetic
+width proposals follow the elaborated graph and require no multiplier
+stage aliases.

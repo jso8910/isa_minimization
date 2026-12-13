@@ -49,6 +49,7 @@ impl Discovery {
                             pin: pin.clone(),
                             index,
                             value: false,
+                            unconditional_taint: false,
                         });
                     }
                 }
@@ -193,8 +194,9 @@ endmodule
 
 /// A sampled constant can be a rare live value. Refute several such
 /// guesses in one sequential query, then pass the remaining batch to the
-/// normal noninterference proof. This screen never certifies an edit.
-pub fn refuted_wires(
+/// normal noninterference proof. Include reset cycles and skip properties
+/// that exhaust their individual solver budget. This screen never certifies an edit.
+pub fn screen_wires(
     design: &Design,
     binding: &Binding,
     bdd: &Bdd,
@@ -250,7 +252,7 @@ pub fn refuted_wires(
                 if (!past) assume(!rst);
                 assume(legal);
              end
-             assign bad = (past && rst) ? (seen ^ {width}'b{expected}) : 0;
+             assign bad = seen ^ {width}'b{expected};
              endmodule
              {monitor}",
             high = width - 1,
@@ -283,10 +285,14 @@ pub fn refuted_wires(
     Ok(output
         .lines()
         .filter_map(|line| {
-            let (index, _) = line
-                .trim_start()
-                .strip_prefix("Output ")?
-                .split_once(" was asserted")?;
+            let line = line.trim_start();
+            let index = if let Some(line) = line.strip_prefix("Output ") {
+                line.split_once(" was asserted")?.0
+            } else {
+                line.strip_prefix("Timing out on output ")?
+                    .split_once(" in frame")?
+                    .0
+            };
             let index = index.trim().parse::<usize>().ok()?;
             (index < width).then_some(index)
         })
@@ -439,20 +445,8 @@ mod tests {
                     })
                     .collect(),
             ];
-            assert!(
-                refuted_wires(
-                    &design,
-                    &binding,
-                    &bdd,
-                    restricted,
-                    &groups,
-                    &dir.join("screen-legal"),
-                    end,
-                )?
-                .is_empty()
-            );
             assert_eq!(
-                refuted_wires(
+                screen_wires(
                     &design,
                     &binding,
                     &bdd,
@@ -506,6 +500,7 @@ mod tests {
                                         pin: pin.clone(),
                                         index,
                                         value: false,
+                                        unconditional_taint: false,
                                     })
                                 })
                         })
@@ -550,8 +545,23 @@ mod tests {
 
             // This write only happens during reset. Its value is still
             // observable later, so cutting the unreset flop requires a check.
-            let reset_write = paired("$mux", dram[24]);
+            let reset_write = paired("$mux", design.net("reset_data")?[0]);
             assert_eq!(reset_write.len(), 1);
+            let Edit::Tie(reset_tie) = &reset_write[0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                screen_wires(
+                    &design,
+                    &binding,
+                    &bdd,
+                    1,
+                    &[vec![reset_tie.clone()]],
+                    &dir.join("screen-reset"),
+                    end,
+                )?,
+                HashSet::from([0]),
+            );
             assert!(
                 taint::certify(
                     &design,
@@ -579,8 +589,9 @@ mod tests {
                 1,
                 lib,
                 end,
+                crate::pipeline::Mapping::Fast,
             )?;
-            let (area, _, traced) = model.emit(&mapped, &bdd, restricted, lib, end)?;
+            let (area, _, traced, _) = model.emit(&mapped, &bdd, restricted, lib, end)?;
             assert!(traced > 0, "no post-decode edits survived mapping");
             assert!(area < model.baseline);
             Ok(())

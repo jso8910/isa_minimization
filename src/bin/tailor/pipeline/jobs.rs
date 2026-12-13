@@ -1,5 +1,5 @@
 //! Pipeline-specific artifacts and replay, shared with the normal CLI.
-use super::{Binding, Model, ProofMethod, board, map};
+use super::{Binding, Mapping, Model, ProofMethod, board, map};
 use crate::{Id, Isa, Job, arm, remaining, write};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ impl Job<'_> {
         };
         fs::create_dir_all(dir)?;
         let binding = Binding::load(path)?;
+        let mapping = self.cfg.pipeline_mapping.unwrap_or_default();
         let model = Model::new(
             binding,
             &self.cfg.core,
@@ -20,20 +21,24 @@ impl Job<'_> {
             isa.base,
             &self.cfg.lib,
             self.deadline,
+            mapping,
         )?;
+        write(&dir.join(super::MAPPING_FILE), &mapping)?;
         write(&dir.join(super::MANIFEST), &model.binding)?;
         Ok(Some(model))
     }
 
     pub fn pipeline_trial(&self, model: &Model, dir: &Path, isa: &Isa, legal: Id) -> Result<Value> {
-        let (area, edits, traced) = model.emit(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
+        let (area, edits, traced, precision) =
+            model.emit(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
         let resources = edits.iter().filter(|e| e.removed().is_some()).count();
         Ok(json!({
             "mapped_area":area,"baseline_mapped_area":model.baseline,
             "estimated_area":model.estimate(&isa.b,legal),
             "eliminated_resources":resources,
             "tied_inputs":edits.len()-resources,
-            "trace_tied_inputs":traced
+            "trace_tied_inputs":traced,
+            "precision_tied_inputs":precision
         }))
     }
 
@@ -75,7 +80,15 @@ impl Job<'_> {
         if !software_only {
             self.pipeline_replay_hardware(dir, isa, legal, metrics, &design, &configured)?;
         } else if !self.cfg.no_rtl {
-            map(&design, &[], dir, "baseline", &self.cfg.lib, self.deadline)?;
+            map(
+                &design,
+                &[],
+                dir,
+                "baseline",
+                &self.cfg.lib,
+                self.deadline,
+                Mapping::load(dir)?,
+            )?;
         }
         if !self.cfg.no_rtl {
             let baseline = dir.join("baseline.v");
@@ -187,6 +200,13 @@ impl Job<'_> {
             Err(err) => return Err(err.into()),
         };
         method.certify(design, binding, &edits, &isa.b, legal, dir, self.deadline)?;
+        let mapping = Mapping::load(dir)?;
+        ensure!(
+            self.cfg
+                .pipeline_mapping
+                .is_none_or(|requested| requested == mapping),
+            "--pipeline-mapping differs from the saved mode"
+        );
         let mapped = map(
             design,
             &edits,
@@ -194,12 +214,21 @@ impl Job<'_> {
             "remapped",
             &self.cfg.lib,
             self.deadline,
+            mapping,
         )?;
         ensure!(
             fs::read(dir.join("remapped.v"))? == fs::read(dir.join("core_resynthesized.v"))?,
             "pipeline remapping differs"
         );
-        let baseline = map(design, &[], dir, "baseline", &self.cfg.lib, self.deadline)?;
+        let baseline = map(
+            design,
+            &[],
+            dir,
+            "baseline",
+            &self.cfg.lib,
+            self.deadline,
+            mapping,
+        )?;
         super::check_partition(
             &dir.join("baseline-mapped.json"),
             &dir.join("remapped-mapped.json"),

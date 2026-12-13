@@ -152,6 +152,7 @@ fn rank(pop: &[Candidate], limit: usize) -> Vec<usize> {
 }
 pub struct Search {
     pub front: Vec<Candidate>,
+    pub form_probe: Option<Candidate>,
     pub evaluated: usize,
     pub generations: usize,
 }
@@ -162,6 +163,7 @@ pub fn run(
     profile: &[rewrite::Group],
     db: &mut crate::database::Database,
     cap: Option<f64>,
+    pipeline: bool,
     seed: u64,
     until: Instant,
 ) -> Result<Search> {
@@ -171,6 +173,28 @@ pub fn run(
     let mut pop = vec![];
     let mut pool = vec![0, 1, 2, 3, 0xff, 0xf, 0x3f, 0x73, 0xf3];
     pool.extend((0..ops.len()).map(|i| 1u128 << i));
+    // Preserve some low-complexity policy choices across the estimated
+    // frontier. A field-heavy prediction can lose after ELF patching or
+    // mapping, while a whole form can disconnect a large pipeline cone.
+    let mut form_genes = 0;
+    if pipeline {
+        let forms: Vec<u128> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, (expr, _))| matches!(expr, Expr::Form { .. }))
+            .take(12)
+            .map(|(i, _)| 1 << i)
+            .collect();
+        for (i, &a) in forms.iter().enumerate() {
+            form_genes |= a;
+            for (j, &b) in forms.iter().enumerate().skip(i + 1) {
+                pool.push(a | b);
+                for &c in &forms[j + 1..] {
+                    pool.push(a | b | c);
+                }
+            }
+        }
+    }
     let mut best = f64::INFINITY;
     let mut stale = 0;
     let mut generations = 0;
@@ -324,8 +348,22 @@ pub fn run(
             .total_cmp(&y.score())
             .then(x.estimated_words.cmp(&y.estimated_words))
     });
+    let form_probe = archive
+        .into_iter()
+        .filter(|c| c.genes != 0 && c.genes & !form_genes == 0)
+        .filter(|c| cap.is_none_or(|cap| c.estimated_cycles as f64 <= cap))
+        .min_by(|a, b| {
+            if cap.is_some() {
+                a.estimated_area
+                    .total_cmp(&b.estimated_area)
+                    .then(a.estimated_cycles.cmp(&b.estimated_cycles))
+            } else {
+                a.score().total_cmp(&b.score())
+            }
+        });
     Ok(Search {
         front,
+        form_probe,
         evaluated: seen.len(),
         generations,
     })

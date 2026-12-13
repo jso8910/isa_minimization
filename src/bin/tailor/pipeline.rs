@@ -107,6 +107,27 @@ pub(super) fn inspect(binding: &Path, core: &Path) -> Result<Value> {
 pub const FILLER: u32 = 0xe1a0_0000; // MOV r0,r0 is part of the ARM lowering basis.
 pub const LAUNCH: u32 = 0xea00_3ffe; // B from reset address zero to the ELF entry.
 pub const MANIFEST: &str = "pipeline-binding.json";
+pub const MAPPING_FILE: &str = "pipeline-mapping.json";
+
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Mapping {
+    Fast,
+    #[default]
+    Standard,
+}
+
+impl Mapping {
+    fn load(dir: &Path) -> Result<Self> {
+        match fs::read(dir.join(MAPPING_FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::Fast),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
 
 /// Save the logs for both proven and rejected transformations.
 fn run(dir: &Path, program: &str, args: &[&str], log: &str, deadline: Instant) -> Result<String> {
@@ -222,6 +243,7 @@ pub(super) struct Model {
     fields: fields::Fields,
     base: Id,
     trace: OnceLock<Option<trace::Discovery>>,
+    mapping: Mapping,
     output: PathBuf,
 }
 
@@ -234,10 +256,11 @@ impl Model {
         base: Id,
         lib: &Path,
         end: Instant,
+        mapping: Mapping,
     ) -> Result<Self> {
         let design = netlist::Design::load(input, &binding)?;
         let fields = fields::Fields::discover(&design, &binding, bdd, base)?;
-        let baseline = map(&design, &[], output, "baseline", lib, end)?;
+        let baseline = map(&design, &[], output, "baseline", lib, end, mapping)?;
         Ok(Self {
             design,
             binding,
@@ -246,6 +269,7 @@ impl Model {
             fields,
             base,
             trace: OnceLock::new(),
+            mapping,
             output: output.into(),
         })
     }
@@ -270,7 +294,7 @@ impl Model {
             let edits = cells.into_iter().map(Edit::Remove).collect::<Vec<_>>();
             let candidate = (|| {
                 taint::certify(&self.design, &self.binding, &edits, bdd, legal, &dir, end)?;
-                let area = map(&self.design, &edits, &dir, "anchor", lib, end)?;
+                let area = map(&self.design, &edits, &dir, "anchor", lib, end, self.mapping)?;
                 check_partition(
                     &self.output.join("baseline-mapped.json"),
                     &dir.join("anchor-mapped.json"),
@@ -311,27 +335,35 @@ impl Model {
         legal: Id,
         lib: &Path,
         end: Instant,
-    ) -> Result<(f64, Vec<Edit>, usize)> {
+    ) -> Result<(f64, Vec<Edit>, usize, usize)> {
         let certificate = self.applicable(bdd, legal);
         let mut selected = Selection {
             edits: certificate.map_or_else(Vec::new, |c| c.edits.clone()),
             area: certificate.map_or(self.baseline, |c| c.area),
             proof: None,
         };
+        fs::create_dir_all(dir)?;
+        let before_precision = selected.edits.len();
+        if legal != self.base && remaining(end)? >= 42 {
+            let until = Instant::now() + Duration::from_secs((remaining(end)? / 3).min(86));
+            self.try_precision(dir, bdd, legal, lib, &mut selected, until);
+        }
+        let precision = selected.edits.len() - before_precision;
         let mut proposed = selected.edits.clone();
         proposed.extend(
             self.fields
                 .for_policy(bdd, legal)
                 .into_iter()
                 .filter(|t| {
-                    !selected
-                        .edits
-                        .iter()
-                        .any(|r| r.removed() == Some(t.cell.as_str()))
+                    !selected.edits.iter().any(|r| match r {
+                        Edit::Remove(name) => name == &t.cell,
+                        Edit::Tie(prior) => {
+                            prior.cell == t.cell && prior.pin == t.pin && prior.index == t.index
+                        }
+                    })
                 })
                 .map(Edit::Tie),
         );
-        fs::create_dir_all(dir)?;
         if proposed.len() > selected.edits.len() {
             let trial = dir.join("field-attempt");
             let until = Instant::now() + Duration::from_secs((remaining(end)? / 3).max(1));
@@ -341,8 +373,7 @@ impl Model {
                 selected.accept(proposed, area, trial, method);
             }
         }
-        let before_trace = selected.edits.len();
-        // Keep enough time to map or certify the last successful proposal.
+        let before_trace = selected.edits.len(); // Keep enough time to map or certify the last successful proposal.
         if legal != self.base && remaining(end)? >= 20 {
             let until = Instant::now() + Duration::from_secs(remaining(end)? / 2);
             if let Err(e) = self.try_trace(dir, bdd, legal, lib, &mut selected, until) {
@@ -352,7 +383,15 @@ impl Model {
         let Selection { edits, proof, .. } = selected;
         let traced = edits.len() - before_trace;
         crate::write(&dir.join("pipeline-edits.json"), &edits)?;
-        let area = map(&self.design, &edits, dir, "core_resynthesized", lib, end)?;
+        let area = map(
+            &self.design,
+            &edits,
+            dir,
+            "core_resynthesized",
+            lib,
+            end,
+            self.mapping,
+        )?;
         check_partition(
             &self.output.join("baseline-mapped.json"),
             &dir.join("core_resynthesized-mapped.json"),
@@ -384,7 +423,41 @@ impl Model {
             ProofMethod::Taint
         };
         crate::write(&dir.join("pipeline-proof.json"), &method)?;
-        Ok((area, edits, traced))
+        Ok((area, edits, traced, precision))
+    }
+
+    fn try_precision(
+        &self,
+        dir: &Path,
+        bdd: &Bdd,
+        legal: Id,
+        lib: &Path,
+        selected: &mut Selection,
+        end: Instant,
+    ) {
+        for (attempt, group) in self
+            .design
+            .precision_proposals(&selected.edits)
+            .into_iter()
+            .enumerate()
+        {
+            let Ok(time) = remaining(end) else {
+                break;
+            };
+            if time < 8 {
+                break;
+            }
+            let mut proposed = selected.edits.clone();
+            proposed.extend(group.into_iter().map(Edit::Tie));
+            let trial = dir.join(format!("precision-attempt-{attempt}"));
+            let stop = Instant::now() + Duration::from_secs(time.min(42));
+            if let Some((area, method)) =
+                self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, stop)
+            {
+                selected.accept(proposed, area, trial, method);
+                break;
+            }
+        }
     }
 
     fn try_trace(
@@ -420,6 +493,35 @@ impl Model {
             return Ok(());
         }
         crate::write(&sample.join("proposals.json"), &groups)?;
+        if groups.len() > 8 && remaining(end).is_ok_and(|t| t >= 18) {
+            // Screen before building a large edit miter. The screen includes
+            // reset cycles so early taint cannot veto a batch of otherwise
+            // constant signals.
+            let stop = Instant::now() + Duration::from_secs((remaining(end)? / 3).min(22));
+            let screen = sample.join("counterexamples");
+            match trace::screen_wires(
+                &self.design,
+                &self.binding,
+                bdd,
+                legal,
+                &groups,
+                &screen,
+                stop,
+            ) {
+                Ok(rejected) => {
+                    groups = groups
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, g)| (!rejected.contains(&i)).then_some(g))
+                        .collect();
+                    crate::write(&sample.join("screened.json"), &groups)?;
+                }
+                Err(e) => eprintln!("Pipeline trace screen inconclusive: {e}"),
+            }
+        }
+        if groups.is_empty() {
+            return Ok(());
+        }
         let mut queue = VecDeque::from([(0, groups.len())]);
         for attempt in 0..8 {
             let Some((lo, hi)) = queue.pop_front() else {
@@ -438,35 +540,6 @@ impl Model {
             {
                 selected.accept(proposed, area, trial, method);
                 continue;
-            }
-            if attempt == 0 && groups.len() > 8 && remaining(end).is_ok_and(|t| t >= 18) {
-                // Refute rare-but-live wires before retrying smaller batches.
-                let stop = Instant::now() + Duration::from_secs((remaining(end)? / 3).min(18));
-                let screen = sample.join("counterexamples");
-                match trace::refuted_wires(
-                    &self.design,
-                    &self.binding,
-                    bdd,
-                    legal,
-                    &groups,
-                    &screen,
-                    stop,
-                ) {
-                    Ok(rejected) if !rejected.is_empty() => {
-                        groups = groups
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(i, g)| (!rejected.contains(&i)).then_some(g))
-                            .collect();
-                        crate::write(&sample.join("screened.json"), &groups)?;
-                        if !groups.is_empty() {
-                            queue.push_back((0, groups.len()));
-                        }
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Pipeline trace screen inconclusive: {e}"),
-                }
             }
             if hi - lo > 1 {
                 // Keep trying independent groups after a failed batch.
@@ -521,7 +594,7 @@ impl Model {
                     ProofMethod::Miter
                 }
             };
-            let area = map(&self.design, edits, dir, "trial", lib, end)?;
+            let area = map(&self.design, edits, dir, "trial", lib, end, self.mapping)?;
             check_partition(
                 &self.output.join("baseline-mapped.json"),
                 &dir.join("trial-mapped.json"),
@@ -567,6 +640,7 @@ fn map(
     name: &str,
     lib: &Path,
     end: Instant,
+    method: Mapping,
 ) -> Result<f64> {
     fs::create_dir_all(dir)?;
     crate::write(
@@ -576,9 +650,13 @@ fn map(
     let lib = lib.canonicalize()?;
     let lib = lib.to_str().context("Liberty path is not UTF-8")?;
     ensure!(!lib.contains(['"', '\n', '\r']), "unsupported Liberty path");
+    let abc = match method {
+        Mapping::Fast => "abc -fast",
+        Mapping::Standard => "abc",
+    };
     let mapping = |top: &str| {
         format!(
-            "synth -top {top} -noabc\ndfflibmap -liberty \"{lib}\"\nabc -fast -liberty \"{lib}\"\nclean\n"
+            "synth -top {top} -noabc\ndfflibmap -liberty \"{lib}\"\n{abc} -liberty \"{lib}\"\nclean\n"
         )
     };
 
