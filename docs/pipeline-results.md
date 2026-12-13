@@ -212,5 +212,7 @@ The late-selector regression in `tests/fixtures/pipeline-late-selector.v`
 exercises a selector two registers beyond decode with data-dependent stalls.
 It checks that trace discovery removes mapped logic beyond what the decode
 pass removes and that the same edit fails under the broader policy.
-It also checks a reconvergent edit using the exact miter and a rejected
+With odd instruction words excluded, the fixture mapped from 437.304 to
+395.010 Nangate units. Eight of the nine accepted pin ties came from
+the trace pass. The regression also checks a reconvergent edit using the exact miter and a rejected
 edit to architectural state that is written during reset.
