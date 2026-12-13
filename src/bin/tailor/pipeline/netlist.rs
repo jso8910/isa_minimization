@@ -493,6 +493,10 @@ impl Design {
         self.protected.contains(name)
     }
 
+    pub fn can_tie(&self, name: &str, cell: &Cell, pin: &str) -> bool {
+        !self.protected(name) && (!cell.state() || pin == "D") && cell.input_pins.contains(pin)
+    }
+
     pub fn validate_edits(&self, edits: &[Edit]) -> Result<()> {
         self.seeds(edits.iter().filter_map(Edit::removed))?;
         let mut positions = HashSet::new();
@@ -505,18 +509,14 @@ impl Design {
                 .get(&t.cell)
                 .with_context(|| format!("unknown edited cell {}", t.cell))?;
             ensure!(
-                !cell.state() && !self.protected(&t.cell),
-                "tie on state or protected cell {}",
+                self.can_tie(&t.cell, cell, &t.pin),
+                "tie on protected logic, a non-input pin, or a state control of {}",
                 t.cell
             );
             cell.pins
                 .get(&t.pin)
                 .and_then(|bits| bits.get(t.index))
                 .context("invalid tie location")?;
-            ensure!(
-                cell.input_pins.contains(&t.pin),
-                "tie must target a cell input"
-            );
             ensure!(
                 positions.insert((&t.cell, &t.pin, t.index)),
                 "multiple ties on the same input"

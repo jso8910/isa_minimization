@@ -28,6 +28,15 @@
   as external tools, with the notices listed below. ABC's PDR engine certifies
   the absence of a reachable observable difference. The branch uses its
   engine directly through a generated AIGER model.
+- Codex implemented post-decode trace proposals in
+  `src/bin/tailor/pipeline/trace.rs`. It reuses TAILOR's BDD to generate legal
+  input streams and uses Verilator, credited below, to sample the elaborated
+  graph. Its directed late-selector RTL regression is original. Sampling
+  provides hypotheses for the PDR proof. A multi-output PDR screen looks for
+  counterexamples to sampled constants. Codex wrote the generated harnesses
+  for the screen and the exact two-copy miter in `src/bin/tailor/pipeline/miter.rs`.
+  Both use the same external Yosys/ABC tools. No simulator, solver, or miter
+  implementation code was imported.
 - Aaron R. Bradley, [SAT-Based Model Checking without Unrolling](https://theory.stanford.edu/~arbrad/papers/IC3.pdf),
   VMCAI 2011, pp. 70–87, DOI
   [10.1007/978-3-642-18275-4_7](https://doi.org/10.1007/978-3-642-18275-4_7).

@@ -30,7 +30,10 @@ A field comparison is false outside forms declaring that field. Scope negation e
 
 ## Computational completeness
 
-The language can describe impossible machines. The tool rejects policies that remove any instruction in its constructive fallback basis. The GA applies this check before search. `isa/basis.json` selects only that basis. It includes conditional B, unshifted arithmetic and logic, single-bit shifts, indirect MOV to PC, and byte/word memory access. See `lower::basis` for exact masks.
+The language can describe machines that cannot run general programs.
+Automatic search and C rewriting require the constructive fallback basis.
+Pipeline `specialize --hardware-only` accepts any nonempty encoding subset
+and reports the basis check separately. `isa/basis.json` selects only that basis. It includes conditional B, unshifted arithmetic and logic, single-bit shifts, indirect MOV to PC, and byte/word memory access. See `lower::basis` for exact masks.
 
 For example, subtract a register from itself to obtain zero. Complement zero, double it, then complement again to obtain one. Shift and add to build any constant. XOR can use OR, AND and complement. This permits removing the entire immediate data-processing form or every EOR.
 

@@ -8,13 +8,15 @@ use std::{
     path::Path,
 };
 
-pub fn structural(path: &Path, module: &str) -> Result<Value> {
+pub fn structural(path: &Path, module: &str, expect_protected: bool) -> Result<Value> {
     let mapped: Value = serde_json::from_slice(&fs::read(path)?)?;
     let top = &mapped["modules"][module];
     let protected = format!("{module}_tailor_protected");
-    let frozen = mapped["modules"][&protected]["cells"]
-        .as_object()
-        .context("missing mapped control partition")?;
+    let frozen = mapped["modules"][&protected]["cells"].as_object();
+    ensure!(
+        !expect_protected || frozen.is_some(),
+        "missing mapped control partition"
+    );
     let cells = top["cells"].as_object().context("missing mapped cells")?;
     let mut drivers = HashMap::new();
     let ports = top["ports"].as_object().context("missing mapped ports")?;
@@ -44,8 +46,10 @@ pub fn structural(path: &Path, module: &str) -> Result<Value> {
         );
     }
     let mut reached = HashSet::new();
+    let mut partitions = 0;
     for (name, cell) in cells {
         if cell["type"] == protected {
+            partitions += 1;
             reached.insert(name);
             work.extend(pins(cell, "input"));
         }
@@ -73,9 +77,7 @@ pub fn structural(path: &Path, module: &str) -> Result<Value> {
         "unreferenced mapped cells: {:?}",
         unreferenced
     );
-    Ok(
-        json!({"outside_protected_cells":reached.len().saturating_sub(1),
-        "protected_cells":frozen.len(),
-        "unreferenced_outside_protected_cells":unreferenced.len()}),
-    )
+    Ok(json!({"outside_protected_cells":reached.len() - partitions,
+        "protected_cells":frozen.map_or(0, |cells| cells.len()),
+        "unreferenced_outside_protected_cells":unreferenced.len()}))
 }

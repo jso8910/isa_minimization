@@ -3,18 +3,22 @@ mod audit;
 pub(super) mod board;
 mod fields;
 pub(super) mod jobs;
+mod miter;
 mod netlist;
 mod taint;
+mod trace;
 use crate::{bdd::Bdd, bdd::Id, proof, remaining};
 use anyhow::{Context, Result, ensure};
 use netlist::Edit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,11 +80,28 @@ impl Binding {
 pub(super) fn inspect(binding: &Path, core: &Path) -> Result<Value> {
     let binding = Binding::load(binding)?;
     let design = netlist::Design::load(core, &binding)?;
-    Ok(
-        json!({"module":binding.module,"decode_bits":design.net(&binding.decode_word)?.len(),
-        "elaborated_cells":design.cells.len(),"protected_cells":design.protected_count(),
-        "resource_proposals":design.proposals()?}),
-    )
+    let mut editable = 0;
+    let mut state = 0;
+    for (name, cell) in &design.cells {
+        for pin in &cell.input_pins {
+            if design.can_tie(name, cell, pin) {
+                let width = cell.pin(pin).len();
+                editable += width;
+                if cell.state() {
+                    state += width;
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "module": binding.module,
+        "decode_bits": design.net(&binding.decode_word)?.len(),
+        "elaborated_cells": design.cells.len(),
+        "protected_cells": design.protected_count(),
+        "editable_input_bits": editable,
+        "editable_state_input_bits": state,
+        "resource_proposals": design.proposals()?
+    }))
 }
 
 pub const FILLER: u32 = 0xe1a0_0000; // MOV r0,r0 is part of the ARM lowering basis.
@@ -120,12 +141,53 @@ fn yosys(dir: &Path, name: &str, body: &str, deadline: Instant) -> Result<String
     )
 }
 
+fn formal_aig(dir: &Path, files: &str, top: &str, end: Instant) -> Result<()> {
+    yosys(
+        dir,
+        "induction-build",
+        &format!(
+            "{files}\nprep -top {top} -flatten\nasync2sync\nformalff -clk2ff\nchformal -lower\n\
+             opt -full\ntechmap\nopt -fast\nsimplemap\ndffunmap\naigmap\nsetundef -zero\n\
+             opt_clean\nwrite_aiger -zinit -B sequential.aig\n"
+        ),
+        end,
+    )?;
+    Ok(())
+}
+
 pub(super) fn check_fetch(bdd: &Bdd, legal: Id) -> Result<()> {
     ensure!(
         bdd.test(legal, FILLER) && bdd.test(legal, LAUNCH),
         "pipeline board requires the legal reset branch and speculative filler"
     );
     Ok(())
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProofMethod {
+    #[default]
+    Taint,
+    Miter,
+}
+
+impl ProofMethod {
+    fn certify(
+        self,
+        design: &netlist::Design,
+        binding: &Binding,
+        edits: &[Edit],
+        bdd: &Bdd,
+        legal: Id,
+        dir: &Path,
+        end: Instant,
+    ) -> Result<()> {
+        let prove = match self {
+            Self::Taint => taint::certify,
+            Self::Miter => miter::certify,
+        };
+        prove(design, binding, edits, bdd, legal, dir, end)
+    }
 }
 
 /// Each edit replaces a group of structural resources. A certificate for a
@@ -136,12 +198,30 @@ struct Certificate {
     area: f64,
 }
 
+struct Selection {
+    edits: Vec<Edit>,
+    area: f64,
+    proof: Option<(PathBuf, ProofMethod)>,
+}
+
+impl Selection {
+    fn accept(&mut self, edits: Vec<Edit>, area: f64, dir: PathBuf, method: ProofMethod) {
+        *self = Self {
+            edits,
+            area,
+            proof: Some((dir, method)),
+        };
+    }
+}
+
 pub(super) struct Model {
     design: netlist::Design,
     pub binding: Binding,
     pub baseline: f64,
     certificates: Vec<Certificate>,
     fields: fields::Fields,
+    base: Id,
+    trace: OnceLock<Option<trace::Discovery>>,
     output: PathBuf,
 }
 
@@ -164,6 +244,8 @@ impl Model {
             baseline,
             certificates: vec![],
             fields,
+            base,
+            trace: OnceLock::new(),
             output: output.into(),
         })
     }
@@ -193,6 +275,7 @@ impl Model {
                     &self.output.join("baseline-mapped.json"),
                     &dir.join("anchor-mapped.json"),
                     &self.binding.module,
+                    self.design.protected_count() != 0,
                 )?;
                 Ok::<_, anyhow::Error>(area)
             })();
@@ -228,86 +311,233 @@ impl Model {
         legal: Id,
         lib: &Path,
         end: Instant,
-    ) -> Result<(f64, Vec<Edit>)> {
-        let resources = self
-            .applicable(bdd, legal)
-            .map_or(&[][..], |c| c.edits.as_slice());
-        let mut proposed = resources.to_vec();
+    ) -> Result<(f64, Vec<Edit>, usize)> {
+        let certificate = self.applicable(bdd, legal);
+        let mut selected = Selection {
+            edits: certificate.map_or_else(Vec::new, |c| c.edits.clone()),
+            area: certificate.map_or(self.baseline, |c| c.area),
+            proof: None,
+        };
+        let mut proposed = selected.edits.clone();
         proposed.extend(
             self.fields
                 .for_policy(bdd, legal)
                 .into_iter()
                 .filter(|t| {
-                    !resources
+                    !selected
+                        .edits
                         .iter()
                         .any(|r| r.removed() == Some(t.cell.as_str()))
                 })
                 .map(Edit::Tie),
         );
         fs::create_dir_all(dir)?;
-        let edits = if proposed.len() > resources.len() {
-            // Leave part of the remaining time for the certified fallback.
+        if proposed.len() > selected.edits.len() {
             let trial = dir.join("field-attempt");
-            let until =
-                Instant::now() + std::time::Duration::from_secs((remaining(end)? / 2).max(1));
-            let try_fields = (|| {
-                taint::certify(
-                    &self.design,
-                    &self.binding,
-                    &proposed,
-                    bdd,
-                    legal,
-                    &trial,
-                    until,
-                )?;
-                let area = map(&self.design, &proposed, &trial, "trial", lib, until)?;
-                check_partition(
-                    &self.output.join("baseline-mapped.json"),
-                    &trial.join("trial-mapped.json"),
-                    &self.binding.module,
-                )?;
-                Ok::<_, anyhow::Error>(area)
-            })();
-            match try_fields {
-                Ok(area)
-                    if area
-                        < self
-                            .applicable(bdd, legal)
-                            .map_or(self.baseline, |c| c.area) =>
-                {
-                    proposed
-                }
-                Ok(_) => resources.to_vec(),
-                Err(e) => {
-                    eprintln!("Rejected proposed field ties: {e}");
-                    resources.to_vec()
-                }
+            let until = Instant::now() + Duration::from_secs((remaining(end)? / 3).max(1));
+            if let Some((area, method)) =
+                self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, until)
+            {
+                selected.accept(proposed, area, trial, method);
             }
-        } else {
-            proposed
-        };
+        }
+        let before_trace = selected.edits.len();
+        // Keep enough time to map or certify the last successful proposal.
+        if legal != self.base && remaining(end)? >= 20 {
+            let until = Instant::now() + Duration::from_secs(remaining(end)? / 2);
+            if let Err(e) = self.try_trace(dir, bdd, legal, lib, &mut selected, until) {
+                eprintln!("Pipeline trace proposals stopped: {e}");
+            }
+        }
+        let Selection { edits, proof, .. } = selected;
+        let traced = edits.len() - before_trace;
         crate::write(&dir.join("pipeline-edits.json"), &edits)?;
         let area = map(&self.design, &edits, dir, "core_resynthesized", lib, end)?;
         check_partition(
             &self.output.join("baseline-mapped.json"),
             &dir.join("core_resynthesized-mapped.json"),
             &self.binding.module,
+            self.design.protected_count() != 0,
         )?;
         fs::copy(
             dir.join("core_resynthesized-input.json"),
             dir.join("core_specialized.json"),
         )?;
         source(dir, &edits, &dir.join("core_specialized.v"), end)?;
-        if edits.iter().any(|e| matches!(e, Edit::Tie(_))) {
-            // This exact edit list and predicate already passed the field
-            // proof. Mapping cannot change its elaborated witness.
-            for artifact in ["induction-model.json", "induction.sv", "proof.log"] {
-                fs::copy(dir.join("field-attempt").join(artifact), dir.join(artifact))?;
+        let method = if let Some((trial, method)) = proof {
+            // Mapping does not change the already certified elaborated witness.
+            let (trial, artifacts) = match method {
+                ProofMethod::Taint => {
+                    (trial, ["induction-model.json", "induction.sv", "proof.log"])
+                }
+                ProofMethod::Miter => (
+                    trial.join("miter-attempt"),
+                    ["miter.json", "miter.sv", "proof.log"],
+                ),
+            };
+            for artifact in artifacts {
+                fs::copy(trial.join(artifact), dir.join(artifact))?;
             }
+            method
         } else {
             taint::certify(&self.design, &self.binding, &edits, bdd, legal, dir, end)?;
+            ProofMethod::Taint
+        };
+        crate::write(&dir.join("pipeline-proof.json"), &method)?;
+        Ok((area, edits, traced))
+    }
+
+    fn try_trace(
+        &self,
+        dir: &Path,
+        bdd: &Bdd,
+        legal: Id,
+        lib: &Path,
+        selected: &mut Selection,
+        end: Instant,
+    ) -> Result<()> {
+        let Some(discovery) = self.trace.get_or_init(|| {
+            match trace::Discovery::new(
+                &self.design,
+                &self.binding,
+                bdd,
+                self.base,
+                self.output.join("pipeline-trace"),
+                end,
+            ) {
+                Ok(trace) => trace,
+                Err(e) => {
+                    eprintln!("Pipeline trace discovery unavailable: {e}");
+                    None
+                }
+            }
+        }) else {
+            return Ok(());
+        };
+        let sample = dir.join("trace-sample");
+        let mut groups = discovery.propose(bdd, legal, &sample, &selected.edits, end)?;
+        if groups.is_empty() {
+            return Ok(());
         }
-        Ok((area, edits))
+        crate::write(&sample.join("proposals.json"), &groups)?;
+        let mut queue = VecDeque::from([(0, groups.len())]);
+        for attempt in 0..8 {
+            let Some((lo, hi)) = queue.pop_front() else {
+                break;
+            };
+            let time = end.saturating_duration_since(Instant::now()).as_secs();
+            if time < 5 {
+                break;
+            }
+            let mut proposed = selected.edits.clone();
+            proposed.extend(groups[lo..hi].iter().flatten().cloned().map(Edit::Tie));
+            let trial = dir.join(format!("trace-attempt-{attempt}"));
+            let stop = Instant::now() + Duration::from_secs((time / 2).max(5));
+            if let Some((area, method)) =
+                self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, stop)
+            {
+                selected.accept(proposed, area, trial, method);
+                continue;
+            }
+            if attempt == 0 && groups.len() > 8 && remaining(end).is_ok_and(|t| t >= 18) {
+                // Refute rare-but-live wires before retrying smaller batches.
+                let stop = Instant::now() + Duration::from_secs((remaining(end)? / 3).min(18));
+                let screen = sample.join("counterexamples");
+                match trace::refuted_wires(
+                    &self.design,
+                    &self.binding,
+                    bdd,
+                    legal,
+                    &groups,
+                    &screen,
+                    stop,
+                ) {
+                    Ok(rejected) if !rejected.is_empty() => {
+                        groups = groups
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, g)| (!rejected.contains(&i)).then_some(g))
+                            .collect();
+                        crate::write(&sample.join("screened.json"), &groups)?;
+                        if !groups.is_empty() {
+                            queue.push_back((0, groups.len()));
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("Pipeline trace screen inconclusive: {e}"),
+                }
+            }
+            if hi - lo > 1 {
+                // Keep trying independent groups after a failed batch.
+                let mid = lo + (hi - lo) / 2;
+                queue.extend([(lo, mid), (mid, hi)]);
+            }
+        }
+        Ok(())
+    }
+
+    fn try_edits(
+        &self,
+        dir: &Path,
+        bdd: &Bdd,
+        legal: Id,
+        lib: &Path,
+        edits: &[Edit],
+        area_limit: f64,
+        end: Instant,
+    ) -> Option<(f64, ProofMethod)> {
+        let measured = (|| {
+            let time = remaining(end)?;
+            let taint_end = if time >= 35 {
+                Instant::now() + Duration::from_secs(time * 2 / 3)
+            } else {
+                end
+            };
+            let method = match taint::certify(
+                &self.design,
+                &self.binding,
+                edits,
+                bdd,
+                legal,
+                dir,
+                taint_end,
+            ) {
+                Ok(()) => ProofMethod::Taint,
+                Err(err) => {
+                    if time < 35 || remaining(end)? < 10 {
+                        return Err(err);
+                    }
+                    miter::certify(
+                        &self.design,
+                        &self.binding,
+                        edits,
+                        bdd,
+                        legal,
+                        &dir.join("miter-attempt"),
+                        end,
+                    )
+                    .with_context(|| format!("taint proof was inconclusive ({err})"))?;
+                    ProofMethod::Miter
+                }
+            };
+            let area = map(&self.design, edits, dir, "trial", lib, end)?;
+            check_partition(
+                &self.output.join("baseline-mapped.json"),
+                &dir.join("trial-mapped.json"),
+                &self.binding.module,
+                self.design.protected_count() != 0,
+            )?;
+            crate::write(&dir.join("trial-area.json"), &area)?;
+            Ok::<_, anyhow::Error>((area, method))
+        })();
+        match measured {
+            Ok((area, method)) => (area < area_limit).then_some((area, method)),
+            Err(e) => {
+                eprintln!("Rejected pipeline edit batch in {}: {e}", dir.display());
+                None
+            }
+        }
     }
 }
 
@@ -343,6 +573,67 @@ fn map(
         &dir.join(format!("{name}-input.json")),
         &design.abstracted(edits)?,
     )?;
+    let lib = lib.canonicalize()?;
+    let lib = lib.to_str().context("Liberty path is not UTF-8")?;
+    ensure!(!lib.contains(['"', '\n', '\r']), "unsupported Liberty path");
+    let mapping = |top: &str| {
+        format!(
+            "synth -top {top} -noabc\ndfflibmap -liberty \"{lib}\"\nabc -fast -liberty \"{lib}\"\nclean\n"
+        )
+    };
+
+    if design.protected_count() == 0 {
+        // A binding can protect a direct port or flop output. Its value
+        // is still observed by the proof, but there is no submod to map.
+        yosys(
+            dir,
+            &format!("{name}-datapath"),
+            &format!(
+                "read_json {name}-input.json\n{}write_json {name}-linked.json\n",
+                mapping(&design.module)
+            ),
+            end,
+        )?;
+    } else {
+        map_partitioned(design, edits, dir, name, mapping, end)?;
+    }
+    let text = yosys(
+        dir,
+        name,
+        &format!(
+            "read_json {name}-linked.json\nread_liberty -lib -ignore_miss_func -ignore_miss_dir \"{lib}\"\n\
+         hierarchy -check -top {}\ncheck -assert\nstat -liberty \"{lib}\"\n\
+         write_verilog -noattr {name}.v\nwrite_json {name}-mapped.json\n",
+            design.module
+        ),
+        end,
+    )?;
+    let area = text
+        .lines()
+        .filter(|line| line.contains("Chip area for"))
+        .next_back()
+        .context("missing area in synthesis log")?
+        .split_whitespace()
+        .last()
+        .context("missing area value")?
+        .parse()?;
+    let counts = audit::structural(
+        &dir.join(format!("{name}-mapped.json")),
+        &design.module,
+        design.protected_count() != 0,
+    )?;
+    crate::write(&dir.join(format!("{name}-logic-audit.json")), &counts)?;
+    Ok(area)
+}
+
+fn map_partitioned(
+    design: &netlist::Design,
+    edits: &[Edit],
+    dir: &Path,
+    name: &str,
+    mapping: impl Fn(&str) -> String,
+    end: Instant,
+) -> Result<()> {
     crate::write(&dir.join("before-partition.json"), &design.raw)?;
     // Extract once on the original graph. Even formerly shared outputs
     // stay in the protected interface when an edit drops their users.
@@ -361,15 +652,6 @@ fn map(
         controls.is_object(),
         "missing protected logic after partitioning"
     );
-    let lib = lib.canonicalize()?;
-    let lib = lib.to_str().context("Liberty path is not UTF-8")?;
-    ensure!(!lib.contains(['"', '\n', '\r']), "unsupported Liberty path");
-    let mapping = |top: &str| {
-        format!(
-            "synth -top {top} -noabc\ndfflibmap -liberty \"{lib}\"\nabc -fast -liberty \"{lib}\"\nclean\n"
-        )
-    };
-
     // Map the original control partition alone. Keeping it opaque while
     // mapping the rest prevents ABC's context and gate numbering from
     // choosing different implementations of the protected control logic.
@@ -405,29 +687,7 @@ fn map(
         serde_json::from_slice(&fs::read(dir.join(format!("{name}-datapath.json")))?)?;
     top["modules"][&protected] = control_map["modules"][&protected].clone();
     crate::write(&dir.join(format!("{name}-linked.json")), &top)?;
-    let text = yosys(
-        dir,
-        name,
-        &format!(
-            "read_json {name}-linked.json\nread_liberty -lib -ignore_miss_func -ignore_miss_dir \"{lib}\"\n\
-         hierarchy -check -top {}\ncheck -assert\nstat -liberty \"{lib}\"\n\
-         write_verilog -noattr {name}.v\nwrite_json {name}-mapped.json\n",
-            design.module
-        ),
-        end,
-    )?;
-    let area = text
-        .lines()
-        .filter(|line| line.contains("Chip area for"))
-        .next_back()
-        .context("missing area in synthesis log")?
-        .split_whitespace()
-        .last()
-        .context("missing area value")?
-        .parse()?;
-    let counts = audit::structural(&dir.join(format!("{name}-mapped.json")), &design.module)?;
-    crate::write(&dir.join(format!("{name}-logic-audit.json")), &counts)?;
-    Ok(area)
+    Ok(())
 }
 
 fn legality(bdd: &Bdd, root: Id) -> String {
@@ -436,7 +696,10 @@ fn legality(bdd: &Bdd, root: Id) -> String {
 
 // The isolated mapper gives the protected module deterministic cell and
 // wire names. Compare the entire encoded circuit and its port interface.
-fn check_partition(original: &Path, specialized: &Path, top: &str) -> Result<()> {
+fn check_partition(original: &Path, specialized: &Path, top: &str, expected: bool) -> Result<()> {
+    if !expected {
+        return Ok(());
+    }
     let protected = format!("{top}_tailor_protected");
     let reference: Value = serde_json::from_slice(&fs::read(original)?)?;
     let variant: Value = serde_json::from_slice(&fs::read(specialized)?)?;
@@ -470,10 +733,10 @@ mod tests {
                 "port_directions":{"A":"input","B":"input","Y":"output"}}}
         }}});
         crate::write(&a, &value)?;
-        check_partition(&a, &a, "demo")?;
+        check_partition(&a, &a, "demo", true)?;
         value["modules"]["demo_tailor_protected"]["cells"]["u"]["type"] = json!("OR2_X1");
         crate::write(&b, &value)?;
-        assert!(check_partition(&a, &b, "demo").is_err());
+        assert!(check_partition(&a, &b, "demo", true).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

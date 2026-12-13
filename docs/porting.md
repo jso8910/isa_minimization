@@ -65,3 +65,8 @@ at 0xffff0000 and 0xffff0004. The ISA excludes self-modifying code,
 asynchronous exceptions, and Thumb execution. See [ISA coverage](isa.md)
 and [pipeline specialization](pipeline-support.md) for the proof and
 speculative-fetch contracts.
+
+The post-decode proposal pass in `src/bin/tailor/pipeline/trace.rs`
+uses the existing binding and legal-word predicate. A new core under the
+same port contract requires no trace code or manual stage-by-stage liveness
+annotations. This pass uses Verilator with timing support.

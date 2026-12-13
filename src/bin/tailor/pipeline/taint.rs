@@ -3,9 +3,9 @@
 //! values are read from the original model with arbitrary resource results.
 //! The actual original behavior is a subset of this nondeterministic model.
 use super::{
-    Binding, check_fetch, legality,
+    Binding, formal_aig, legality,
     netlist::{Bit, Cell, Design, Edit},
-    run, yosys,
+    run,
 };
 use crate::bdd::{Bdd, Id};
 use anyhow::{Result, ensure};
@@ -27,7 +27,7 @@ pub fn certify(
     dir: &Path,
     end: Instant,
 ) -> Result<()> {
-    check_fetch(bdd, legal)?;
+    ensure!(legal != 0, "pipeline proof requires a nonempty policy");
     fs::create_dir_all(dir)?;
     let mut witness = Witness::new(design, binding, edits)?;
     let (mut model, free_width) = design.abstract_reference(edits)?;
@@ -42,10 +42,10 @@ pub fn certify(
     }
     crate::write(&dir.join("induction-model.json"), &model)?;
     fs::write(dir.join("induction.sv"), hdl)?;
-    yosys(
+    formal_aig(
         dir,
-        "induction-build",
-        "read_json induction-model.json\nread_verilog -formal -sv induction.sv\n         prep -top tailor_induction -flatten\nasync2sync\nformalff -clk2ff\nchformal -lower\n         opt -full\ntechmap\nopt -fast\nsimplemap\ndffunmap\naigmap\nsetundef -zero\nopt_clean\n         write_aiger -zinit -B sequential.aig\n",
+        "read_json induction-model.json\nread_verilog -formal -sv induction.sv",
+        "tailor_induction",
         end,
     )?;
     let report = run(
@@ -87,13 +87,20 @@ impl<'a> Witness<'a> {
         for e in edits {
             if let Edit::Tie(t) = e {
                 ties.insert((t.cell.as_str(), t.pin.as_str(), t.index), t.value);
-                affected.extend(
-                    design.cells[&t.cell]
-                        .outputs
-                        .iter()
-                        .copied()
-                        .filter(|b| matches!(b, Bit::Net(_))),
-                );
+                let cell = &design.cells[&t.cell];
+                if cell.state() {
+                    let q = cell.pin("Q")[t.index];
+                    if matches!(q, Bit::Net(_)) && !cut.contains(&q) {
+                        affected.insert(q);
+                    }
+                } else {
+                    affected.extend(
+                        cell.outputs
+                            .iter()
+                            .copied()
+                            .filter(|b| matches!(b, Bit::Net(_))),
+                    );
+                }
             }
         }
         let affected = design.reachable(affected, &cut, false);
@@ -173,19 +180,25 @@ impl<'a> Witness<'a> {
         state: usize,
         lines: &mut String,
         observations: &mut Vec<String>,
+        during_reset: &mut Vec<String>,
     ) {
         if c.outputs.iter().all(|b| self.seeds.contains(b)) {
             return;
         }
         if c.state() {
-            let d = c.pin("D");
-            let q = c.pin("Q");
             let mut state_bits = vec![];
-            for (&q, &d) in q.iter().zip(d) {
-                if self.cut.contains(&q) && self.affected.contains(&d) {
-                    observations.push(self.tag(d));
+            for (i, &q) in c.pin("Q").iter().enumerate() {
+                let d = self.pin_tag(name, c, "D", i);
+                if self.cut.contains(&q) && d != "1'b0" {
+                    // A synchronous flop still samples D while reset is
+                    // asserted. Only an asynchronous reset masks this cut.
+                    if c.kind == "$adff" {
+                        observations.push(d);
+                    } else {
+                        during_reset.push(d);
+                    }
                 } else if self.affected.contains(&q) {
-                    state_bits.push((self.tag(q), self.tag(d)));
+                    state_bits.push((self.tag(q), d));
                 }
             }
             if !state_bits.is_empty() {
@@ -257,8 +270,9 @@ impl<'a> Witness<'a> {
     fn emit(&mut self, bdd: &Bdd, legal: Id, free_width: usize) -> Result<String> {
         let mut body = String::new();
         let mut observations = vec![];
+        let mut during_reset = vec![];
         for (i, (name, c)) in self.design.cells.iter().enumerate() {
-            self.cell(name, c, i, &mut body, &mut observations);
+            self.cell(name, c, i, &mut body, &mut observations, &mut during_reset);
         }
         let a = self.binding;
         for n in a.protected_controls.iter().chain([
@@ -277,8 +291,13 @@ impl<'a> Witness<'a> {
         let store = self.any(self.design.net(&a.memory.write_data)?);
         let rd = self.value(self.design.net(&a.memory.read_enable)?[0]);
         let wr = self.value(self.design.net(&a.memory.write_enable)?[0]);
-        let word = self.vector(&self.design.net(&a.decode_word)?);
-        let valid = self.value(self.design.net(&a.decode_valid)?[0]);
+        let decode = self.design.net(&a.decode_word)?;
+        let decode_taint = self.any(decode.iter().copied());
+        let word = self.vector(&decode);
+        let valid_bits = self.design.net(&a.decode_valid)?;
+        let valid = self.value(valid_bits[0]);
+        observations.push(self.any(valid_bits));
+        let always = Self::tags_or(during_reset);
         writeln!(
             body,
             "wire fetch_legal, decode_legal;
@@ -289,8 +308,9 @@ impl<'a> Witness<'a> {
                 past <= 1;
                 if (!past) assume (!{});
                 assume (fetch_legal);
+                assert (!{always});
                 if ({}) begin
-                    if ({valid}) assert (decode_legal);
+                    if ({valid}) assert (decode_legal && !{decode_taint});
                     assert (!({}));
                     if ({rd} || {wr}) assert (!{addr});
                     if ({wr}) assert (!{store});
@@ -356,7 +376,7 @@ impl<'a> Witness<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Memory;
+    use crate::pipeline::{Memory, yosys};
     use std::{process::Command, time::Duration};
 
     #[test]

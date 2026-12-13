@@ -175,3 +175,42 @@ field restrictions. It accepted 1,150 pin ties and kept the arithmetic
 resources, including the short multiply-accumulate used by the fixture.
 Matched mapped area was 35,139.930, a 6.42% reduction. Full mapped replay
 measured 155 → 156 clocks with the same dynamic instruction count.
+
+## Whole-pipeline discovery and fixed policies
+
+The matched baseline is 37,550.954 Nangate units. These policies were
+supplied directly to `specialize`.
+
+| Policy | Mapped area | Area reduction | Verification |
+|---|---:|---:|---|
+| Exclude block transfers and `half_*` forms | 35,569.786 | 5.28% | Unbounded hardware proof and Embench `md5sum` mapped execution |
+| Admit only `0xe1a00001` (MOV r0, r1) | 12,965.638 | 65.47% | Hardware-only unbounded proof, protected-partition check, and independent remapping |
+
+The `md5sum` ELF passed its self-check. The mapped runs agreed on
+output, status, and globals/heap. Baseline and specialized runs took
+2,856,707 and 2,857,770 clocks. The policy leaves multiplication available.
+No arithmetic resource cell was explicitly removed. The test uses the
+Embench-IoT checkout at `09c2ed8c3b7008c95d08b038de4a3f6dc103ed70`.
+
+To reproduce the policies, save these two expressions in separate files.
+
+```json
+{"exclude":[{"form":"block"},{"form":"half*"}]}
+```
+
+```json
+{"exclude":[{"not":{"field":"word","eq":3785359361}}]}
+```
+
+Use `specialize block-half.json --application "$EMBENCH/src/md5sum"`
+for the first and `specialize one-word.json --hardware-only` for the
+second. Both require the usual core and pipeline binding options.
+The one-word policy excludes the simulator's launch and filler and
+cannot target general C programs.
+
+The late-selector regression in `tests/fixtures/pipeline-late-selector.v`
+exercises a selector two registers beyond decode with data-dependent stalls.
+It checks that trace discovery removes mapped logic beyond what the decode
+pass removes and that the same edit fails under the broader policy.
+It also checks a reconvergent edit using the exact miter and a rejected
+edit to architectural state that is written during reset.

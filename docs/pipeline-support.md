@@ -12,8 +12,9 @@ core from `arm32_single_cycle` at `3ca38de`. It names the ports, decode word
 and valid bit, architectural registers, and protected control signals.
 `regs[0..14]` expands to the individually named register aliases. Preserve
 these aliases during elaboration. Run `tailor --core core.json
---pipeline-binding binding.json probe` to check the binding and list
-the detected resource candidates before mapping. The binding requires one rising-edge
+--pipeline-binding binding.json probe` to check the binding and count
+editable datapath and register inputs before mapping. It also lists the
+structural resource candidates. The binding requires one rising-edge
 clock and an active-low reset. It uses the existing ARM ISA, ABI, board
 memory sizes, instruction width, and newlib startup.
 
@@ -48,8 +49,17 @@ tailor --core target/pipeline/core.json --pipeline-binding isa/arm-pipeline.json
 ```
 
 Verify a specialization directory without ELFs to replay its hardware
-proof and mapping. For application designs, verification also replays
-the ELF rewrite and reruns the gate check unless `--no-rtl` is supplied.
+proof and mapping. Add `--application path/to/program.c` or an Embench
+benchmark directory to `specialize` to compile, rewrite, and replay an
+application on the exact requested policy. The mapped runs compare output,
+memory, and status. For application designs, `verify` repeats these checks
+unless `--no-rtl` is supplied, which skips only the gate runs.
+
+Use `specialize --hardware-only policy.json` to map and prove any nonempty
+subset of the core's supported encodings, including policies that exclude
+the board's launch branch or filler. The verification manifest reports
+whether the policy retains the constructive software basis. The basis
+remains a requirement for C rewriting and automatic ISA selection.
 
 For the three-program benchmark run, use the shared runner with the
 pipeline binding and a budget that includes mapped gate simulation.
@@ -81,8 +91,22 @@ TAILOR traces Boolean functions of the decode word through supported
 elaborated cells. It proposes tying a consumer input when the policy
 excludes every word that could make that input differ while its mux arm
 is selected. The wire's other consumers keep their original value.
-Proposed field ties earn a capped estimate during search. TAILOR accepts
-them only after the sequential proof and a matched area measurement.
+Proposed field ties earn a capped estimate during search. For finalists
+and direct specialization, deterministic legal fetch streams and varied data
+responses also exercise the original RTL. TAILOR samples every editable
+consumer's driving wire, including signals after pipeline registers and
+register D inputs. When a wire appears fixed under the policy and has a
+different signature under the full ISA, TAILOR proposes tying its editable
+consumers together. Separate runs exercise reset and pipeline fill.
+
+Sampling only proposes edits. If a large batch fails, a multi-property
+reachability query can discard sampled constants with counterexamples.
+TAILOR splits failing batches to recover independent savings within the
+time budget.
+The final proof covers every legal fetch sequence and every memory response
+under the port contract. Verilator runs the sampling harness on the
+elaborated reference. The existing symbolic proposals still run if sampling
+is unavailable or times out.
 
 The resource pass proposes zero substitution for multiplication,
 division, remainder and power cells outside the protected partition.
@@ -95,7 +119,7 @@ for subsets of its legal instruction words. A finalist is checked under
 its own policy. The tool can still accept arbitrary restriction predicates.
 Resource discovery is conservative at the current operator granularity.
 
-The certificate models expensive resource results as arbitrary bits that
+The fast certificate models expensive resource results as arbitrary bits that
 can change every cycle. A removed resource starts tainted. A tied pin
 starts tainted only when its original value differs from the constant.
 An unchanged arithmetic resource still passes taint from its inputs. A structural forward walk identifies state
@@ -104,8 +128,10 @@ where a difference could propagate. A mux with an untainted selector only
 propagates taint from its selected arm. An ordinary operator conservatively
 propagates any input taint. A flop carries its taint across clocks, including
 holds. Architectural registers end the propagation and introduce a check on
-each tainted next-state input. The proof also checks protected controls,
-fetch addresses, and enabled memory transactions. For example, inactive
+each tainted next-state input. An unreset architectural register must agree
+even on cycles when reset is asserted. The proof also checks protected
+controls, valid decode words, fetch addresses, and enabled memory
+transactions. For example, inactive
 partial products can differ over multiple cycles without affecting any
 of these effects. There are no designer-supplied payload groups.
 
@@ -114,14 +140,20 @@ model of the edit. The proof assumes legal fetch inputs and a common
 initial state with the initial reset asserted. Later resets, legal fetched
 words, and data-memory response values are unconstrained. It independently checks
 that each valid decode word is legal. ABC PDR (property-directed reachability)
-proves that no observable taint state is reachable. The proof is unbounded.
-A counterexample, timeout, or unresolved bind does not approve an edit.
-The solver transcript, model, and actual edits are saved with the run.
+proves that no observable taint state is reachable. If that model cannot
+prove an edit batch and time remains, TAILOR can check a two-copy
+sequential miter on the concrete original and edited designs. This can
+prove edits with reconvergent differences or dependencies on the exact
+arithmetic values. The two copies start from the same state and receive the
+same inputs. Both proof methods are unbounded. TAILOR saves the proof
+method, solver transcript, model, and actual edits. A batch without a
+completed proof cannot be emitted.
 
 The combinational fan-in of bound hazard, forwarding, hold, and redirect
-signals is excluded from edits. Mapping places it in a separate module.
-TAILOR checks that the mapped protected partition has the same structure
-under both mappings. The saved logic audit also checks that every mapped
+signals is excluded from edits. Mapping places that logic in a separate
+module and checks that its structure is the same in both maps. Bound
+controls that are direct ports or flop outputs are still compared under the
+proof, even when there is no separate combinational partition. The saved logic audit also checks that every mapped
 cell outside that partition has a route to a chip output or protected
 control, following state edges. This detects dangling logic. Reachable
 logic can still be redundant under a particular policy, and no global
@@ -152,6 +184,8 @@ With `--no-rtl`, the report labels executed instructions as a proxy.
 use PDR. No frequency or elapsed-time speedup is inferred from cycles.
 
 This port covers one clock domain, in-order execution and the stated
-fixed-latency memory contract. Variable-latency memory, automatic
-discovery of architectural observables, and complete gate-by-gate
-sequential optimization are outside this implementation.
+fixed-latency memory contract. Variable-latency memory and automatic discovery of architectural
+observables need a different binding contract. Discovery is heuristic and
+bounded. It can miss rewires, reachable-state equivalences, and jointly
+profitable edits that it never proposes. All emitted edits are covered by the
+unbounded proof, irrespective of the discovery path.

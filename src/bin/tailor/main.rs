@@ -81,7 +81,15 @@ enum Action {
     /// Profile, search, synthesize and verify.
     Optimize { input: PathBuf },
     /// Apply a certified policy directly to the core.
-    Specialize { policy: PathBuf },
+    Specialize {
+        policy: PathBuf,
+        /// Prove a pipeline policy even when the general ARM rewriter cannot target it.
+        #[arg(long)]
+        hardware_only: bool,
+        /// Compile and verify an application on the specialized pipeline.
+        #[arg(long, conflicts_with = "hardware_only")]
+        application: Option<PathBuf>,
+    },
     /// Compile C or an Embench benchmark directory and check its translation.
     Rewrite { policy: PathBuf, input: PathBuf },
     /// Recheck a previous optimization using the original netlist.
@@ -104,12 +112,15 @@ fn write(path: &Path, x: &impl serde::Serialize) -> Result<()> {
 }
 fn certified(isa: &mut Isa, p: &Policy, basis: Id) -> Result<Id> {
     let legal = isa.restrict(p)?;
-    let bad = isa.b.not(legal);
     ensure!(
-        !isa.b.intersects(bad, basis),
+        basis_available(isa, legal, basis),
         "restriction intersects the general lowering basis. Computational completeness cannot be certified"
     );
     Ok(legal)
+}
+fn basis_available(isa: &mut Isa, legal: Id, basis: Id) -> bool {
+    let bad = isa.b.not(legal);
+    !isa.b.intersects(bad, basis)
 }
 fn read(path: &Path) -> Result<Policy> {
     let source = fs::read_to_string(path).with_context(|| path.display().to_string())?;
@@ -156,12 +167,17 @@ fn remaining(deadline: Instant) -> Result<u64> {
     ensure!(n > 0, "time budget exhausted");
     Ok(n)
 }
-fn describe(out: &Path, p: &Policy, isa: &Isa, l: Id) -> Result<()> {
+fn describe(out: &Path, p: &Policy, isa: &Isa, l: Id, basis: bool) -> Result<()> {
     write(&out.join("restricted-isa.json"), p)?;
     write(&out.join("isa-definition.json"), &isa.def)?;
     fs::write(out.join("instruction_legal.v"), proof::monitor(&isa.b, l))?;
-    let mut md = String::from(
-        "# Restricted ARM ISA\n\nThe general lowering basis is available. All matching exclusions apply.\n\n| Form | Availability |\n|---|---|\n",
+    let basis_status = if basis {
+        "The general lowering basis is available."
+    } else {
+        "The hardware-only policy does not retain the general lowering basis."
+    };
+    let mut md = format!(
+        "# Restricted ARM ISA\n\n{basis_status} All matching exclusions apply.\n\n| Form | Availability |\n|---|---|\n"
     );
     for (name, id) in &isa.forms {
         let status = if !isa.b.intersects(*id, l) {
@@ -227,6 +243,21 @@ impl Job<'_> {
         Ok(
             json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code().len(),"words":q.code().len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len()}),
         )
+    }
+    fn rewrite_application(&self, input: &Path, isa: &Isa, legal: Id) -> Result<(arm::Run, Value)> {
+        let (p, baseline) = self.compile(input, isa)?;
+        let mut db = Database::open(self.cfg)?;
+        db.improve(
+            &rewrite::profile(&p, &baseline),
+            &isa.b,
+            &[legal],
+            self.cfg.searches,
+            self.deadline,
+        );
+        db.save(self.cfg)?;
+        let stats = self.translate(&self.cfg.out, isa, legal, &p, &baseline, &db.book)?;
+        program::disasm(&self.cfg.out)?;
+        Ok((baseline, stats))
     }
     fn hardware(&self, out: &Path, core: &Core, isa: &Isa, l: Id) -> Result<Value> {
         let t = core.trim(&isa.b, l);
@@ -582,13 +613,14 @@ impl Job<'_> {
                 for f in [
                     "core_specialized.json",
                     "pipeline-edits.json",
+                    "pipeline-proof.json",
                     "core_resynthesized-logic-audit.json",
                 ] {
                     fs::copy(dir.join(f), out.join(f))?;
                 }
             }
             program::disasm(out)?;
-            describe(out, &policy, isa, legal)?;
+            describe(out, &policy, isa, legal, true)?;
             item["baseline_mapped_area"] = json!(area);
             item["evaluated"] = json!(found.evaluated);
             item["search_seconds"] = json!(search_seconds);
@@ -646,9 +678,18 @@ impl Job<'_> {
     }
 }
 fn verified(out: &Path, hardware: bool, software: bool, gates: bool) -> Result<()> {
+    verification(out, hardware, software, gates, true)
+}
+fn verification(
+    out: &Path,
+    hardware: bool,
+    software: bool,
+    gates: bool,
+    basis: bool,
+) -> Result<()> {
     write(
         &out.join("verification.json"),
-        &json!({"complete":true,"gate_execution_checked":gates,"basis_certified":true,"hardware_proved":hardware,"software_checked":software}),
+        &json!({"complete":true,"gate_execution_checked":gates,"basis_certified":basis,"hardware_proved":hardware,"software_checked":software}),
     )
 }
 fn main() -> Result<()> {
@@ -703,15 +744,34 @@ fn main() -> Result<()> {
             Ok(())
         }
         Action::Optimize { input } => job.optimize(input, &mut isa, basis),
-        Action::Specialize { policy } => {
+        Action::Specialize {
+            policy,
+            hardware_only,
+            application,
+        } => {
+            ensure!(
+                (!hardware_only && application.is_none()) || cfg.pipeline_binding.is_some(),
+                "--hardware-only and --application require --pipeline-binding"
+            );
             let pol = read(policy)?;
-            let l = certified(&mut isa, &pol, basis)?;
+            let l = if *hardware_only {
+                isa.restrict(&pol)?
+            } else {
+                certified(&mut isa, &pol, basis)?
+            };
             if cfg.pipeline_binding.is_some() {
-                let hw = job.pipeline_specialize(out, &mut isa, l)?;
-                describe(out, &pol, &isa, l)?;
+                let has_basis = basis_available(&mut isa, l, basis);
+                let hw = job.pipeline_specialize(out, &mut isa, l, application.as_deref())?;
+                describe(out, &pol, &isa, l, has_basis)?;
                 write(&out.join("metrics.json"), &hw)?;
                 println!("{hw}");
-                return verified(out, true, false, false);
+                return verification(
+                    out,
+                    true,
+                    application.is_some(),
+                    application.is_some() && !cfg.no_rtl,
+                    has_basis,
+                );
             }
             let core = job.core(&mut isa)?;
             let mut hw = job.hardware(out, &core, &isa, l)?;
@@ -724,7 +784,7 @@ fn main() -> Result<()> {
                 remaining(job.deadline)?.min(30)
             )?);
             job.prove(out, &isa, l, &core)?;
-            describe(out, &pol, &isa, l)?;
+            describe(out, &pol, &isa, l, true)?;
             write(&out.join("metrics.json"), &hw)?;
             println!("{hw}");
             verified(out, true, false, false)
@@ -732,25 +792,14 @@ fn main() -> Result<()> {
         Action::Rewrite { policy, input } => {
             let pol = read(policy)?;
             let l = certified(&mut isa, &pol, basis)?;
-            let (p, baseline) = job.compile(input, &isa)?;
+            let (_, stats) = job.rewrite_application(input, &isa, l)?;
             if let Some(binding) = &cfg.pipeline_binding {
                 write(
                     &out.join(pipeline::MANIFEST),
                     &pipeline::Binding::load(binding)?,
                 )?;
             }
-            let mut db = Database::open(&cfg)?;
-            db.improve(
-                &rewrite::profile(&p, &baseline),
-                &isa.b,
-                &[l],
-                cfg.searches,
-                job.deadline,
-            );
-            db.save(&cfg)?;
-            let stats = job.translate(out, &isa, l, &p, &baseline, &db.book)?;
-            describe(out, &pol, &isa, l)?;
-            program::disasm(out)?;
+            describe(out, &pol, &isa, l, true)?;
             write(&out.join("metrics.json"), &stats)?;
             println!("{stats}");
             verified(out, false, true, false)
@@ -769,22 +818,24 @@ fn main() -> Result<()> {
                 definition == serde_json::to_value(&isa.def)?,
                 "pass --isa with the original ISA definition"
             );
-            let l = certified(
-                &mut isa,
-                &read(&directory.join("restricted-isa.json"))?,
-                basis,
-            )?;
+            let policy = read(&directory.join("restricted-isa.json"))?;
+            let pipeline_hardware_only = directory.join(pipeline::MANIFEST).is_file()
+                && !*software_only
+                && !directory.join("application_original.elf").exists()
+                && !directory.join("application_rewritten.elf").exists();
+            let l = if pipeline_hardware_only {
+                isa.restrict(&policy)?
+            } else {
+                certified(&mut isa, &policy, basis)?
+            };
             ensure!(
                 fs::read_to_string(directory.join("instruction_legal.v"))?
                     == proof::monitor(&isa.b, l),
                 "instruction monitor does not match policy"
             );
-            if directory.join(pipeline::MANIFEST).is_file()
-                && !*software_only
-                && !directory.join("application_original.elf").exists()
-                && !directory.join("application_rewritten.elf").exists()
-            {
-                return job.pipeline_verify_specialization(directory, &isa, l);
+            if pipeline_hardware_only {
+                let has_basis = basis_available(&mut isa, l, basis);
+                return job.pipeline_verify_specialization(directory, &isa, l, has_basis);
             }
             let p = Program::load(&directory.join("application_original.elf"))?;
             let q = Program::load(&directory.join("application_rewritten.elf"))?;
