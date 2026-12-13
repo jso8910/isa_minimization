@@ -77,8 +77,10 @@ Initial gate tests exposed incorrect conditional flag handling on the original c
 
 The sweep spanned development builds, including generalization of the OR implication check and scratch vocabulary. Saved results are evidence for those selected programs. Fresh searches can pick different winners. Gate tests cover the supplied inputs. No result establishes a global optimum or equivalence for every C program.
 
-## Shared code refactor
+## Single ELF pipeline
 
-All 19 saved corrected-core designs replayed with `verify --no-rtl`. These checks covered ELF legality and execution, constrained hardware equivalence and byte-identical remapping. Fresh `matmult-int`, `md5sum` and `qrduino` optimizations with cold caches also passed original and specialized gate execution and full replay at the 1.2× cap. The no-multiply policy reproduced the saved commented netlist and passed the independent Yosys SAT miter.
+All 19 saved corrected-core designs replayed with `verify --no-rtl`. These checks covered ELF legality and execution, constrained hardware equivalence and byte-identical remapping. Fresh `matmult-int`, `md5sum` and `qrduino` optimizations with cold caches also passed original and specialized gate execution and full replay at the 1.2× cap. The no-multiply policy reproduced the saved commented netlist and passed the independent Yosys SAT miter. The Icarus conditional-flags test passed on the supplied netlist.
 
-The original `arm32_optimize` example generated an arraysum candidate and netlist. The `arm32_rewrite_e2e.sh` test exercised assembly grouping, scratch rewriting and STOKE with relinking. The Rust suite passed 603 tests with 13 ignored. Moving the scratch tests into the shared ARM module removed five duplicate executions.
+The Rust suite passed 169 tests. The multiply differential test checks live NZCV and register results across short and long, signed and unsigned, accumulate and flag-setting forms. The exported maximal field candidate was byte-identical before and after removing the legacy assembly metadata.
+
+At `a685009`, the original `arm32_optimize` example generated an arraysum candidate and netlist. The `arm32_rewrite_e2e.sh` test exercised the archived assembly pipeline.

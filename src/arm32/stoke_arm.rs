@@ -3,12 +3,14 @@
 use super::{
     arm,
     definitions::{decode_word, isa},
+    flow::unconditional_effects,
     lower::dp,
+    program::replacement_fetches,
 };
 use crate::{
     decoded_program::Program,
     isa_specification::ISA,
-    semantic_matching::{BddEquality, Z3EquivalenceManager},
+    semantic_matching::{Equivalence, Z3EquivalenceManager},
     stoke::{self, Problem, Verdict},
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -26,17 +28,15 @@ fn effects(w: u32) -> Option<(u32, u32)> {
         return None;
     }
     let r = |n: u32| 1u32 << (w >> n & 15);
-    let (a, d, s, m) = (r(16), r(12), r(8), r(0));
-    let (read, write) = if w & 0x0fc000f0 == 0x90 {
+    let (a, d, m) = (r(16), r(12), r(0));
+    if w & 0x0fc000f0 == 0x90 {
         if a == m || (w & (1 << 21) == 0 && d != 1) {
             return None;
         }
-        (m | s | if w & (1 << 21) != 0 { d } else { 0 }, a)
     } else if w & 0x0fa000f0 == 0x00800090 {
         if a == d || m & (a | d) != 0 {
             return None;
         }
-        (m | s, a | d)
     } else if w & 0x0e000010 == 0 || w & 0x0e000000 == 0x02000000 {
         let op = w >> 21 & 15;
         if !matches!(op,0..=4|12..=15) {
@@ -45,14 +45,13 @@ fn effects(w: u32) -> Option<(u32, u32)> {
         if matches!(op, 13 | 15) && a != 1 {
             return None;
         }
-        let base = if matches!(op, 13 | 15) { 0 } else { a };
         if w & (1 << 25) == 0 && w & 0xff0 == 0x60 {
             return None;
         }
-        (base | if w & (1 << 25) == 0 { m } else { 0 }, d)
     } else {
         return None;
-    };
+    }
+    let (read, write) = unconditional_effects(w);
     ((read | write) & 0xa000 == 0).then_some((read, write))
 }
 pub fn eligible(w: u32) -> bool {
@@ -66,11 +65,11 @@ fn decode(words: &[u32], target: &ISA) -> Option<Program> {
             decode_word(target, w)
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(Program::from_instructions(instructions, words.len()))
+    Some(Program::from_instructions(instructions))
 }
 
 type State = [u32; 16];
-fn compare(src: &[u32], body: &[u32], live: u32, deadline: Instant) -> Option<BddEquality> {
+fn compare(src: &[u32], body: &[u32], live: u32, deadline: Instant) -> Option<Equivalence> {
     if body.is_empty() || body.len() > 4 || src.is_empty() {
         return None;
     }
@@ -97,7 +96,7 @@ fn compare(src: &[u32], body: &[u32], live: u32, deadline: Instant) -> Option<Bd
 pub fn verified(src: u32, body: &[u32], live: u32, deadline: Instant) -> bool {
     matches!(
         compare(&[src], body, live, deadline),
-        Some(BddEquality::Equal)
+        Some(Equivalence::Equal)
     )
 }
 
@@ -224,11 +223,7 @@ impl Problem for Arm<'_> {
         pool.into_iter().collect()
     }
     fn cost(&self, body: &[u32]) -> u64 {
-        if body.len() == 1 {
-            1
-        } else {
-            body.len() as u64 + 2
-        }
+        replacement_fetches(body.len())
     }
     fn error(&self, body: &[u32]) -> u64 {
         let mut error = 0;
@@ -254,8 +249,8 @@ impl Problem for Arm<'_> {
     }
     fn validate(&mut self, body: &[u32], until: Instant) -> Verdict {
         match compare(self.source, body, self.live, until) {
-            Some(BddEquality::Equal) => Verdict::Proved,
-            Some(BddEquality::Unequal(ex)) => {
+            Some(Equivalence::Equal) => Verdict::Proved,
+            Some(Equivalence::Unequal(ex)) => {
                 let mut sample = [0; 16];
                 for (id, v) in ex.registers {
                     if id < 15 {

@@ -10,3 +10,5 @@
 /bench-results/
 /abc.history
 /.tailor/
+
+/examples/arm32/newlib/

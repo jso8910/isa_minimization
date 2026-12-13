@@ -3,7 +3,7 @@
 use crate::{
     bdd::{Bdd, Id},
     bit::{Bit, BitPattern},
-    isa_optimization::ISACandidate,
+    candidate_io::ISACandidate,
     isa_specification::{FieldUses, ISA},
 };
 use anyhow::{Result, bail, ensure};

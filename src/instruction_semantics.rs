@@ -2407,11 +2407,6 @@ mod tests {
             form: InstructionForm::new("test"),
             bits: Vec::new(),
             fields: Vec::new(),
-            branch_instruction: None,
-            mem_addr: 0,
-            static_instruction: false,
-            scratch_rewriteable: false,
-            assembly_line: 0,
         }
     }
 

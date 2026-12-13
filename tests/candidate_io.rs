@@ -7,8 +7,8 @@ use std::{
 };
 
 use isa_minimization::{
+    candidate_io::ISACandidate,
     candidate_io::{read_candidate, write_max_candidate},
-    isa_optimization::ISACandidate,
     isa_specification::{ISA, StackDirection, StackPointer},
 };
 

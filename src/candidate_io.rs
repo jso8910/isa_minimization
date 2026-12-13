@@ -10,9 +10,67 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     bit::{Bit, BitPattern},
-    isa_optimization::ISACandidate,
+    instruction_semantics::FieldName,
     isa_specification::{FieldUses, ISA, MergeMode},
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ISACandidate {
+    pub valid_field_uses: HashMap<FieldName, FieldUses>,
+    /// Key: instruction name. Value: set of form names
+    pub active_forms: HashMap<String, HashSet<String>>,
+}
+
+impl ISACandidate {
+    /// Generates an ISACandidate which supports all functions of an ISA
+    pub fn max_isa(isa: &ISA) -> Self {
+        let mut valid_field_uses = HashMap::new();
+        let mut active_forms = HashMap::new();
+        for instruction in isa.instructions.iter() {
+            active_forms.insert(instruction.name.clone(), HashSet::new());
+            let instr_forms = active_forms
+                .get_mut(&instruction.name)
+                .expect("Just added item to hashmap, but it isn't there!");
+            for form in instruction.forms.iter() {
+                instr_forms.insert(form.name.clone());
+                for field in form.fields.iter() {
+                    let Some(name) = field.name.clone() else {
+                        continue;
+                    };
+                    if valid_field_uses.contains_key(&name) {
+                        continue;
+                    }
+                    match field.merge_mode {
+                        MergeMode::Uses => {
+                            valid_field_uses.insert(
+                                name.clone(),
+                                FieldUses::Uses {
+                                    name,
+                                    patterns: HashSet::from([field.pattern.clone()]),
+                                    len: field.pattern.len(),
+                                },
+                            );
+                        }
+                        MergeMode::VariableBits => {
+                            valid_field_uses.insert(
+                                name.clone(),
+                                FieldUses::VariableBits {
+                                    name,
+                                    pattern: Some(field.pattern.clone()),
+                                    len: field.pattern.len(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            valid_field_uses,
+            active_forms,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

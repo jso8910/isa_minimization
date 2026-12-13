@@ -1,9 +1,16 @@
 //! Bare-metal GCC frontend and address-stable ELF32 image. Keeping text addresses
 //! fixed preserves return addresses, function pointers, switch tables and literals.
+use super::flow::Analysis;
 use anyhow::{Context, Result, bail, ensure};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::OnceLock};
 pub const EXTRA: u32 = 0x1000000;
 pub const TEXT: u32 = 0x10000;
+/// A single word replaces the site in place. Longer bodies need a branch
+/// into appended text and another branch back to the original fallthrough.
+pub fn replacement_fetches(words: usize) -> u64 {
+    if words == 1 { 1 } else { words as u64 + 2 }
+}
+
 pub fn compile(input: &Path, out: &Path, timeout: u64) -> Result<Program> {
     let mut cmd = Command::new("timeout");
     cmd.args([&timeout.to_string(), "arm-none-eabi-gcc"]);
@@ -67,7 +74,8 @@ pub fn disasm(out: &Path) -> Result<()> {
 }
 pub struct Program {
     pub bytes: Vec<u8>,
-    pub code: Vec<(u32, u32)>,
+    code: Vec<(u32, u32)>,
+    analysis: OnceLock<Analysis>,
     pub text_len: usize,
     pub extra: Vec<u32>,
     pub segments: Vec<(usize, usize, usize)>,
@@ -81,6 +89,14 @@ fn put(x: &mut [u8], i: usize, v: u32) {
     x[i..i + 4].copy_from_slice(&v.to_le_bytes())
 }
 impl Program {
+    pub fn code(&self) -> &[(u32, u32)] {
+        &self.code
+    }
+
+    pub fn analysis(&self) -> &Analysis {
+        self.analysis.get_or_init(|| Analysis::new(&self.code))
+    }
+
     pub fn load(file: &Path) -> Result<Self> {
         let bytes = fs::read(file)?;
         let x = &bytes;
@@ -237,6 +253,7 @@ impl Program {
         Ok(Self {
             bytes,
             code,
+            analysis: OnceLock::new(),
             text_len,
             segments,
             extra,

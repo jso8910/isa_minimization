@@ -11,9 +11,8 @@ use crate::instruction_semantics::{
     sub_overflow, unsigned_less_than, xor_expr, zero_extend,
 };
 use crate::isa_specification::{
-    ArchitecturalRegister, BranchOffset, DecodedInstruction, DerivedValue, ISA, Instruction,
-    InstructionField, InstructionForm, Predicate, StackDirection, StackPointer, and, bit_eq, c,
-    field_eq, field_in,
+    ArchitecturalRegister, DecodedInstruction, DerivedValue, ISA, Instruction, InstructionField,
+    InstructionForm, Predicate, StackDirection, StackPointer, and, bit_eq, c, field_eq, field_in,
 };
 pub const REG_N: Register = Register(16);
 pub const REG_Z: Register = Register(17);
@@ -1618,8 +1617,7 @@ pub fn dproc_s1_imm_op2() -> Instruction {
 }
 
 pub fn branch_ops_dproc() -> Instruction {
-    let mut instruction =
-        Instruction::new("branch_ops_dproc", 32).branch_instruction(BranchOffset::Register);
+    let mut instruction = Instruction::new("branch_ops_dproc", 32);
     for set_flags_bits in [BIT_CLEAR, BIT_SET] {
         for (mnemonic, opcode_bits) in DPROC_RESULT_OPCODES {
             let form_prefix = if set_flags_bits == BIT_SET {
@@ -1675,9 +1673,7 @@ pub fn mul() -> Instruction {
                     rm_addr(),
                 ])
                 .derived_value(dv("result", mul_result()))
-                .when(cond_valid_predicate())
-                .static_instruction()
-                .scratch_rewriteable(),
+                .when(cond_valid_predicate()),
         ),
         mul_effects(),
     )
@@ -1706,9 +1702,7 @@ pub fn mull() -> Instruction {
                     rm_addr(),
                 ])
                 .derived_value(dv("result", mull_result()))
-                .when(cond_valid_predicate())
-                .static_instruction()
-                .scratch_rewriteable(),
+                .when(cond_valid_predicate()),
         ),
         mull_effects(),
     )
@@ -1757,15 +1751,13 @@ pub fn swap_ops() -> Instruction {
 
 pub fn bx() -> Instruction {
     with_effects(
-        Instruction::new("bx", 32)
-            .branch_instruction(BranchOffset::Register)
-            .form(
-                InstructionForm::new("base")
-                    .fields([cond(), c(ENC_BX_FIXED), rn_addr()])
-                    .derived_value(dv("target", read_register_field("rn_addr", 32)))
-                    .when(cond_valid_predicate())
-                    .unrestrictable(),
-            ),
+        Instruction::new("bx", 32).form(
+            InstructionForm::new("base")
+                .fields([cond(), c(ENC_BX_FIXED), rn_addr()])
+                .derived_value(dv("target", read_register_field("rn_addr", 32)))
+                .when(cond_valid_predicate())
+                .unrestrictable(),
+        ),
         bx_effects(),
     )
 }
@@ -1949,7 +1941,6 @@ pub fn branch_ops_hwtfr() -> Instruction {
             ),
         ]),
     )
-    .branch_instruction(BranchOffset::Register)
 }
 
 fn data_tfr_register_offset_form(
@@ -2051,9 +2042,7 @@ fn data_tfr_category(
         and([extra_predicate.clone(), data_tfr_pc_base_predicate()]),
     );
     let immediate_offset_pc_base = if name == "load_ops" {
-        immediate_offset_pc_base
-            .static_instruction()
-            .unrestrictable()
+        immediate_offset_pc_base.unrestrictable()
     } else {
         immediate_offset_pc_base
     };
@@ -2097,15 +2086,10 @@ pub fn branch_ops_data_tfr() -> Instruction {
         BIT_SET,
         field_eq("rd_addr", REG_PC_BITS),
     ))
-    .branch_instruction(BranchOffset::Register)
 }
 
-fn block_tfr_form(
-    is_load_block_bits: &'static str,
-    extra_predicate: Predicate,
-    scratch_rewriteable: bool,
-) -> InstructionForm {
-    let form = InstructionForm::new("base")
+fn block_tfr_form(is_load_block_bits: &'static str, extra_predicate: Predicate) -> InstructionForm {
+    InstructionForm::new("base")
         .fields([
             cond(),
             c(ENC_BLOCK_TRANSFER_CLASS),
@@ -2121,56 +2105,34 @@ fn block_tfr_form(
         .derived_value(dv("start_address", block_start_address()))
         .derived_value(dv("writeback_address", block_writeback_address()))
         .when(and([block_tfr_valid_predicate(), extra_predicate]))
-        .static_instruction();
-    if scratch_rewriteable {
-        form.scratch_rewriteable()
-    } else {
-        form
-    }
 }
 
 fn block_tfr_category(
     name: &str,
     is_load_block_bits: &'static str,
     extra_predicate: Predicate,
-    scratch_rewriteable: bool,
 ) -> Instruction {
     let mode = if is_load_block_bits == BIT_SET {
         TransferMode::Load
     } else {
         TransferMode::Store
     };
-    let instruction = Instruction::new(name, 32).form(block_tfr_form(
-        is_load_block_bits,
-        extra_predicate,
-        scratch_rewriteable,
-    ));
+    let instruction =
+        Instruction::new(name, 32).form(block_tfr_form(is_load_block_bits, extra_predicate));
     with_effects(instruction, block_tfr_effects(mode))
 }
 
 pub fn block_load_ops() -> Instruction {
-    block_tfr_category("block_load_ops", BIT_SET, bit_eq(16, Bit::Low), true)
+    block_tfr_category("block_load_ops", BIT_SET, bit_eq(16, Bit::Low))
 }
 
 pub fn block_store_ops() -> Instruction {
-    block_tfr_category("block_store_ops", BIT_CLEAR, Predicate::Always, true)
+    block_tfr_category("block_store_ops", BIT_CLEAR, Predicate::Always)
 }
 
 pub fn branch_ops_block_tfr() -> Instruction {
-    let mut instruction = block_tfr_category(
-        "branch_ops_block_tfr",
-        BIT_SET,
-        bit_eq(16, Bit::High),
-        false,
-    )
-    .branch_instruction(BranchOffset::Register);
-    // =========================================================================
-    // TODO/NOTE: Check whether branch_ops_block_tfr/base should remain
-    // unrestrictable, or whether it should be restrictable because it is
-    // scratch replaceable. This is a branch-like block transfer, so verify that
-    // the scratch path fully handles the PC-loading branch case before changing
-    // this policy.
-    // =========================================================================
+    let mut instruction =
+        block_tfr_category("branch_ops_block_tfr", BIT_SET, bit_eq(16, Bit::High));
     for form in &mut instruction.forms {
         form.unrestrictable = true;
     }
@@ -2179,19 +2141,14 @@ pub fn branch_ops_block_tfr() -> Instruction {
 
 pub fn b() -> Instruction {
     with_effects(
-        Instruction::new("b", 32)
-            .branch_instruction(BranchOffset::PCRelative(add(
-                constant(8, 32),
-                branch_pc_relative_offset(),
-            )))
-            .form(
-                InstructionForm::new("base")
-                    .fields([cond(), c(ENC_BRANCH_CLASS), do_link(), branch_offset()])
-                    .derived_value(dv("target", branch_target()))
-                    .derived_value(dv("link_value", sub(true_pc(), constant(4, 32))))
-                    .when(cond_valid_predicate())
-                    .unrestrictable(),
-            ),
+        Instruction::new("b", 32).form(
+            InstructionForm::new("base")
+                .fields([cond(), c(ENC_BRANCH_CLASS), do_link(), branch_offset()])
+                .derived_value(dv("target", branch_target()))
+                .derived_value(dv("link_value", sub(true_pc(), constant(4, 32))))
+                .when(cond_valid_predicate())
+                .unrestrictable(),
+        ),
         branch_effects(),
     )
 }

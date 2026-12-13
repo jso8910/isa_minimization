@@ -22,11 +22,7 @@ pub struct Recipe {
 }
 impl Recipe {
     pub fn cost(&self) -> u64 {
-        if self.body.len() == 1 {
-            1
-        } else {
-            self.body.len() as u64 + 2
-        }
+        crate::program::replacement_fetches(self.body.len())
     }
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -242,7 +238,9 @@ impl Database {
                 let (before, frequency) = match group.replacement(b, l, &self.book) {
                     Replacement::Keep | Replacement::Single(_) => continue,
                     Replacement::Learned(r) if r.cost() == 1 => continue,
-                    Replacement::Learned(_) | Replacement::Pair(_) => (4., f.taken),
+                    Replacement::Learned(_) | Replacement::Pair(_) => {
+                        (crate::program::replacement_fetches(2) as f64, f.taken)
+                    }
                     Replacement::Lower => match rewrite::expansion(w, live, b, l) {
                         Some(n) => (
                             1. + n as f64 + f.loop_extra as f64 / f.taken.max(1) as f64,

@@ -134,7 +134,7 @@ impl Cpu {
                 if bit(24) {
                     self.r[14] = next
                 }
-                next = (pc + 8).wrapping_add(((w << 8) as i32 >> 6) as u32)
+                next = super::branch_target(pc, w)
             }
             4 => {
                 let mut list = w & 65535;
@@ -327,7 +327,7 @@ pub fn run(p: &Program, limit: u64, deadline: std::time::Instant) -> Result<Run>
     let mut counts = vec![Frequency::default(); p.text_len / 4];
     let mut pc = TEXT;
     let mut executable = vec![false; counts.len()];
-    for &(addr, _) in &p.code {
+    for &(addr, _) in p.code() {
         executable[((addr - TEXT) / 4) as usize] = true
     }
     for cycles in 1..=limit {
@@ -425,10 +425,14 @@ mod tests {
             rand ^= rand << 5;
             rand
         };
-        let mut cases = vec![
-            0xe0040392, 0xe0341392, 0xe0954392, 0xe0b54392, 0xe0d54392, 0xe0f54392, 0xe1b04263,
-            0xe1b04063, 0xe1b04023, 0xe1b04043, 0xe1b04003,
-        ];
+        // Exercise both preserving all NZCV and writing N/Z while preserving
+        // C/V, for every short and long multiply variant.
+        let mut cases = vec![0xe1b04263, 0xe1b04063, 0xe1b04023, 0xe1b04043, 0xe1b04003];
+        for base in [
+            0xe0040392, 0xe0241392, 0xe0854392, 0xe0a54392, 0xe0c54392, 0xe0e54392,
+        ] {
+            cases.extend([base, base | 1 << 20]);
+        }
         for op in 0..16 {
             let d = if (8..12).contains(&op) { 0 } else { 4 };
             let a = if op == 13 || op == 15 { 0 } else { 1 };

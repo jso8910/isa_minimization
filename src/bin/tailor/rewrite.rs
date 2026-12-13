@@ -29,9 +29,9 @@ impl Plan {
         );
         let mut selected = std::collections::BTreeSet::new();
         for &(index, off) in &self.pairs {
-            let (pc, w) = p.code[index];
+            let (pc, w) = p.code()[index];
             let at = EXTRA + 4 * off as u32;
-            ensure!(q.code[index] == (pc, branch(w >> 28, pc, at)));
+            ensure!(q.code()[index] == (pc, branch(w >> 28, pc, at)));
             ensure!(q.extra[off + 2] == branch(14, at + 8, pc + 4));
             selected.insert((w, [q.extra[off], q.extra[off + 1]]));
         }
@@ -61,7 +61,7 @@ impl Plan {
     }
 }
 pub fn validate(p: &Program, b: &Bdd, l: Id) -> Result<()> {
-    for &(pc, w) in &p.code {
+    for &(pc, w) in p.code() {
         ensure!(b.test(l, w), "illegal instruction {w:08x} at {pc:x}")
     }
     for (i, &w) in p.extra.iter().enumerate() {
@@ -154,8 +154,8 @@ fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Pla
         pairs: vec![],
         learned: vec![],
     };
-    let live = crate::flow::liveness(&p.code);
-    for (index, &(pc, w)) in p.code.iter().enumerate() {
+    let live = &p.analysis().live_out;
+    for (index, &(pc, w)) in p.code().iter().enumerate() {
         let at = EXTRA + plan.extra.len() as u32 * 4;
         let replacement = if virt {
             Replacement::Lower
@@ -274,8 +274,8 @@ pub fn estimate(profile: &[Group], b: &Bdd, l: Id, book: &Book) -> (u64, usize) 
 }
 pub fn profile(p: &Program, run: &Run) -> Vec<Group> {
     let mut map = std::collections::BTreeMap::new();
-    let live = crate::flow::liveness(&p.code);
-    for (&(pc, w), live) in p.code.iter().zip(live) {
+    let live = &p.analysis().live_out;
+    for (&(pc, w), &live) in p.code().iter().zip(live) {
         let group = map.entry((w, live)).or_insert_with(|| Group {
             word: w,
             live,

@@ -657,7 +657,7 @@ impl<'a> Emit<'a> {
                     self.constant(0, dest);
                     self.set(14, 0)
                 }
-                dest = (self.pc + 8).wrapping_add(((w << 8) as i32 >> 6) as u32)
+                dest = super::branch_target(self.pc, w)
             }
             4 => self.block(w),
             0 if w & 0x0ffffff0 == 0x012fff10 => {

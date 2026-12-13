@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-};
+use std::collections::{HashMap, HashSet};
 
 use crate::instruction_semantics::{Effect, Expr, FieldName, ValueName};
 
@@ -82,28 +79,6 @@ pub struct ArchitecturalRegister {
     pub width: u8,
 }
 
-/// Enum which describes the two supported methods of PC modifications. If your program uses any
-/// other methods, the superoptimization of the program won't work very well, as live-out registers
-/// won't be properly identified.
-/// Importantly, in the genetic algorithm, the instructions which support these must be unrestricted
-/// - ie able to take any values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BranchOffset {
-    /// Adds the value in the Expr to the decoded instruction's memory address (the add(mem_addr,
-    /// ...) need not be included, it is implied). It is assumed that the address should be the same
-    /// width as the Expr. As such, if there is a negative offset, Expr merely needs to be correctly
-    /// sign extended.
-    /// The Expr must evaluate to a Const when collapsed with a decoded instruction
-    PCRelative(Expr),
-    /// Indicates a register branch. It is assumed that all registers are live-out if there is a
-    /// register branch. It is also assumed that a Register branch is to a location which is either
-    /// itself immediately after a branch instruction and thus already inferred to be the start of a
-    /// basic block (eg bx lr always branches to the instruction right after a `bl` instruction), or is
-    /// branched to by some other piece of code. If this isn't the case, basic block analysis will not
-    /// work properly, and there may be bugs in the final program.
-    Register,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     pub name: String,
@@ -115,12 +90,6 @@ pub struct Instruction {
     /// Each instruction has a set of effects which occur. An instruction should never
     /// have two effects which could possibly write to the same location.
     pub effects: Vec<Effect>,
-
-    /// Branch instruction. Some if this instruction modifies the PC
-    /// Note that this means branch instructions and any PC-modifying instructions necessarily must
-    /// be fully separate from other instructions.
-    /// This is used for basic block analysis.
-    pub branch_instruction: Option<BranchOffset>,
 }
 
 impl Instruction {
@@ -130,13 +99,7 @@ impl Instruction {
             width,
             forms: Vec::new(),
             effects: Vec::new(),
-            branch_instruction: None,
         }
-    }
-
-    pub fn branch_instruction(mut self, branch_instruction: BranchOffset) -> Self {
-        self.branch_instruction = Some(branch_instruction);
-        self
     }
 
     pub fn form(mut self, form: InstructionForm) -> Self {
@@ -177,11 +140,6 @@ impl Instruction {
                 form: form.clone(),
                 bits: bits.to_vec(),
                 fields: Vec::new(),
-                branch_instruction: self.branch_instruction.clone(),
-                mem_addr: 0,
-                static_instruction: self.branch_instruction.is_some() || form.static_instruction,
-                scratch_rewriteable: form.scratch_rewriteable,
-                assembly_line: 0,
             };
             let mut matches = true;
 
@@ -228,19 +186,6 @@ pub struct DecodedInstruction {
     pub form: InstructionForm,
     pub bits: Vec<Bit>,
     pub fields: Vec<DecodedField>,
-    pub branch_instruction: Option<BranchOffset>,
-    pub mem_addr: usize,
-    /// Instruction must not be included in STOKE basic-block rewrites. Usually because it
-    /// includes some symbolic element (eg b label, eg ldr r0, label). We also consider a basic
-    /// block boundary to occur at these instructions.
-    pub static_instruction: bool,
-    /// Static instruction can be expanded by the architecture-specific scratch replacement path if
-    /// it is removed from a candidate ISA.
-    pub scratch_rewriteable: bool,
-    /// The line number in the assembly file which corresponds with this instruction. If the
-    /// instruction is not set as `static_instruction`, this should be a valid input to the search adapter
-    /// (ie without references to labels, etc)
-    pub assembly_line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,43 +251,6 @@ impl DecodedInstruction {
             .find(|field| field.name == Some(name.to_string()))
             .map(|field| &field.value)
     }
-
-    pub fn decode_program(filename: &str, isa: &ISA) -> Result<Vec<Self>, io::Error> {
-        let program_binary = std::fs::read_to_string(filename)?;
-
-        DecodedInstruction::decode_program_str(&program_binary, isa)
-    }
-
-    pub fn decode_program_str(program: &str, isa: &ISA) -> Result<Vec<Self>, io::Error> {
-        let mut decoded_program: Vec<DecodedInstruction> = vec![];
-
-        for (i, line) in program.lines().enumerate() {
-            let bits: Vec<Bit> = line
-                .chars()
-                .map(|c| match c {
-                    '0' => Bit::Low,
-                    '1' => Bit::High,
-                    _ => panic!("Invalid character in program binary: {}", c),
-                })
-                .collect();
-
-            let Some(mut decoded) = isa.decode(&bits) else {
-                panic!("Instruction {}: Failed to decode", i);
-            };
-
-            decoded.mem_addr = decoded_program
-                .last()
-                .map(|prev| prev.mem_addr + instruction_addr_stride(prev.bits.len()))
-                .unwrap_or(0);
-            decoded.assembly_line = i;
-            decoded_program.push(decoded);
-        }
-        Ok(decoded_program)
-    }
-}
-
-fn instruction_addr_stride(bit_width: usize) -> usize {
-    bit_width.div_ceil(8).max(1)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,11 +272,6 @@ pub struct InstructionForm {
     /// Derived values for this instruction form for semantics (eg defining a certain "operand2 = Rm << Rs")
     pub derived_values: Vec<DerivedValue>,
 
-    /// Instructions decoded with this form must not be included in STOKE basic-block rewrites,
-    /// even when the whole instruction family is not branch-like.
-    pub static_instruction: bool,
-    /// Static forms with scratch replacements may still be removed by ISA minimization.
-    pub scratch_rewriteable: bool,
     /// Candidate ISAs must keep this form active with its full original encoding space.
     pub unrestrictable: bool,
 }
@@ -380,8 +283,6 @@ impl InstructionForm {
             fields: Vec::new(),
             when: Predicate::Always,
             derived_values: Vec::new(),
-            static_instruction: false,
-            scratch_rewriteable: false,
             unrestrictable: false,
         }
     }
@@ -403,16 +304,6 @@ impl InstructionForm {
 
     pub fn derived_value(mut self, derived_value: DerivedValue) -> Self {
         self.derived_values.push(derived_value);
-        self
-    }
-
-    pub fn static_instruction(mut self) -> Self {
-        self.static_instruction = true;
-        self
-    }
-
-    pub fn scratch_rewriteable(mut self) -> Self {
-        self.scratch_rewriteable = true;
         self
     }
 
@@ -960,59 +851,6 @@ pub fn and(predicates: impl IntoIterator<Item = Predicate>) -> Predicate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    static TEST_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn write_temp_program(contents: &str) -> String {
-        let id = TEST_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut path: PathBuf = std::env::temp_dir();
-        path.push(format!(
-            "isa_minimization_decode_program_{}_{}.bin",
-            std::process::id(),
-            id
-        ));
-        fs::write(&path, contents).unwrap();
-        path.to_string_lossy().into_owned()
-    }
-
-    fn minimal_isa(instruction: Instruction) -> ISA {
-        let reg = ArchitecturalRegister {
-            identifier: 0,
-            identifier_width: 1,
-            width: 32,
-        };
-        ISA {
-            registers: vec![reg],
-            instructions: vec![instruction],
-            sp: StackPointer {
-                register: reg,
-                stack_size: 16,
-                direction: StackDirection::Downwards,
-            },
-            pc: reg,
-        }
-    }
-
-    #[test]
-    fn decode_program_reads_binary_file() {
-        let instruction = Instruction::new("NOP", 2)
-            .form(InstructionForm::new("nop_form").field(InstructionField::constant("01")));
-        let isa = minimal_isa(instruction);
-        let path = write_temp_program("01\n01\n");
-
-        let decoded = DecodedInstruction::decode_program(&path, &isa).unwrap();
-
-        assert_eq!(decoded.len(), 2);
-        assert!(decoded.iter().all(|instr| instr.name == "NOP"));
-        assert_eq!(decoded[0].assembly_line, 0);
-        assert_eq!(decoded[1].assembly_line, 1);
-    }
-
     #[test]
     fn field_and_predicate_builders_cover_variable_bits_and_field_in() {
         let field = InstructionField::variable("mode", 2)
@@ -1043,53 +881,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn find_match_marks_branch_instructions_static() {
-        let instruction = Instruction::new("BRANCH", 2)
-            .branch_instruction(BranchOffset::PCRelative(Expr::Const { value: 0, width: 8 }))
-            .form(InstructionForm::new("branch_form").field(InstructionField::constant("11")));
-
-        let decoded = instruction
-            .find_match(&BitPattern::parse("11").bits)
-            .expect("branch instruction should decode");
-
-        assert!(decoded.branch_instruction.is_some());
-        assert!(decoded.static_instruction);
-    }
-
-    #[test]
-    fn find_match_marks_static_instruction_forms_static() {
-        let instruction = Instruction::new("LOAD", 2)
-            .form(InstructionForm::new("normal").field(InstructionField::constant("00")))
-            .form(
-                InstructionForm::new("pc_relative")
-                    .field(InstructionField::constant("01"))
-                    .static_instruction(),
-            );
-
-        let normal = instruction
-            .find_match(&BitPattern::parse("00").bits)
-            .expect("normal form should decode");
-        let pc_relative = instruction
-            .find_match(&BitPattern::parse("01").bits)
-            .expect("static form should decode");
-
-        assert!(!normal.static_instruction);
-        assert!(pc_relative.branch_instruction.is_none());
-        assert!(pc_relative.static_instruction);
-    }
-
     fn decoded_with_form(form: InstructionForm, fields: Vec<DecodedField>) -> DecodedInstruction {
         DecodedInstruction {
             name: "TEST".to_string(),
             form,
             bits: BitPattern::parse("101011").bits,
             fields,
-            branch_instruction: None,
-            mem_addr: 0,
-            static_instruction: false,
-            scratch_rewriteable: false,
-            assembly_line: 0,
         }
     }
 

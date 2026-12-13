@@ -29,8 +29,7 @@ impl Effects {
         let mut flow = Flow::Next;
         let (mut reads, writes) = match w >> 25 & 7 {
             5 => {
-                let delta = ((w << 8) as i32 >> 6) as u32;
-                flow = Flow::Branch((pc + 8).wrapping_add(delta));
+                flow = Flow::Branch(super::branch_target(pc, w));
                 (0, if bit(24) { 1 << 14 } else { 0 })
             }
             4 => {
@@ -101,16 +100,40 @@ impl Effects {
     }
 }
 
+/// Register effects for unconditional instructions. Callers must separately
+/// check eligibility for any restricted execution model.
+pub(super) fn unconditional_effects(w: u32) -> (u32, u32) {
+    debug_assert_eq!(w >> 28, 14);
+    let effects = Effects::lift(0, w);
+    (effects.reads, effects.kills)
+}
+
+/// The instruction graph feeds both profiling and translation. Decode each
+/// instruction's effects once, then reuse the result for both analyses.
+pub struct Analysis {
+    pub blocks: Vec<u32>,
+    pub live_out: Vec<u32>,
+}
+
+impl Analysis {
+    pub(super) fn new(code: &[(u32, u32)]) -> Self {
+        let effects: Vec<_> = code.iter().map(|&(pc, w)| Effects::lift(pc, w)).collect();
+        Self {
+            blocks: blocks(code, &effects),
+            live_out: liveness(code, &effects),
+        }
+    }
+}
+
 /// Block IDs are the PCs of static leaders. An unresolved indirect target is
 /// conservative in liveness, regardless of its observed profile.
-pub fn blocks(code: &[(u32, u32)]) -> Vec<u32> {
+fn blocks(code: &[(u32, u32)], effects: &[Effects]) -> Vec<u32> {
     let mut leaders = std::collections::HashSet::new();
     let mut expected = None;
-    for &(pc, w) in code {
+    for (&(pc, _), effect) in code.iter().zip(effects) {
         if expected != Some(pc) {
             leaders.insert(pc);
         }
-        let effect = Effects::lift(pc, w);
         if let Flow::Branch(dst) = effect.flow {
             leaders.insert(dst);
         }
@@ -130,7 +153,7 @@ pub fn blocks(code: &[(u32, u32)]) -> Vec<u32> {
 /// Compute a least fixed point over fallthrough, branches, calls and loops.
 /// Unknown control transfers and gaps in ARM mapping symbols demand all state.
 /// No profile observations are used as evidence that a path is impossible.
-pub fn liveness(code: &[(u32, u32)]) -> Vec<u32> {
+fn liveness(code: &[(u32, u32)], effects: &[Effects]) -> Vec<u32> {
     let n = code.len();
     let index: HashMap<_, _> = code
         .iter()
@@ -139,9 +162,8 @@ pub fn liveness(code: &[(u32, u32)]) -> Vec<u32> {
         .collect();
     let mut pred = vec![vec![]; n];
     let mut live = vec![0; n];
-    let mut effects = Vec::with_capacity(n);
     for (i, &(pc, w)) in code.iter().enumerate() {
-        let e = Effects::lift(pc, w);
+        let e = effects[i];
         let mut edge = |addr| {
             if let Some(&j) = index.get(&addr) {
                 pred[j].push(i)
@@ -159,7 +181,6 @@ pub fn liveness(code: &[(u32, u32)]) -> Vec<u32> {
             }
             Flow::Unknown => live[i] = ALL,
         }
-        effects.push(e);
     }
     let mut queue: VecDeque<_> = (0..n).rev().collect();
     while let Some(j) = queue.pop_front() {
@@ -189,11 +210,14 @@ mod tests {
             (16, 0x1aff_fffb),
             (20, 0xe12f_ff1e),
         ];
-        let live = liveness(&code);
+        let live = Analysis::new(&code).live_out;
         assert_eq!(live[0] & ((1 << 1) | FLAGS), 0);
         assert_ne!(live[0] & (1 << 3), 0); // skipped conditional write
         assert_ne!(live[2] & FLAGS, 0);
         assert_eq!(live[5], ALL);
-        assert_eq!(liveness(&[(0, 0xe1a00000), (8, 0xe3a01000)])[0], ALL);
+        assert_eq!(
+            Analysis::new(&[(0, 0xe1a00000), (8, 0xe3a01000)]).live_out[0],
+            ALL
+        );
     }
 }

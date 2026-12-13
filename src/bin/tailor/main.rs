@@ -1,6 +1,6 @@
 mod database;
 use isa_minimization::{
-    arm32::{arm, flow, lower, program, stoke_arm},
+    arm32::{arm, lower, program, stoke_arm},
     bdd,
 };
 // isaopt driver. Candidate estimates never substitute for a verified result.
@@ -89,6 +89,8 @@ enum Action {
     },
     /// Inspect field coverage and programmability without emitting a processor.
     Inspect { policy: PathBuf },
+    /// Write the maximal legacy field candidate for manual editing.
+    ExportCandidate { path: PathBuf },
     /// Inspect port-level instruction decode examples.
     Probe,
 }
@@ -190,11 +192,11 @@ impl Job<'_> {
         eprintln!(
             "Profiled {} instructions, {} ARM words",
             run.cycles,
-            p.code.len()
+            p.code().len()
         );
-        let blocks = flow::blocks(&p.code);
-        let live = flow::liveness(&p.code);
-        let sites:Vec<_>=p.code.iter().enumerate().map(|(i,&(pc,w))|{
+        let blocks = &p.analysis().blocks;
+        let live = &p.analysis().live_out;
+        let sites:Vec<_>=p.code().iter().enumerate().map(|(i,&(pc,w))|{
             let f=run.counts[((pc-program::TEXT)/4)as usize];
             json!({"pc":pc,"block":blocks[i],"word":w,"live":live[i],"fetched":f.fetched,"taken":f.taken,"loop_extra":f.loop_extra})
         }).collect();
@@ -219,7 +221,7 @@ impl Job<'_> {
         ensure!(baseline.same(&result), "differential execution mismatch");
         fs::write(out.join("stdout.bin"), &result.stdout)?;
         Ok(
-            json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code.len(),"words":q.code.len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len()}),
+            json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code().len(),"words":q.code().len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len()}),
         )
     }
     fn hardware(&self, out: &Path, core: &Core, isa: &Isa, l: Id) -> Result<Value> {
@@ -383,9 +385,9 @@ impl Job<'_> {
             fs::copy(&self.cfg.core, dir.join("core_specialized.v"))?;
             fs::copy(out.join("baseline.v"), dir.join("core_resynthesized.v"))?;
             fs::copy(out.join("baseline.log"), dir.join("core_resynthesized.log"))?;
-            let item = json!({"trial":"reference","hardware":{"input_cells":core.count,"input_area":core.area,"estimated_area":core.area,"kept_cells":core.count,"mapped_area":area},"software":sw,"normalized_product":1.0,"estimated_cycles":baseline.cycles,"estimated_words":p.code.len(),"estimated_mapped_area":area});
+            let item = json!({"trial":"reference","hardware":{"input_cells":core.count,"input_area":core.area,"estimated_area":core.area,"kept_cells":core.count,"mapped_area":area},"software":sw,"normalized_product":1.0,"estimated_cycles":baseline.cycles,"estimated_words":p.code().len(),"estimated_mapped_area":area});
             measured.push(item.clone());
-            trials.push((1., p.code.len() as u64, found.front.len(), item, dir));
+            trials.push((1., p.code().len() as u64, found.front.len(), item, dir));
         }
         write(&out.join("measured.json"), &measured)?;
         trials.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
@@ -512,7 +514,10 @@ fn main() -> Result<()> {
     let out = &cfg.out;
     if !matches!(
         cfg.command,
-        Action::Verify { .. } | Action::Inspect { .. } | Action::Probe
+        Action::Verify { .. }
+            | Action::Inspect { .. }
+            | Action::ExportCandidate { .. }
+            | Action::Probe
     ) {
         fs::create_dir_all(out)?;
         write(&out.join("verification.json"), &json!({"complete":false}))?;
@@ -530,6 +535,11 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Action::ExportCandidate { path } => isa_minimization::candidate_io::write_max_candidate(
+            path,
+            &isa_minimization::arm32::definitions::isa(),
+        )
+        .map_err(anyhow::Error::msg),
         Action::Probe => {
             println!("{}", job.core(&mut isa)?.probes()?);
             Ok(())
