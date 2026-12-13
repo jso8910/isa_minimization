@@ -189,8 +189,9 @@ supplied directly to `specialize`.
 The `md5sum` ELF passed its self-check. The mapped runs agreed on
 output, status, and globals/heap. Baseline and specialized runs took
 2,856,707 and 2,857,770 clocks. The policy leaves multiplication available.
-No arithmetic resource cell was explicitly removed. The test uses the
-Embench-IoT checkout at `09c2ed8c3b7008c95d08b038de4a3f6dc103ed70`.
+No arithmetic resource cell was explicitly removed. The extra trace batches
+failed proof or timed out, so the independently replayed map retained the
+1,467 proved field ties. The test uses the Embench-IoT checkout at `09c2ed8c3b7008c95d08b038de4a3f6dc103ed70`.
 
 To reproduce the policies, save these two expressions in separate files.
 
