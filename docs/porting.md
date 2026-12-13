@@ -1,74 +1,96 @@
 # Porting TAILOR
 
-TAILOR has one software backend for 32-bit ARM state. The pipeline
-specializer accepts compatible single-clock, in-order designs. Estimates
-below count lines a port author would write or change. They are engineering
-estimates based on the present files. They exclude the CPU RTL itself and
-the time needed to validate a new architecture.
+TAILOR ships two fixed-width software targets in separate Cargo crates.
+The ARM-state target retains the legacy single-cycle and seven-stage flows.
+The RV32I/RV32IM target supplies a bare-metal environment and an Ibex
+in-order bus adapter. See [the RISC-V guide](riscv-ibex.md).
 
-## New core, same ARM ISA
+## Crate boundary
 
-| Change | Files | Estimated effort |
-|---|---|---|
-| Bind an existing fixed-latency scalar board | Copy `isa/arm-pipeline.json`. Change top, clock/reset, fetch and data port names, decode word/valid, architectural register aliases, and protected control taps. | 20–40 lines of JSON. The seven-stage binding is 23 lines. |
-| Produce a word-level Yosys JSON design | Use the [elaboration command](pipeline-support.md#bind-and-elaborate-the-core). Preserve aliases for forwarding, interlocks, and redirects. | 5–20 lines of elaboration script. Allow 0–30 RTL lines if named taps are missing. |
-| Exercise the new timing and control paths | Add a core-side testbench or adapt the existing test suite. Confirm equivalent ISA behavior and run supported Embench inputs. | Roughly 50–200 lines for targeted cases. Debugging flag, alignment and PC-read behavior is the main risk. |
-| Adapt a different memory protocol | `runtime/pipeline_tb.v`, `src/bin/tailor/pipeline/board.rs`, and the port/effect checks in `pipeline/netlist.rs` and `pipeline/taint.rs`. | Roughly 150–400 lines for a simple handshake. Multiple outstanding or reordered requests additionally need a proved response and commit model. |
+| Location | Responsibilities |
+|---|---|
+| `crates/tailor-core` | Policy BDDs, NSGA-II, STOKE search, semantic expressions, Yosys graph, sequential proof, mapping and structural audit |
+| `targets/arm7tdmi` | ARM execution and liveness, ELF/newlib runtime, fallback recipes and STOKE adapter, ARM boards and legacy cell-level flow |
+| `targets/riscv` | Encodings and extension profile, RV32 execution, ELF/newlib runtime, STOKE adapter and M lowering, Ibex elaboration and replay board |
+| `src/bin/tailor/main.rs` | Registration and default target selection |
 
-A core matching the scalar contract needs **zero edits to the Rust ISA
-backend or search**. The certificate and structural audit are shared. The
-binding limits where analysis looks for instruction legality and which
-control logic it must preserve. A new core can still expose unsupported
-Yosys state or a protocol the adapter cannot run.
+An external target links `tailor-core` and implements
+`target::TargetFactory`. It owns its argument parsing and configuration.
+Register it with the launcher's default and any bundled targets.
 
-For another single-cycle ARM core with the legacy external register-file
-interface, change `hardware` in `isa/arm.json` and pass matching `--core`
-and `--lib`. The legacy gate board expects 32-bit `pc` and
-`bulkAddrResult`. Set `AWIDTH` to 32 when elaborating in Genus. The
-legacy parser expects flat non-ANSI Verilog with named scalar pin
-connections and Liberty truth functions of up to six inputs.
+```rust
+fn main() -> anyhow::Result<()> {
+    tailor_core::target::dispatch(
+        std::env::args_os(),
+        &[&my_target::Factory],
+        "my-target",
+    )
+}
+```
 
-## New ISA
+Use a stable ID and save `target.json` with the normalized configuration so
+`verify DIR` can select the right target and reject a different profile.
+Implement `ExecutionBackend` for static legality and reference execution.
+Supply an `Isa::from_definition` encoding table and a constructive basis,
+then implement `search::Feedback` for software costs and optional recipe
+discovery. Implement `stoke::Problem` for target vocabulary, probes, and
+equivalence. Wrapping an architecture-specific toolchain or emulator belongs
+in the target crate. The engine's current instruction width is 32 bits.
 
-| Work | Existing files to use as starting points | Estimated new or rewritten lines for a comparable fixed-width ISA |
-|---|---|---:|
-| Encodings, shared fields and search rules | `isa/arm.json`, ISA selection and width assumptions in `src/bin/tailor/isa.rs` | 60–180 |
-| Instruction effects and decoding | `src/arm32/definitions.rs`, architecture-specific entry points | 1,000–2,300 |
-| Execution, ABI, flow and deterministic lowering | `src/arm32/{arm,flow,lower}.rs` | 900–1,700 |
-| ELF and bare-metal board | `src/arm32/program.rs`, `runtime/{start.S,link.ld,board.c}`, launch/filler in `src/bin/tailor/pipeline.rs` | 250–500 |
-| Rewrite search interface and replacements | `src/arm32/stoke_arm.rs`, `src/bin/tailor/{rewrite,superopt,database,main}.rs` | 450–950 |
-| New core binding and acceptance tests | ISA/core fixtures, benchmark runner, pipeline binding | 150–500 |
+## New core, same ISA
 
-Total estimate for a comparable fixed-width ISA is **2,800–6,100 lines**.
-The current six files under `src/arm32/` listed in the table total
-approximately 4,300 lines, including tests and comments. Reuse depends
-on the ISA's instruction families and the desired level of optimization.
-The greatest work is defining observable effects and building a
-constructive rewrite basis that can preserve flags, memory, and ABI.
-A partial backend without those pieces can inspect encodings but cannot
-certify general-purpose rewrites.
+1. Elaborate to word-level Yosys JSON. Keep named decode, architectural
+   register, and control taps for verification.
+2. Bind the ports in a JSON file. Start with
+   [fixed-latency ARM](../isa/arm-pipeline.json) or
+   [split-handshake Ibex](../targets/riscv/ibex/binding.json). The binding
+   names the instruction/decode boundary, architectural state, protected
+   controls and memory interface. Include forwarding, interlocks and
+   redirects where they are distinct control signals.
+3. Match the target's test board. For a compatible board, rename ports
+   in a wrapper, or reuse the ARM configurable board. For a different
+   boot address, MMIO map or memory protocol, adapt the target's board and
+   runtime. Verify baseline execution, sequential equivalence, and mapped
+   replay separately.
 
-The GA, stochastic walk, Z3 expression checker, JSON graph, taint proof,
-and protected partition audit are shared. Use a new rewrite database
-for each ISA. Alternate word widths or mixed-width code also need
-changes to `src/bdd.rs`, `src/field_policy.rs`, the word/PC layout in
-the ELF translator, the legality monitor, and the pipeline word-binding
-width checks. No second ISA has been ported, so the code counts are
-planning figures rather than measured port effort.
+A compatible core needs **zero changes to either software backend**.
+An ARM binding is 23 lines. Ibex has a 30-line adapter and a longer binding
+that lists the 31 GPR storage aliases. An additional compatible core
+typically needs 20–75 lines of binding, 5–25 lines of elaboration, and
+0–40 lines of wrapper. Allow 50–200 lines of directed tests. These are
+engineering estimates. A new protocol can require additional shared
+formal and simulation support.
 
-## Runtime assumptions
+For a legacy single-cycle ARM core, change `hardware` in `isa/arm.json`.
+Its scalar board expects 32-bit `pc` and `bulkAddrResult`. Use
+`AWIDTH=32` during elaboration and generate flat non-ANSI Verilog with
+named scalar connections. The legacy cell analysis uses Liberty functions
+of up to six inputs.
 
-The ARM backend targets deterministic, aligned, single-threaded
-bare-metal C. The ELF entry is 0x10000, the heap ends below 0xe00000,
-and the stack starts at 0x1000000 with room for spills. UART and exit are
-at 0xffff0000 and 0xffff0004. The ISA excludes self-modifying code,
-asynchronous exceptions, and Thumb execution. See [ISA coverage](isa.md)
-and [pipeline specialization](pipeline-support.md) for the proof and
-speculative-fetch contracts.
+## New ISA or extension
 
-The post-decode proposal pass in `src/bin/tailor/pipeline/trace.rs`
-uses the existing binding and legal-word predicate. A new core under the
-same port contract requires no trace code or manual stage-by-stage liveness
-annotations. This pass uses Verilator with timing support. Arithmetic
-width proposals follow the elaborated graph and require no multiplier
-stage aliases.
+The RV32 port is a small example. `isa.rs` defines forms and fields,
+`machine.rs` implements execution, `program.rs` controls the executable
+and ABI, `rewrite.rs` provides the constructive lowering, and
+`stoke_rv.rs` connects the shared search to RV semantics. The ARM port
+has more lowering, flag tracking and recipe persistence.
+
+| Work for another fixed-width target | Estimated lines |
+|---|---:|
+| Encodings, fields and basis | 150–300 |
+| Interpreter and software/gate observations | 200–600 |
+| ELF, bare-metal runtime and MMIO | 250–500 |
+| Fallback lowering and target STOKE semantics | 450–1,200 |
+| CLI, search feedback and board integration | 400–850 |
+| Directed and benchmark checks | 150–400 |
+
+Budget about **1,600–3,850 lines** for a comparable target with existing
+toolchain support. Condition flags, unusual addressing modes and a new ABI
+raise the effort. Mixed-width execution also needs a width-aware policy
+and fetch model and an ELF scanner that can identify instruction
+boundaries. Adding an extension of the same width usually changes the
+target crate's profile, encodings, effects and lowerings.
+
+See [ARM ISA coverage](isa.md),
+[pipeline specialization](pipeline-support.md) and
+[the RISC-V guide](riscv-ibex.md) for each runtime contract.

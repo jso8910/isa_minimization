@@ -283,3 +283,22 @@ Each C build writes `application.map`. The archive member list shows which newli
 ## Predicated flags regression
 
 Codex reduced the failing `qrduino` trace to a direct-core regression in `tests/conditional_flags.v`. It uses [Icarus Verilog](https://github.com/steveicarus/iverilog) 13.0, revision v13_0-dirty, by Stephen Williams and contributors under GPL-2.0, to run the Genus netlist with Yosys Liberty models. See the test and `scripts/check-flags.sh`.
+
+## RISC-V target and Ibex reproduction
+
+| Source | Use and modifications |
+|---|---|
+| [RISC-V International, Unprivileged ISA, 2025-05-08](https://docs.riscv.org/reference/isa/v20250508/unpriv/colophon.html), RV32I 2.1 and M 2.0, CC BY 4.0 | Encoding fields, RV32 execution semantics, and the defined M arithmetic edge cases in `targets/riscv/src/{isa,machine,rewrite,stoke_rv}.rs`. No spec implementation code is included. |
+| [Jin, Yang, Lyu, Gao and Bleier, æSIP, ISCA 2026](https://jerrygao.me/assets/papers/aesip.pdf) and [æSIP artifact 30120e35](https://github.com/CrucibleComputingGroup/aesip/tree/30120e35f965ce328eb84833422a2426eca06ca3), artifact GPL-3.0 | The paper is comparative background. The experiment directly elaborates the external artifact's `PdatScorrWrapper/ScorrPdat/ibex_core_with_rf.sv`. The build-local copy omits two unsupported disabled RF checks and an unused RF output. No artifact RTL or rewrite code is bundled. |
+| [lowRISC Ibex 8d171a16](https://github.com/lowRISC/ibex/tree/8d171a16d013fd31f5486b5af0a83c935687d9cc), Apache-2.0 and vendor notices | Verilog design under test. The upstream archive is used directly. `targets/riscv/ibex` supplies the local bus adapter, binding, and board. |
+| [newlib, Sourceware and contributors](https://sourceware.org/newlib/), revision [9e09d6ed](https://sourceware.org/git/?p=newlib-cygwin.git;a=commit;h=9e09d6ed83cce4777a5950412647ccc603040409), per-file notices | Linked bare-metal libc built for RV32IM ILP32. No newlib source or binaries were copied into this repository. The RV32 startup, memory map, and syscall shims are local. |
+| [Embench-IoT 09c2ed8](https://github.com/embench/embench-iot/tree/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70), per-file notices | External acceptance workloads and supplied benchmark harness. TAILOR compiles the sources unchanged with its own board hooks. |
+| [Sail RISC-V 0.13.1](https://github.com/riscv/sail-riscv), BSD-2-Clause | Independent software execution check. The local test changes the simulator memory map to match the linked image. No simulator code is imported. |
+| [Yosys-Slang](https://github.com/povik/yosys-slang), MIT | External SystemVerilog frontend for pinned Ibex sources. The resulting word-level JSON uses the existing Yosys and ABC backend. |
+
+The original Rust RISC-V target uses the shared STOKE search already
+attributed above. Its in-place vocabulary, ABI spills, shift/add product,
+and restoring integer division are local implementations. The legal-bus
+constant certificate applies Boolean implication to electrical pin
+substitution and uses equal next-state functions for induction. Its
+general hardware edit and liveness proofs retain the existing ABC basis.

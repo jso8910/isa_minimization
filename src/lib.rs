@@ -1,12 +1,3 @@
-pub mod arm32;
-pub mod bdd;
-pub mod bit;
-pub mod candidate_io;
-pub mod decoded_program;
-pub mod field_policy;
-pub mod instruction_semantics;
-pub mod isa_specification;
-pub mod parser;
-pub mod semantic_matching;
-pub mod stdcell_library;
-pub mod stoke;
+//! Compatibility exports for the original package.
+pub use tailor_arm7tdmi::arm32;
+pub use tailor_core::*;

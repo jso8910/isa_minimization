@@ -457,17 +457,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "liberty-db",
- "pest",
- "pest_derive",
- "rand 0.10.2",
- "rayon",
- "regex",
- "rhai",
- "serde",
  "serde_json",
- "thiserror",
- "z3",
+ "tailor-arm7tdmi",
+ "tailor-core",
+ "tailor-riscv",
 ]
 
 [[package]]
@@ -1096,6 +1089,50 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tailor-arm7tdmi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "tailor-core",
+]
+
+[[package]]
+name = "tailor-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "liberty-db",
+ "pest",
+ "pest_derive",
+ "rand 0.10.2",
+ "rayon",
+ "regex",
+ "rhai",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "z3",
+]
+
+[[package]]
+name = "tailor-riscv"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "tailor-core",
+ "z3",
 ]
 
 [[package]]
