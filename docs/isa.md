@@ -26,7 +26,7 @@ To prohibit register-offset loads that overwrite their address register and also
 | `any`, `all` | Disjunction or conjunction of child expressions |
 | `not` | Complement of a child expression |
 
-A field comparison is false outside forms declaring that field. Scope negation explicitly when needed. `cond` and `word` apply to every form. Boolean combinations of masked `word` predicates can describe any set of 32-bit encodings. Numeric policy literals are decimal JSON integers.
+A field comparison is false outside forms declaring that field. Scope negation explicitly when needed. `cond` and `word` apply to every form. Boolean combinations of masked `word` predicates can describe any set of 32-bit encodings. Numeric policy literals are decimal JSON integers. Both hardware backends accept this policy format. The [pipeline flow](pipeline-support.md) evaluates the same predicate for decode-derived input ties and sequential resource removal.
 
 ## Computational completeness
 

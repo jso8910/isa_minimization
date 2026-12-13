@@ -4,7 +4,7 @@
 //! The actual original behavior is a subset of this nondeterministic model.
 use super::{
     Binding, check_fetch, legality,
-    netlist::{Bit, Cell, Design},
+    netlist::{Bit, Cell, Design, Edit},
     run, yosys,
 };
 use crate::bdd::{Bdd, Id};
@@ -21,7 +21,7 @@ use std::{
 pub fn certify(
     design: &Design,
     binding: &Binding,
-    edits: &[String],
+    edits: &[Edit],
     bdd: &Bdd,
     legal: Id,
     dir: &Path,
@@ -30,8 +30,8 @@ pub fn certify(
     check_fetch(bdd, legal)?;
     fs::create_dir_all(dir)?;
     let mut witness = Witness::new(design, binding, edits)?;
-    let hdl = witness.emit(bdd, legal)?;
-    let mut model = design.abstracted(edits, true)?;
+    let (mut model, free_width) = design.abstract_reference(edits)?;
+    let hdl = witness.emit(bdd, legal, free_width)?;
     let top = &mut model["modules"][&design.module];
     if !witness.values.is_empty() {
         let vals =
@@ -69,24 +69,41 @@ struct Witness<'a> {
     affected: HashSet<Bit>,
     seeds: HashSet<Bit>,
     cut: HashSet<Bit>,
+    ties: BTreeMap<(&'a str, &'a str, usize), bool>,
     // The index is assigned at first use. The exported port is sorted by it.
     values: BTreeMap<u32, usize>,
 }
 
 impl<'a> Witness<'a> {
-    fn new(design: &'a Design, binding: &'a Binding, edits: &[String]) -> Result<Self> {
+    fn new(design: &'a Design, binding: &'a Binding, edits: &'a [Edit]) -> Result<Self> {
         let mut cut = HashSet::new();
         for alias in &binding.architectural_state {
             cut.extend(design.range(alias)?);
         }
-        let seeds = design.seeds(edits)?;
-        let affected = design.reachable(seeds.clone(), &cut, false);
+        design.validate_edits(edits)?;
+        let seeds = design.seeds(edits.iter().filter_map(Edit::removed))?;
+        let mut affected = seeds.clone();
+        let mut ties = BTreeMap::new();
+        for e in edits {
+            if let Edit::Tie(t) = e {
+                ties.insert((t.cell.as_str(), t.pin.as_str(), t.index), t.value);
+                affected.extend(
+                    design.cells[&t.cell]
+                        .outputs
+                        .iter()
+                        .copied()
+                        .filter(|b| matches!(b, Bit::Net(_))),
+                );
+            }
+        }
+        let affected = design.reachable(affected, &cut, false);
         Ok(Self {
             design,
             binding,
             affected,
             seeds,
             cut,
+            ties,
             values: BTreeMap::new(),
         })
     }
@@ -99,16 +116,7 @@ impl<'a> Witness<'a> {
     }
 
     fn any(&self, bits: impl IntoIterator<Item = Bit>) -> String {
-        let tags = bits
-            .into_iter()
-            .filter(|b| self.affected.contains(b))
-            .map(|b| self.tag(b))
-            .collect::<BTreeSet<_>>();
-        if tags.is_empty() {
-            "1'b0".into()
-        } else {
-            format!("({})", tags.into_iter().collect::<Vec<_>>().join(" | "))
-        }
+        Self::tags_or(bits.into_iter().map(|b| self.tag(b)))
     }
 
     fn value(&mut self, bit: Bit) -> String {
@@ -133,8 +141,39 @@ impl<'a> Witness<'a> {
         )
     }
 
-    fn cell(&mut self, c: &Cell, state: usize, lines: &mut String, observations: &mut Vec<String>) {
-        let affected = |b: &Bit| self.affected.contains(b);
+    fn pin_tag(&mut self, name: &str, c: &Cell, pin: &str, index: usize) -> String {
+        let bit = c.pin(pin)[index];
+        let from_source = self.tag(bit);
+        if let Some(&fixed) = self.ties.get(&(name, pin, index)) {
+            let original = self.value(bit);
+            // Even if its upstream driver is changed, the original value
+            // and the fixed value determine this edge's disagreement.
+            format!("({original} ^ 1'b{})", fixed as u8)
+        } else {
+            from_source
+        }
+    }
+
+    fn tags_or(tags: impl IntoIterator<Item = String>) -> String {
+        let tags = tags
+            .into_iter()
+            .filter(|s| s != "1'b0")
+            .collect::<BTreeSet<_>>();
+        if tags.is_empty() {
+            "1'b0".into()
+        } else {
+            format!("({})", tags.into_iter().collect::<Vec<_>>().join(" | "))
+        }
+    }
+
+    fn cell(
+        &mut self,
+        name: &str,
+        c: &Cell,
+        state: usize,
+        lines: &mut String,
+        observations: &mut Vec<String>,
+    ) {
         if c.outputs.iter().all(|b| self.seeds.contains(b)) {
             return;
         }
@@ -143,9 +182,9 @@ impl<'a> Witness<'a> {
             let q = c.pin("Q");
             let mut state_bits = vec![];
             for (&q, &d) in q.iter().zip(d) {
-                if self.cut.contains(&q) && affected(&d) {
+                if self.cut.contains(&q) && self.affected.contains(&d) {
                     observations.push(self.tag(d));
-                } else if affected(&q) {
+                } else if self.affected.contains(&q) {
                     state_bits.push((self.tag(q), self.tag(d)));
                 }
             }
@@ -176,17 +215,15 @@ impl<'a> Witness<'a> {
         } else if matches!(c.kind.as_str(), "$mux" | "$pmux") {
             let s = c.pin("S");
             let outputs = c.pin("Y");
-            let a = c.pin("A");
-            let b = c.pin("B");
-            let select_taint = self.any(s.iter().copied());
+            let select_taint = Self::tags_or((0..s.len()).map(|i| self.pin_tag(name, c, "S", i)));
             for (i, &y) in outputs.iter().enumerate() {
                 if !self.affected.contains(&y) {
                     continue;
                 }
-                let ay = self.tag(a[i]);
+                let ay = self.pin_tag(name, c, "A", i);
                 let mut cases = vec![];
                 for (j, &s) in s.iter().enumerate() {
-                    let input = self.tag(b[i + j * outputs.len()]);
+                    let input = self.pin_tag(name, c, "B", i + j * outputs.len());
                     if input != "1'b0" {
                         cases.push(format!("({} & {input})", self.value(s)));
                     }
@@ -205,18 +242,23 @@ impl<'a> Witness<'a> {
         } else {
             // Any unmodeled combinational dependency can propagate
             // disagreement, including carry chains and reconvergence.
-            let source = self.any(c.inputs.iter().copied());
-            for &out in c.outputs.iter().filter(|b| affected(b)) {
+            let source = Self::tags_or(
+                c.input_pins
+                    .iter()
+                    .flat_map(|pin| (0..c.pin(pin).len()).map(move |i| (pin, i)))
+                    .map(|(p, i)| self.pin_tag(name, c, p, i)),
+            );
+            for &out in c.outputs.iter().filter(|b| self.affected.contains(b)) {
                 writeln!(lines, "assign {} = {source};", self.tag(out)).unwrap();
             }
         }
     }
 
-    fn emit(&mut self, bdd: &Bdd, legal: Id) -> Result<String> {
+    fn emit(&mut self, bdd: &Bdd, legal: Id, free_width: usize) -> Result<String> {
         let mut body = String::new();
         let mut observations = vec![];
-        for (i, c) in self.design.cells.values().enumerate() {
-            self.cell(c, i, &mut body, &mut observations);
+        for (i, (name, c)) in self.design.cells.iter().enumerate() {
+            self.cell(name, c, i, &mut body, &mut observations);
         }
         let a = self.binding;
         for n in a.protected_controls.iter().chain([
@@ -296,13 +338,8 @@ impl<'a> Witness<'a> {
             }
             connect.push(".tailor_values(value_port)".into());
         }
-        if !self.seeds.is_empty() {
-            writeln!(
-                hdr,
-                "(* anyseq *) reg [{}:0] arbitrary;",
-                self.seeds.len() - 1
-            )
-            .unwrap();
+        if free_width != 0 {
+            writeln!(hdr, "(* anyseq *) reg [{}:0] arbitrary;", free_width - 1).unwrap();
             connect.push(".tailor_free(arbitrary)".into());
         }
         writeln!(hdr, "{} reference_core({});", a.module, connect.join(", ")).unwrap();
@@ -354,7 +391,8 @@ module demo(input clk,rst,input [31:0] inst,dram,
             if (live) architect<=product;
         end
     end
-    wire [7:0] product_next=decode[15:8]*decode[23:16];
+    wire [7:0] operand=decode[0] ? decode[15:8] : 8'h00;
+    wire [7:0] product_next=operand*decode[23:16];
     always @(posedge clk) if (!hold)
         product<=product_next;
     assign addr=0;
@@ -392,7 +430,11 @@ endmodule
                 },
             };
             let design = Design::load(&dir.join("design.json"), &binding)?;
-            let proposed = design.resources();
+            let proposed = design
+                .resources()
+                .into_iter()
+                .map(Edit::Remove)
+                .collect::<Vec<_>>();
             let mut invalid = binding.clone();
             invalid.decode_valid = "hold".into();
             assert!(Design::load(&dir.join("design.json"), &invalid).is_err());
@@ -417,6 +459,38 @@ endmodule
                     &bdd,
                     1,
                     &dir.join("live"),
+                    end
+                )
+                .is_err()
+            );
+            // Exclude one operand bit only when the multiply is selected.
+            // Multiplication with other operand bits stays legal.
+            let blocked = bdd.cube(0x101, 0x101);
+            let scoped = bdd.not(blocked);
+            let fields = crate::pipeline::fields::Fields::discover(&design, &binding, &mut bdd, 1)?;
+            let narrowed = fields
+                .for_policy(&bdd, scoped)
+                .into_iter()
+                .map(Edit::Tie)
+                .collect::<Vec<_>>();
+            assert!(!narrowed.is_empty());
+            certify(
+                &design,
+                &binding,
+                &narrowed,
+                &bdd,
+                scoped,
+                &dir.join("field"),
+                end,
+            )?;
+            assert!(
+                certify(
+                    &design,
+                    &binding,
+                    &narrowed,
+                    &bdd,
+                    1,
+                    &dir.join("field-live"),
                     end
                 )
                 .is_err()

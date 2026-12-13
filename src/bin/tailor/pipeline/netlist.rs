@@ -2,7 +2,7 @@
 //! document for Yosys emission and use typed views for analysis.
 use super::Binding;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -56,6 +56,7 @@ pub struct Cell {
     pub kind: String,
     pub pins: BTreeMap<String, Vec<Bit>>,
     pub inputs: Vec<Bit>,
+    pub input_pins: BTreeSet<String>,
     pub outputs: Vec<Bit>,
     pub parameters: BTreeMap<String, String>,
 }
@@ -66,6 +67,40 @@ impl Cell {
     }
     pub fn pin(&self, p: &str) -> &[Bit] {
         &self.pins[p]
+    }
+}
+
+/// A tie changes one consumer pin, leaving its driver and other uses intact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tie {
+    pub cell: String,
+    pub pin: String,
+    pub index: usize,
+    pub value: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Edit {
+    Remove(String),
+    Tie(Tie),
+}
+impl Edit {
+    pub fn removed(&self) -> Option<&str> {
+        if let Self::Remove(name) = self {
+            Some(name)
+        } else {
+            None
+        }
+    }
+    pub fn description(&self) -> String {
+        match self {
+            Self::Remove(n) => format!("Removed: {n}"),
+            Self::Tie(t) => format!(
+                "Tied {}.{}[{}] to {}",
+                t.cell, t.pin, t.index, t.value as u8
+            ),
+        }
     }
 }
 
@@ -183,6 +218,12 @@ impl Design {
                     kind: j.kind,
                     pins,
                     inputs,
+                    input_pins: j
+                        .port_directions
+                        .iter()
+                        .filter(|(_, dir)| *dir == "input")
+                        .map(|(pin, _)| pin.clone())
+                        .collect(),
                     outputs,
                     parameters: j.parameters,
                 },
@@ -387,28 +428,45 @@ impl Design {
         if resources.is_empty() {
             return Ok(vec![]);
         }
-        let reachable = self.reachable(self.seeds(&resources)?, &HashSet::new(), true);
-        // Remove unused follow-on arithmetic as well as the original
-        // operation. The control partition terminates this discovery walk.
-        let mut expanded = resources.clone();
-        expanded.extend(
-            self.cells
-                .iter()
-                .filter(|(name, c)| {
-                    !self.protected.contains(*name)
-                        && matches!(c.kind.as_str(), "$add" | "$sub")
-                        && c.inputs.iter().any(|b| reachable.contains(b))
-                })
-                .map(|(n, _)| n.clone()),
-        );
-        Ok(if expanded.len() == resources.len() {
-            vec![resources]
-        } else {
-            vec![expanded, resources]
-        })
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for name in &resources {
+            groups
+                .entry(&self.cells[name].kind)
+                .or_default()
+                .push(name.clone());
+        }
+        let mut groups = groups.into_values().collect::<Vec<_>>();
+        groups.sort_by_key(|group| std::cmp::Reverse(group.len()));
+        let mut proposals = vec![];
+        // Keep independent resource types eligible even when another type
+        // is still live. Try the union first to capture combined savings.
+        for roots in std::iter::once(resources).chain(groups) {
+            let reachable = self.reachable(
+                self.seeds(roots.iter().map(String::as_str))?,
+                &HashSet::new(),
+                true,
+            );
+            let mut expanded = roots.clone();
+            expanded.extend(
+                self.cells
+                    .iter()
+                    .filter(|(name, c)| {
+                        !self.protected.contains(*name)
+                            && matches!(c.kind.as_str(), "$add" | "$sub")
+                            && c.inputs.iter().any(|b| reachable.contains(b))
+                    })
+                    .map(|(n, _)| n.clone()),
+            );
+            for group in [expanded, roots] {
+                if !proposals.contains(&group) {
+                    proposals.push(group);
+                }
+            }
+        }
+        Ok(proposals)
     }
 
-    pub fn seeds(&self, names: &[String]) -> Result<HashSet<Bit>> {
+    pub fn seeds<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<HashSet<Bit>> {
         let mut seeds = HashSet::new();
         for n in names {
             let cell = self
@@ -431,21 +489,82 @@ impl Design {
         Ok(seeds)
     }
 
-    pub fn abstracted(&self, names: &[String], symbolic: bool) -> Result<Value> {
-        self.seeds(names)?;
+    pub fn protected(&self, name: &str) -> bool {
+        self.protected.contains(name)
+    }
+
+    pub fn validate_edits(&self, edits: &[Edit]) -> Result<()> {
+        self.seeds(edits.iter().filter_map(Edit::removed))?;
+        let mut positions = HashSet::new();
+        for e in edits {
+            let Edit::Tie(t) = e else {
+                continue;
+            };
+            let cell = self
+                .cells
+                .get(&t.cell)
+                .with_context(|| format!("unknown edited cell {}", t.cell))?;
+            ensure!(
+                !cell.state() && !self.protected(&t.cell),
+                "tie on state or protected cell {}",
+                t.cell
+            );
+            cell.pins
+                .get(&t.pin)
+                .and_then(|bits| bits.get(t.index))
+                .context("invalid tie location")?;
+            ensure!(
+                cell.input_pins.contains(&t.pin),
+                "tie must target a cell input"
+            );
+            ensure!(
+                positions.insert((&t.cell, &t.pin, t.index)),
+                "multiple ties on the same input"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn abstracted(&self, edits: &[Edit]) -> Result<Value> {
+        self.validate_edits(edits)?;
         let mut raw = self.raw.clone();
-        substitute(&mut raw, &self.module, names, symbolic)?;
+        substitute(&mut raw, &self.module, edits, false)?;
         Ok(raw)
+    }
+
+    /// Model all expensive resource results as arbitrary for the witness.
+    /// Unedited resources still propagate taint from their inputs. Abstracting
+    /// their clean values only widens the possible control histories.
+    pub fn abstract_reference(&self, edits: &[Edit]) -> Result<(Value, usize)> {
+        self.validate_edits(edits)?;
+        let mut raw = self.raw.clone();
+        let mut resources = self
+            .cells
+            .iter()
+            .filter(|(_, c)| expensive(c))
+            .map(|(n, _)| Edit::Remove(n.clone()))
+            .collect::<Vec<_>>();
+        for edit in edits.iter().filter(|e| e.removed().is_some()) {
+            if !resources.contains(edit) {
+                resources.push(edit.clone());
+            }
+        }
+        let count = substitute(&mut raw, &self.module, &resources, true)?;
+        Ok((raw, count))
     }
 }
 
+fn expensive(cell: &Cell) -> bool {
+    matches!(cell.kind.as_str(), "$mul" | "$div" | "$mod" | "$pow")
+}
+
 /// Apply edits to either export of the same elaborated design. Yosys can
-/// renumber the wires when it extracts the protected partition.
-pub fn substitute(raw: &mut Value, module: &str, names: &[String], symbolic: bool) -> Result<()> {
+/// renumber wires when it extracts the protected partition.
+pub fn substitute(raw: &mut Value, module: &str, edits: &[Edit], symbolic: bool) -> Result<usize> {
     let top = &mut raw["modules"][module];
     let cells = top["cells"].as_object_mut().context("missing cells")?;
     let mut seeds = HashSet::new();
-    for n in names {
+    for n in edits.iter().filter_map(Edit::removed) {
         let cell = cells
             .remove(n)
             .with_context(|| format!("missing or protected edit cell {n}"))?;
@@ -463,6 +582,7 @@ pub fn substitute(raw: &mut Value, module: &str, names: &[String], symbolic: boo
             }
         }
     }
+    let count = seeds.len();
     if symbolic {
         let mut s = seeds.into_iter().collect::<Vec<_>>();
         s.sort_unstable();
@@ -471,9 +591,26 @@ pub fn substitute(raw: &mut Value, module: &str, names: &[String], symbolic: boo
             top["netnames"]["tailor_free"] = json!({"hide_name":0,"bits":s,"attributes":{}});
         }
     } else {
+        for e in edits {
+            let Edit::Tie(t) = e else {
+                continue;
+            };
+            let cell = cells
+                .get_mut(&t.cell)
+                .context("tie targets a removed or protected cell")?;
+            ensure!(
+                cell["port_directions"][&t.pin] == "input",
+                "tie must target an input"
+            );
+            let pin = cell["connections"][&t.pin]
+                .as_array_mut()
+                .and_then(|p| p.get_mut(t.index))
+                .context("missing tie location")?;
+            *pin = constant(t.value);
+        }
         let replace = |wire: &mut Value| {
             if wire.as_u64().is_some_and(|b| seeds.contains(&b)) {
-                *wire = json!("0");
+                *wire = constant(false);
             }
         };
         for c in cells.values_mut() {
@@ -491,5 +628,8 @@ pub fn substitute(raw: &mut Value, module: &str, names: &[String], symbolic: boo
             }
         }
     }
-    Ok(())
+    Ok(count)
+}
+fn constant(v: bool) -> Value {
+    json!(if v { "1" } else { "0" })
 }

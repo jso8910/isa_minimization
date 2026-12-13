@@ -6,24 +6,33 @@ use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 impl Job<'_> {
-    pub fn pipeline(&self, dir: &Path) -> Result<Option<Model>> {
+    pub fn pipeline(&self, dir: &Path, isa: &mut Isa) -> Result<Option<Model>> {
         let Some(path) = &self.cfg.pipeline_binding else {
             return Ok(None);
         };
         fs::create_dir_all(dir)?;
         let binding = Binding::load(path)?;
-        let model = Model::new(binding, &self.cfg.core, dir, &self.cfg.lib, self.deadline)?;
+        let model = Model::new(
+            binding,
+            &self.cfg.core,
+            dir,
+            &mut isa.b,
+            isa.base,
+            &self.cfg.lib,
+            self.deadline,
+        )?;
         write(&dir.join(super::MANIFEST), &model.binding)?;
         Ok(Some(model))
     }
 
     pub fn pipeline_trial(&self, model: &Model, dir: &Path, isa: &Isa, legal: Id) -> Result<Value> {
-        let area = model.emit(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
-        model.prove(dir, &isa.b, legal, self.deadline)?;
+        let (area, edits) = model.emit(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
+        let resources = edits.iter().filter(|e| e.removed().is_some()).count();
         Ok(json!({
             "mapped_area":area,"baseline_mapped_area":model.baseline,
             "estimated_area":model.estimate(&isa.b,legal),
-            "eliminated_resources":model.edit_count(&isa.b,legal)
+            "eliminated_resources":resources,
+            "tied_inputs":edits.len()-resources
         }))
     }
 
@@ -151,9 +160,9 @@ impl Job<'_> {
         design: &super::netlist::Design,
         binding: &Binding,
     ) -> Result<()> {
-        let edits: Vec<String> =
+        let edits: Vec<super::netlist::Edit> =
             serde_json::from_slice(&fs::read(dir.join("pipeline-edits.json"))?)?;
-        let expected = design.abstracted(&edits, false)?;
+        let expected = design.abstracted(&edits)?;
         let saved: Value = serde_json::from_slice(&fs::read(dir.join("core_specialized.json"))?)?;
         ensure!(
             expected == saved,
@@ -195,7 +204,9 @@ impl Job<'_> {
 
     pub fn pipeline_specialize(&self, out: &Path, isa: &mut Isa, legal: Id) -> Result<Value> {
         check_fetch(&isa.b, legal)?;
-        let mut model = self.pipeline(out)?.context("pipeline binding missing")?;
+        let mut model = self
+            .pipeline(out, isa)?
+            .context("pipeline binding missing")?;
         let mut hw = self.pipeline_discovery(&mut model, isa, legal, out)?;
         hw["baseline_mapped_area"] = json!(model.baseline);
         Ok(hw)

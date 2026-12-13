@@ -271,7 +271,7 @@ impl Job<'_> {
     fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id) -> Result<()> {
         let out = &self.cfg.out;
         let (p, baseline) = self.compile(input, isa)?;
-        let mut pipeline = self.pipeline(out)?;
+        let mut pipeline = self.pipeline(out, isa)?;
         let core = if pipeline.is_none() {
             Some(self.core(isa)?)
         } else {

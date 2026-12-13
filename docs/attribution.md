@@ -22,7 +22,9 @@
   memory board to the scalar data port and loads the ELF's instruction map
   separately.
 - Codex wrote the taint propagation, protected partitioning, and policy
-  certificate integration for this branch. Yosys and Berkeley ABC are used
+  certificate integration for this branch. Pipeline field analysis reuses
+  TAILOR's existing instruction BDD and derives consumer-pin proposals
+  from the elaborated decode functions. Yosys and Berkeley ABC are used
   as external tools, with the notices listed below. ABC's PDR engine certifies
   the absence of a reachable observable difference. The branch uses its
   engine directly through a generated AIGER model.

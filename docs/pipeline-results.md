@@ -141,3 +141,31 @@ An exploratory whole-design Yosys equivalence run between the
 elaborated and technology-mapped no-multiply implementations did not
 close within its 100-second limit. Baseline ARM architectural conformance
 and global minimality of the mapped design remain separate questions.
+
+## Field-sensitive follow-up
+
+The pipeline consumes the complete Boolean policy during area estimation and
+proof. These fixed policies were tested independently of the no-multiply
+anchor. The baseline for every row is 37,550.954 Nangate units.
+
+| Policy | Mapped area | Accepted pin ties | Arithmetic resources removed |
+|---|---:|---:|---:|
+| Clear the second immediate shift bit | 37,537.388 | 19 | 0 |
+| Exclude immediate data-processing forms | 37,511.054 | 112 | 0 |
+| Restrict immediate rotates and immediate bit 6 | 37,550.954 | 0 | 0 |
+| Combine a register-field equality with a scoped immediate mask/range | 37,550.954 | 0 | 0 |
+| No multiply, with field analysis also enabled | 25,988.998 | 198 | 7 |
+
+The rotate/bit-6 ties passed the proof but mapped larger, so the mapper
+kept the original baseline. The compound policy combines excluding
+register-offset loads with `rd == rn` and excluding data-processing
+immediates with rotate 2–9 and bit 7 set. It passed the hardware checks
+without a reduction. A valid policy can leave the same logic necessary
+for other encodings. Unsupported or unprofitable proposals are discarded
+while the requested encoding predicate stays in effect.
+
+The shift-bit policy also passed full mapped gate replay on the control
+fixture. Its rewritten ELF retained the conditional multiply-accumulate,
+and ran in 201 clocks against 155 for the original. The hardware lab
+test isolates policy support. At a strict slowdown cap, the search may
+select a different policy.
