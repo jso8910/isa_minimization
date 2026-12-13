@@ -169,3 +169,9 @@ fixture. Its rewritten ELF retained the conditional multiply-accumulate,
 and ran in 201 clocks against 155 for the original. The hardware lab
 test isolates policy support. At a strict slowdown cap, the search may
 select a different policy.
+
+On the same fixture, the GA shortlisted a policy combining 22 form and
+field restrictions. It accepted 1,150 pin ties and kept the arithmetic
+resources, including the short multiply-accumulate used by the fixture.
+Matched mapped area was 35,139.930, a 6.42% reduction. Full mapped replay
+measured 155 → 156 clocks with the same dynamic instruction count.

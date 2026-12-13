@@ -379,26 +379,33 @@ impl Job<'_> {
         let mut trials = vec![];
         let mut measured = vec![];
         let reference_isa = isa.base;
+        // An inconclusive late pipeline trial must leave time to emit the
+        // already checked reference and select from the proved candidates.
+        let reserve = if pipeline.is_some() {
+            (self.cfg.budget / 3).min(60)
+        } else {
+            0
+        };
+        let trial_job = Job {
+            cfg: self.cfg,
+            deadline: self.deadline - Duration::from_secs(reserve),
+            started: self.started,
+        };
         for (trial, (i, c)) in shortlist
             .into_iter()
             .filter(|(_, c)| pipeline.is_none() || c.legal != reference_isa)
             .take(5)
             .enumerate()
         {
-            if trial > 0
-                && self
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    < 12
-            {
+            let time = trial_job.deadline.saturating_duration_since(Instant::now());
+            if (pipeline.is_some() || trial > 0) && time.as_secs() < 12 {
                 break;
             }
             let dir = out.join(format!("trial-{i}"));
             fs::create_dir_all(&dir)?;
             let l = certified(isa, &c.policy, basis)?;
             ensure!(c.legal == l);
-            let sw = match self.translate(&dir, isa, l, &p, &baseline, &db.book) {
+            let sw = match trial_job.translate(&dir, isa, l, &p, &baseline, &db.book) {
                 Ok(sw) => sw,
                 Err(err) => {
                     eprintln!("candidate {i}: {err}");
@@ -416,7 +423,7 @@ impl Job<'_> {
                 }
             }
             let hw = if let Some(model) = &pipeline {
-                match self.pipeline_trial(model, &dir, isa, l) {
+                match trial_job.pipeline_trial(model, &dir, isa, l) {
                     Ok(hw) => hw,
                     Err(err) => {
                         eprintln!("pipeline candidate {i}: {err}");
@@ -432,7 +439,7 @@ impl Job<'_> {
             if let Some(model) = &pipeline {
                 if let Some(n) = pipeline_baseline {
                     reference_cycles = n;
-                    match self.pipeline_gate(
+                    match trial_job.pipeline_gate(
                         &model.binding,
                         &dir.join("gate-specialized"),
                         &dir.join("core_resynthesized.v"),
