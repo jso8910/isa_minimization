@@ -14,7 +14,7 @@ The ARM effect definitions, candidate import, and sequential Z3 verifier come fr
 
 ## Search and reuse
 
-The [STOKE implementation](../src/stoke.rs) changes an opcode, changes an operand, swaps slots or replaces a slot. Two slots can be inactive. Legal mutation buckets give symmetric proposals. The walk accepts improvements and probabilistically accepts regressions. First minimize live-output bit errors over edge cases and seeded probes, with credit for a value in the wrong register. Validate exact test matches symbolically, add counterexamples, then optimize fetch cost while keeping the best proved body. Unknown is a miss.
+The [STOKE implementation](../crates/tailor-core/src/stoke.rs) changes an opcode, changes an operand, swaps slots or replaces a slot. Two slots can be inactive. Legal mutation buckets give symmetric proposals. The walk accepts improvements and probabilistically accepts regressions. First minimize live-output bit errors over edge cases and seeded probes, with credit for a value in the wrong register. Validate exact test matches symbolically, add counterexamples, then optimize fetch cost while keeping the best proved body. Unknown is a miss.
 
 The ARM vocabulary covers unconditional flag-independent register arithmetic, logic, selected shifts, constants and multiplies. Memory, control flow, PC, SP, carry-dependent operations and flag writes stay outside stochastic search. These limits apply to search, not to the deterministic translator. The default workflow searches one original instruction at a time.
 
@@ -31,5 +31,7 @@ The symbolic optimizer and SAT miter use the same Verilog parser. Source spans k
 Forward symbolic simulation bounds where each net may be zero or one. Backward sensitivity tracks observable values. Unknowns retain logic. Truth-table partitioning and shared OR trees detect implications such as B implying A in NAND(A, B). Only tie A high if every unmatched term is impossible. One group of compatible guards is precomputed for speed. Backward reachability counts shared cells once. Two matched ABC maps calibrate the estimate using retained full adders.
 
 The paired-value proof checks every output and state input under legal words, with Yosys SAT fallback. Force SAT with `--sat`. This covers the commented netlist. Remapping trusts Yosys/ABC and replay checks reproducibility. The instruction monitor is separate. The environment must enforce legal fetches.
+
+[Logic optimization](logic-optimization.md) walks through the gate-removal decisions, the independent proof, and area measurement. [Pipeline binding](pipeline-binding.md) describes the sequential noninterference check and its binding.
 
 Default optimization and verification run both gate models with the external register file. The board compares fetch count after launch, exit status, UART output and globals/heap with the interpreter. `--no-rtl` skips gate simulation. Standalone rewrite runs the interpreter and selected proofs. Its software-only verification can also execute both images on the original gates. These tests cover the supplied workload. Deterministic lowering as a whole has no universal equivalence proof.
