@@ -69,6 +69,15 @@ field and combine predicates. For example, this policy excludes odd
 {"exclude":[{"all":[{"form":"mul"},{"field":"rs2","mask":1,"eq":1}]}]}
 ```
 
+For a longer proof run, use `--budget 1200 --resource-proof-seconds 1000`.
+The override gives the resource-removal proposals a shared allowance.
+Each attempt gets a share of the remaining allowance. TAILOR reserves
+at least 120 seconds of the hardware budget for later stages. The
+default still uses one third of the remaining hardware budget, capped
+at 100 seconds. Taint proofs for handshake bindings use ABC's
+abstraction-refinement mode on the same sequential witness. Without `--no-rtl`, a single application specialization
+also reserves time for gate simulation.
+
 ## Software
 
 GCC links an RV32 ELF with separate code, data and snippet regions. The
@@ -117,5 +126,5 @@ cycles include startup and C-library code. The output directory contains
 the legal-encoding monitor, specialized source and mapped Verilog,
 policy, ELFs, proofs, and failed candidate logs.
 
-See [measurement results](riscv-ibex-results.md),
+See [long-proof results](ibex-long-proofs.md), [initial measurements](riscv-ibex-results.md),
 [porting](porting.md) and [attribution](attribution.md).

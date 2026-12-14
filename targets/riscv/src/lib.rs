@@ -100,6 +100,7 @@ impl TargetFactory for Factory {
                 let job = Job {
                     end,
                     limit: args.limit,
+                    resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
                     config: &config,
                 };
@@ -125,6 +126,7 @@ impl TargetFactory for Factory {
                 let job = Job {
                     end,
                     limit: args.limit,
+                    resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
                     config: &config,
                 };
@@ -147,6 +149,7 @@ impl TargetFactory for Factory {
                 let job = Job {
                     end,
                     limit: args.limit,
+                    resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
                     config: &config,
                 };
@@ -171,6 +174,7 @@ impl TargetFactory for Factory {
                 let job = Job {
                     end,
                     limit: args.limit,
+                    resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
                     config: &config,
                 };
@@ -191,6 +195,10 @@ struct Cli {
     budget: u64,
     #[arg(long, global = true, default_value_t = 150_000_000)]
     limit: u64,
+    /// Override the shared budget for resource-removal proofs, in seconds.
+    /// Remapping and replay still need time within --budget.
+    #[arg(long, global = true, value_parser=clap::value_parser!(u64).range(1..=3450))]
+    resource_proof_seconds: Option<u64>,
     /// Skip gate simulation. Hardware specialization and proof still run.
     #[arg(long, global = true)]
     no_rtl: bool,
@@ -287,9 +295,20 @@ struct Job<'a> {
     limit: u64,
     end: Instant,
     software_only: bool,
+    resource_proof_seconds: Option<u64>,
 }
 
 impl Job<'_> {
+    fn discovery_deadline(&self) -> Instant {
+        let now = Instant::now();
+        let left = self.end.saturating_duration_since(now);
+        let allowance = self.resource_proof_seconds.map_or_else(
+            || (left / 3).min(Duration::from_secs(100)),
+            |secs| Duration::from_secs(secs).min(left.saturating_sub(Duration::from_secs(120))),
+        );
+        now + allowance
+    }
+
     fn setup(&self, isa: &Isa, out: &Path, policy: &Policy) -> Result<()> {
         fs::create_dir_all(out)?;
         write(
@@ -399,7 +418,7 @@ impl Job<'_> {
         };
         let mut model = hardware.model(isa, hw, out)?;
         if legal != isa.base || !self.config.has_m() {
-            model.propose(&mut isa.b, legal, &hw.lib, discovery_deadline(hardware.end))?;
+            model.propose(&mut isa.b, legal, &hw.lib, hardware.discovery_deadline())?;
         }
         let mut metrics = hardware.finish(isa, legal, hw, &model, out)?;
         if let Some((software, before)) = software {
@@ -608,7 +627,7 @@ impl Job<'_> {
         let mut model = self.model(isa, hw, out)?;
         let anchor = isa.restrict(&isa.def.search.anchor.clone())?;
         if anchor != isa.base || !self.config.has_m() {
-            model.propose(&mut isa.b, anchor, &hw.lib, discovery_deadline(self.end))?;
+            model.propose(&mut isa.b, anchor, &hw.lib, self.discovery_deadline())?;
         }
         let mut feedback = Profile {
             program: &original,
@@ -755,11 +774,6 @@ impl Job<'_> {
         println!("{}", serde_json::to_string_pretty(&metrics)?);
         Ok(())
     }
-}
-
-fn discovery_deadline(end: Instant) -> Instant {
-    let now = Instant::now();
-    now + (end.saturating_duration_since(now) / 3).min(Duration::from_secs(100))
 }
 
 struct Profile<'a> {

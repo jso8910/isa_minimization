@@ -111,11 +111,61 @@ fn exact(bdd: &mut Bdd, c: &Cell, known: &HashMap<Bit, Id>) -> Vec<Option<Id>> {
         .collect()
 }
 
+/// Recognize per-bit replicas of a decode register by its load data and
+/// hold mux. These are proposal seeds only. The sequential proof still
+/// checks the real flops, including independent initial values.
+fn decode_replicas(design: &Design, decode: &[Bit]) -> HashMap<Bit, usize> {
+    let mut muxes = HashMap::new();
+    for cell in design.cells.values().filter(|c| c.kind == "$mux") {
+        for (i, &out) in cell.pin("Y").iter().enumerate() {
+            muxes.insert(out, (cell.pin("A")[i], cell.pin("B")[i], cell.pin("S")[0]));
+        }
+    }
+    let mut signatures = HashMap::new();
+    for cell in design.cells.values().filter(|c| c.state()) {
+        for (i, (&q, &d)) in cell.pin("Q").iter().zip(cell.pin("D")).enumerate() {
+            let (a, b, enable) = match muxes.get(&d) {
+                Some(&(a, b, enable)) => (a, b, enable),
+                None => continue,
+            };
+            let (data, positive) = if a == q {
+                (b, true)
+            } else if b == q {
+                (a, false)
+            } else {
+                continue;
+            };
+            let reset = cell
+                .parameters
+                .get("ARST_VALUE")
+                .and_then(|v| v.bytes().rev().nth(i));
+            signatures.insert(q, (data, enable, positive, reset));
+        }
+    }
+    let mut roots = HashMap::new();
+    for (i, bit) in decode.iter().enumerate() {
+        if let Some(key) = signatures.get(bit) {
+            roots
+                .entry(*key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+    }
+    signatures
+        .into_iter()
+        .filter_map(|(q, k)| roots.get(&k).copied().flatten().map(|i| (q, i)))
+        .collect()
+}
+
 impl Fields {
     pub fn discover(design: &Design, binding: &Binding, bdd: &mut Bdd, base: Id) -> Result<Self> {
         let mut known = HashMap::from([(Bit::Zero, 0), (Bit::One, 1)]);
-        for (i, bit) in design.net(&binding.decode_word)?.into_iter().enumerate() {
+        let decode = design.net(&binding.decode_word)?;
+        for (i, &bit) in decode.iter().enumerate() {
             known.insert(bit, bdd.bit(i as u8));
+        }
+        for (bit, i) in decode_replicas(design, &decode) {
+            known.entry(bit).or_insert_with(|| bdd.bit(i as u8));
         }
         // Keep the reset word in the discovery domain. The sequential
         // proof still checks all actual invalid and stalled states.

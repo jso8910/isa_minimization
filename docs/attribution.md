@@ -317,3 +317,9 @@ general hardware edit and liveness proofs retain the existing ABC basis.
   code. The existing STOKE path remains available under its prior
   attribution. The measurements in `docs/fallback-basis.md` use the
   previously credited Embench revision and synthesis/simulation tools.
+
+For the longer Ibex evaluation, TAILOR uses the abstraction-refinement
+mode of the same ABC 1.01 PDR engine (`pdr -t`, as described in its
+local command help). This is an external solver option in
+`crates/tailor-core/src/pipeline/taint.rs`. The invariant still certifies
+the original sequential witness. See the existing ABC notice above.

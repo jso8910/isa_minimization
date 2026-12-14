@@ -59,13 +59,15 @@ pub fn certify(
         "tailor_induction",
         end,
     )?;
-    let report = run(
-        dir,
-        "abc",
-        &["-c", "read_aiger sequential.aig; fold; pdr"],
-        "proof.log",
-        end,
-    )?;
+    // ABC refines the abstraction against the same sequential witness.
+    // Large handshake controllers benefit from reasoning over fewer flops.
+    let tactic = if binding.handshake.is_some() {
+        "pdr -t"
+    } else {
+        "pdr"
+    };
+    let command = format!("read_aiger sequential.aig; fold; {tactic}");
+    let report = run(dir, "abc", &["-c", &command], "proof.log", end)?;
     ensure!(
         report.contains("Property proved.") && !report.contains("was asserted"),
         "pipeline proof did not certify the proposed edits, see {}/proof.log",
