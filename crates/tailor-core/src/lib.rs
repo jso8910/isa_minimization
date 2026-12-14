@@ -1,11 +1,16 @@
 pub mod bdd;
 pub mod bit;
 pub mod candidate_io;
+pub mod capability;
 pub mod decoded_program;
+pub mod effect_analysis;
+pub mod evaluator;
 pub mod field_policy;
+pub mod genome;
 pub mod instruction_semantics;
 pub mod isa;
 pub mod isa_specification;
+pub mod liveness;
 pub mod lowering;
 pub mod parser;
 pub mod pipeline;
