@@ -30,6 +30,7 @@ certificate still checks the real flops and their initial states.
 | Exclude all M, multiplier cut and 20 field ties | 26,605.054 | 16.28% |
 | Exclude all M, with duplicate decode discovery | 25,369.218 | 20.17% |
 | Constructive basis only | 27,404.916 | 13.77% |
+| Exclude multiply, retain divide/remainder | 31,715.712 | 0.20% |
 | Exclude divide/remainder, retain multiply | 31,715.712 | 0.20% |
 | Ibex RTL configured with `RV32MNone`, fixed-width bus constraints | 24,782.156 | 22.02% |
 
