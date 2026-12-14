@@ -35,7 +35,10 @@ Supply an `Isa::from_definition` encoding table and a constructive basis,
 then implement `search::Feedback` for software costs and optional recipe
 discovery. Implement `stoke::Problem` for target vocabulary, probes, and
 equivalence. Wrapping an architecture-specific toolchain or emulator belongs
-in the target crate. The engine's current instruction width is 32 bits.
+in the target crate. The engine's current instruction width is 32 bits. Reuse
+`tailor_core::lowering` for AND/NOT synthesis, additive identities and
+predicate decision trees. The target still owns flag, register and memory
+effects. See [fallback bases](fallback-basis.md).
 
 ## New core, same ISA
 

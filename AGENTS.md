@@ -3,6 +3,7 @@
 - Comment code clearly and concisely. Explain non-obvious logic, invariants, and correctness assumptions where the reader needs them. Keep comments synchronized with the implementation.
 - Communicate clearly and concisely. Lead with results, evidence, and any limitations. Ask only for decisions that materially affect the outcome.
 - Keep documentation in docs/ clear, concise, and current. Explain each important algorithm, its assumptions, and how to test it. Update the relevant document in the same change as the behavior.
+- Prioritize the quality of the generated CPU and program. Spend more optimizer runtime when it improves the result, within any explicit user-specified budget.
 - Write the tool in Rust. Use Embench for application tests. Keep the supplied manual, Verilog and Liberty file unchanged.
 - Never report estimates as measurements. Verify instruction legality, software behavior and hardware equivalence separately. Keep failed proofs and unsupported cases visible.
 - Run cargo fmt --check and cargo test before handing off. Report which Embench programs and hardware checks actually ran.

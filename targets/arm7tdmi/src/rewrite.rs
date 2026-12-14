@@ -191,9 +191,15 @@ fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Pla
         if !virt {
             ensure!(pc != TEXT || w == 0xe3a0d401, "unexpected startup");
         }
-        let jump = branch(if virt { 14 } else { w >> 28 }, pc, at);
+        let predicated = branch(w >> 28, pc, at);
+        let guard = !virt && !b.test(l, predicated);
+        let jump = if virt || guard {
+            branch(14, pc, at)
+        } else {
+            predicated
+        };
         ensure!(b.test(l, jump), "entry branch forbidden");
-        if let Replacement::Pair(pair) = replacement {
+        if !guard && let Replacement::Pair(pair) = replacement {
             plan.patches.push((pc, jump));
             plan.pairs.push((index, plan.extra.len()));
             plan.extra.extend(pair);
@@ -202,7 +208,7 @@ fn translate(p: &Program, b: &Bdd, l: Id, book: &Book, virt: bool) -> Result<Pla
         }
         let words = Emit::new(b, l, pc, at, virt)
             .with_live(live[index])
-            .lower(w)?;
+            .lower_with_guard(w, guard)?;
         plan.patches.push((pc, jump));
         plan.extra.extend(words)
     }
@@ -232,7 +238,7 @@ impl Group {
 pub fn expansion(w: u32, live: u32, b: &Bdd, l: Id) -> Option<usize> {
     Emit::new(b, l, TEXT + 4, EXTRA, false)
         .with_live(live)
-        .lower(w)
+        .lower_with_guard(w, !b.test(l, branch(w >> 28, TEXT + 4, EXTRA)))
         .ok()
         .map(|s| s.len())
 }

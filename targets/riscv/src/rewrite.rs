@@ -1,12 +1,15 @@
-//! Address-stable lowering for RV32M and immediate arithmetic. Stubs save their scratch
-//! registers in the caller's stack and return to the original PC + 4.
+//! Address-stable lowering of RV32 arithmetic and direct conditions.
+//! Stubs save scratch state and retain the original control destinations.
 use crate::{
-    isa::{self, Op, imm_i, rd, rs1, rs2},
+    isa::{self, Op, imm_b, imm_i, rd, rs1, rs2},
     program::{EXTRA, NOP, Program},
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, path::Path, time::Instant};
-use tailor_core::bdd::{Bdd, Id};
+use tailor_core::{
+    bdd::{Bdd, Id},
+    lowering::{self, Additive, Logic},
+};
 
 const SP: usize = 2;
 const A: usize = 5;
@@ -20,7 +23,14 @@ const SA: usize = 10;
 const SB: usize = 11;
 const X: usize = 12;
 const SCRATCH: [usize; 10] = [A, B, AH, LO, HI, TMP, N, SA, SB, X];
-const FRAME: i32 = 48;
+// These scratch registers are reserved for lowering primitive operations
+// inside a snippet. They are spilled only if a fallback actually uses them.
+const P: usize = 14;
+const Q: usize = 15;
+const R: usize = 16;
+const T: usize = 17;
+const EXTRA_SCRATCH: [usize; 4] = [P, Q, R, T];
+const FRAME: i32 = 64;
 
 fn i(op: u32, f: u32, d: usize, a: usize, imm: i32) -> u32 {
     ((imm as u32 & 4095) << 20) | (a as u32) << 15 | f << 12 | (d as u32) << 7 | op
@@ -47,53 +57,206 @@ fn jump(pc: u32, dest: u32) -> Result<u32> {
         | 0x6f)
 }
 
-struct Code<'a>(Vec<u32>, &'a dyn Fn(u32) -> bool);
+struct Code<'a> {
+    words: Vec<u32>,
+    legal: &'a dyn Fn(u32) -> bool,
+    // Inputs that must be read from their entry values after an earlier
+    // operand copy could have overwritten them.
+    reloads: u32,
+}
+
+impl Additive for Code<'_> {
+    type Reg = usize;
+    fn complement(&mut self, d: usize, src: usize) {
+        self.words.push(i(0x13, 4, d, src, -1));
+    }
+    fn add(&mut self, d: usize, a: usize, b: usize) {
+        self.words.push(r(0, 0, d, a, b));
+    }
+}
 
 impl Code<'_> {
+    fn increment(&mut self, d: usize) {
+        self.words.push(i(0x13, 0, d, d, 1));
+    }
     fn op(&mut self, f: u32, d: usize, a: usize, b: usize) {
-        self.0.push(r(f, 0, d, a, b));
+        self.binary(f, 0, d, a, b);
     }
     fn sub(&mut self, d: usize, a: usize, b: usize) {
-        self.0.push(r(0, 0x20, d, a, b));
+        self.binary(0, 0x20, d, a, b);
+    }
+    fn binary(&mut self, f: u32, high: u32, d: usize, a: usize, b: usize) {
+        let word = r(f, high, d, a, b);
+        if (self.legal)(word) {
+            self.words.push(word);
+            return;
+        }
+        match isa::decode(word) {
+            Some(Op::Sub) => {
+                lowering::subtract(self, d, a, b, P, Self::increment);
+            }
+            Some(Op::Or | Op::Xor) => {
+                let regs = [a, b, P, Q];
+                let plan = lowering::logic(if f == 4 { lowering::XOR } else { lowering::OR });
+                for &(dest, step) in &plan.steps {
+                    match step {
+                        Logic::Not(src) => self.complement(regs[dest], regs[src]),
+                        Logic::And(l, rhs) => {
+                            self.words.push(r(7, 0, regs[dest], regs[l], regs[rhs]))
+                        }
+                    }
+                }
+                self.mov(d, regs[plan.result]);
+            }
+            Some(Op::Sll) => {
+                self.words.push(i(0x13, 0, T, 0, 31));
+                self.words.push(r(7, 0, T, b, T));
+                self.mov(d, a);
+                let done = self.branch(0, T, 0);
+                let top = self.here();
+                self.add(d, d, d);
+                self.words.push(i(0x13, 0, T, T, -1));
+                let back = self.branch(1, T, 0);
+                self.patch(back, top);
+                self.patch(done, self.here());
+            }
+            Some(Op::Sra) => {
+                self.words.push(i(0x13, 0, T, 0, 31));
+                self.words.push(r(5, 0, P, a, T));
+                let positive = self.branch(0, P, 0);
+                // On a negative word, complement before and after the
+                // logical shift so the injected bits become ones.
+                self.complement(P, a);
+                self.words.push(r(5, 0, d, P, b));
+                self.complement(d, d);
+                let done = self.local_jump();
+                self.patch(positive, self.here());
+                self.words.push(r(5, 0, d, a, b));
+                self.patch(done, self.here());
+            }
+            Some(Op::Slt | Op::Sltu) => {
+                self.words.push(i(0x13, 0, T, 0, 31));
+                self.words.push(r(5, 0, P, a, T));
+                self.words.push(r(5, 0, Q, b, T));
+                let same_sign = self.branch(0, P, Q);
+                self.mov(d, if f == 2 { P } else { Q });
+                let done = self.local_jump();
+                self.patch(same_sign, self.here());
+                // With equal sign bits, subtraction cannot overflow and
+                // its sign determines both signed and unsigned order.
+                lowering::subtract(self, P, a, b, P, Self::increment);
+                self.words.push(r(5, 0, d, P, T));
+                self.patch(done, self.here());
+            }
+            _ => self.words.push(word),
+        }
     }
     fn imm(&mut self, f: u32, d: usize, a: usize, v: i32) {
         let word = i(0x13, f, d, a, v);
-        if !(self.1)(word)
-            && let Some((f, high)) = isa::decode(word).and_then(isa::register_form)
-        {
-            let value = if matches!(f, 1 | 5) { v & 31 } else { v };
-            // X is spare at all immediate sites, including inside the wide
-            // product whose carry uses X only between register operations.
-            self.0.push(i(0x13, 0, X, 0, value));
-            self.0.push(r(f, high, d, a, X));
+        if (self.legal)(word) {
+            self.words.push(word);
+        } else if f == 1 {
+            let count = (v & 31) as u32;
+            if count == 0 {
+                self.mov(d, a);
+            } else {
+                // Retain the shorter register shift when it is available.
+                let shifted = r(1, 0, d, a, T);
+                if (self.legal)(shifted) && count > 2 {
+                    self.words.push(i(0x13, 0, T, 0, count as i32));
+                    self.words.push(shifted);
+                } else {
+                    lowering::shift_left(self, d, a, count);
+                }
+            }
+        } else if let Some((f, high)) = isa::decode(word).and_then(isa::register_form) {
+            // X is spare at the immediate sites of the M recipes.
+            let v = if f == 5 { v & 31 } else { v };
+            self.words.push(i(0x13, 0, X, 0, v));
+            self.binary(f, high, d, a, X);
         } else {
-            self.0.push(word);
+            self.words.push(word);
         }
     }
     fn mov(&mut self, d: usize, a: usize) {
-        self.imm(0, d, a, 0);
+        if d != a {
+            self.words.push(i(0x13, 0, d, a, 0));
+        }
+    }
+    fn constant(&mut self, d: usize, value: u32) {
+        let lo = isa::sign(value & 4095, 12) as i32;
+        if value == lo as u32 {
+            self.words.push(i(0x13, 0, d, 0, lo));
+            return;
+        }
+        let lui = value.wrapping_sub(lo as u32) | (d as u32) << 7 | 0x37;
+        if (self.legal)(lui) {
+            self.words.push(lui);
+            if lo != 0 {
+                self.words.push(i(0x13, 0, d, d, lo));
+            }
+            return;
+        }
+        // Positive 11-bit digits fit ADDI, even when the sign bit of the
+        // resulting word is set. Only the destination is live here.
+        let mut source = 0;
+        for shift in [22, 11, 0] {
+            let digit = (value >> shift) & 2047;
+            if source != 0 {
+                lowering::shift_left(self, d, d, 11);
+            }
+            if digit != 0 || (source == 0 && shift == 0) {
+                self.words.push(i(0x13, 0, d, source, digit as i32));
+                source = d;
+            }
+        }
     }
     fn here(&self) -> usize {
-        self.0.len()
+        self.words.len()
     }
-    fn branch(&mut self, f: u32, a: usize, b: usize) -> usize {
+    fn raw_branch(&mut self, f: u32, a: usize, b: usize) -> usize {
         let at = self.here();
-        self.0
+        self.words
             .push((b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x63);
         at
     }
+    fn local_jump(&mut self) -> usize {
+        let at = self.here();
+        self.words.push(0x6f);
+        at
+    }
+    fn branch(&mut self, f: u32, a: usize, b: usize) -> usize {
+        let base = (b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x63;
+        if (self.legal)(base) || f == 0 {
+            return self.raw_branch(f, a, b);
+        }
+        if f == 1 {
+            let skip = self.raw_branch(0, a, b);
+            let target = self.local_jump();
+            self.patch(skip, self.here());
+            return target;
+        }
+        self.binary(if f < 6 { 2 } else { 3 }, 0, R, a, b);
+        self.branch(if f & 1 == 0 { 1 } else { 0 }, R, 0)
+    }
     fn patch(&mut self, at: usize, to: usize) {
-        let b = ((to as i32 - at as i32) * 4) as u32;
-        self.0[at] |= ((b >> 12) & 1) << 31
-            | ((b >> 5) & 63) << 25
-            | ((b >> 1) & 15) << 8
-            | ((b >> 11) & 1) << 7;
+        if self.words[at] == 0x6f {
+            self.words[at] = jump(at as u32 * 4, to as u32 * 4).expect("local snippet JAL range");
+        } else {
+            let b = ((to as i32 - at as i32) * 4) as u32;
+            debug_assert!((-4096..4096).contains(&(b as i32)));
+            self.words[at] |= ((b >> 12) & 1) << 31
+                | ((b >> 5) & 63) << 25
+                | ((b >> 1) & 15) << 8
+                | ((b >> 11) & 1) << 7;
+        }
     }
     fn source(&mut self, dest: usize, source: usize) {
         if source == SP {
             self.imm(0, dest, SP, FRAME);
         } else if let Some(slot) = SCRATCH.iter().position(|&n| n == source) {
-            self.0.push(i(3, 2, dest, SP, 4 * slot as i32));
+            self.reloads |= 1 << source;
+            self.words.push(i(3, 2, dest, SP, 4 * slot as i32));
         } else {
             self.mov(dest, source);
         }
@@ -206,55 +369,128 @@ impl Code<'_> {
     }
 }
 
-fn stub(word: u32, op: Op, legal: &dyn Fn(u32) -> bool) -> Code<'_> {
-    let mut c = Code(vec![], legal);
-    c.imm(0, SP, SP, -FRAME);
-    for (slot, reg) in SCRATCH.into_iter().enumerate() {
-        c.0.push(store(reg, 4 * slot as i32));
-    }
-    c.source(A, rs1(word));
-    let result = if let Some((f, high)) = isa::register_form(op) {
-        // The original immediate was rejected. Use the corresponding
-        // register form even if this scratch-register spelling was legal.
-        let value = if matches!(f, 1 | 5) {
-            (imm_i(word) & 31) as i32
-        } else {
-            imm_i(word) as i32
-        };
-        c.imm(0, X, 0, value);
-        c.0.push(r(f, high, LO, A, X));
-        LO
-    } else if matches!(op, Op::Mul | Op::Mulh | Op::Mulhsu | Op::Mulhu) {
-        c.source(B, rs2(word));
-        c.multiply(op)
-    } else {
-        c.source(B, rs2(word));
-        c.divide(op)
+fn stub(word: u32, op: Op, pc: u32, base: u32, legal: &dyn Fn(u32) -> bool) -> Result<Vec<u32>> {
+    let mut c = Code {
+        words: vec![],
+        legal,
+        reloads: 0,
     };
     let dest = rd(word);
-    if dest == SP {
-        c.0.push(store(result, FRAME - 4));
-    } else {
-        c.mov(dest, result);
+    if matches!(op, Op::Lui | Op::Auipc) {
+        let origin = if op == Op::Auipc { pc } else { 0 };
+        c.constant(dest, origin.wrapping_add(word & 0xfffff000));
+        c.words.push(jump(base + 4 * c.here() as u32, pc + 4)?);
+        return Ok(c.words);
     }
-    for (slot, reg) in SCRATCH.into_iter().enumerate() {
-        if reg != dest {
-            c.0.push(i(3, 2, reg, SP, 4 * slot as i32));
+    let f = (word >> 12) & 7;
+    let branch = word & 0x7f == 0x63;
+    let immediate = isa::register_form(op).is_some();
+    let out_reg = (!branch).then_some(dest);
+    let input_a = rs1(word);
+    let input_b = if immediate { 0 } else { rs2(word) };
+    // Most simple expressions can write straight to the guest destination.
+    // Move into the canonical scratch registers only when an operand would
+    // conflict with the compiler's internal work registers or adjusted SP.
+    let safe = |reg| reg != SP && reg != X && !EXTRA_SCRATCH.contains(&reg);
+    let native = !isa::m_op(op) && safe(input_a) && safe(input_b) && out_reg.is_none_or(safe);
+    let (a, b, d) = if native {
+        (input_a, input_b, dest)
+    } else {
+        c.source(A, input_a);
+        if !immediate {
+            c.source(B, input_b);
+        }
+        (A, B, LO)
+    };
+    let mut taken = None;
+    let result = if immediate {
+        c.imm(f, d, a, imm_i(word) as i32);
+        d
+    } else if branch {
+        taken = Some(c.branch(f, a, b));
+        0
+    } else if matches!(op, Op::Mul | Op::Mulh | Op::Mulhsu | Op::Mulhu) {
+        c.multiply(op)
+    } else if isa::m_op(op) {
+        c.divide(op)
+    } else {
+        c.binary(f, word >> 25, d, a, b);
+        d
+    };
+    if let Some(dest) = out_reg {
+        if dest == SP {
+            c.words.push(store(result, FRAME - 4));
+        } else {
+            c.mov(dest, result);
         }
     }
-    if dest == SP {
-        c.0.push(i(3, 2, SP, SP, FRAME - 4));
-    } else {
-        c.imm(0, SP, SP, FRAME);
+    // Infer spills from the generated instructions. The prologue saves
+    // entry operands and clobbered scratch, and writes to the guest
+    // destination remain visible. Each scratch register has a fixed slot.
+    let clobbered = c
+        .words
+        .iter()
+        .filter(|w| matches!(*w & 0x7f, 0x03 | 0x13 | 0x33))
+        .fold(0_u32, |mask, &w| mask | 1 << rd(w));
+    let preserve = out_reg.map_or(clobbered, |d| clobbered & !(1 << d));
+    let mut head = vec![];
+    let mut restore = vec![];
+    for (slot, reg) in SCRATCH.into_iter().chain(EXTRA_SCRATCH).enumerate() {
+        let bit = 1 << reg;
+        if (preserve | c.reloads) & bit != 0 {
+            head.push(store(reg, 4 * slot as i32));
+        }
+        if preserve & bit != 0 {
+            restore.push(i(3, 2, reg, SP, 4 * slot as i32));
+        }
     }
-    c
+    if !head.is_empty() || out_reg == Some(SP) || input_a == SP || input_b == SP {
+        head.insert(0, i(0x13, 0, SP, SP, -FRAME));
+        restore.push(if out_reg == Some(SP) {
+            i(3, 2, SP, SP, FRAME - 4)
+        } else {
+            i(0x13, 0, SP, SP, FRAME)
+        });
+    }
+    c.words.extend_from_slice(&restore);
+    c.words
+        .push(jump(base + 4 * (head.len() + c.here()) as u32, pc + 4)?);
+    if let Some(branch) = taken {
+        c.patch(branch, c.here());
+        c.words.extend_from_slice(&restore);
+        c.words.push(jump(
+            base + 4 * (head.len() + c.here()) as u32,
+            pc.wrapping_add(imm_b(word)),
+        )?);
+    }
+    head.extend(c.words);
+    Ok(head)
+}
+
+/// Estimate static expansion using the same emitter. Runtime for variable
+/// shifts and M loops is still estimated from their instruction family.
+pub fn expansion(word: u32, op: Op, bdd: &Bdd, legal: Id) -> Option<usize> {
+    stub(word, op, crate::program::ENTRY, EXTRA, &|w| {
+        bdd.test(legal, w)
+    })
+    .ok()
+    .filter(|s| s.iter().all(|&w| bdd.test(legal, w)))
+    .map(|s| s.len())
+}
+
+pub fn has_fallback(word: u32, op: Op) -> bool {
+    // Match instruction families by encoding. The adapter lifts arithmetic
+    // and conditional control to the shared value rules above.
+    matches!(word & 0x7f, 0x33 | 0x63)
+        || isa::register_form(op).is_some()
+        || matches!(op, Op::Lui | Op::Auipc)
 }
 
 /// A single register move or clear can implement several degenerate
 /// cases. This also avoids spilling for arithmetic whose result is x0.
 fn trivial(word: u32, op: Op) -> Option<u32> {
     let (dest, a, b) = (rd(word), rs1(word), rs2(word));
-    if dest == 0 && crate::machine::arithmetic(op, word, 0, 0).is_some() {
+    if dest == 0 && (op == Op::Auipc || crate::machine::arithmetic(op, word, 0, 0).is_some()) {
         return Some(NOP);
     }
     let (source, value) = match op {
@@ -330,12 +566,11 @@ pub fn emit(
             word
         } else {
             ensure!(
-                (isa::m_op(op) || isa::register_form(op).is_some()) && pc < EXTRA,
+                has_fallback(word, op) && pc < EXTRA,
                 "no RV lowering for {op:?} at {pc:#x}"
             );
             let base = EXTRA + 4 * stubs.len() as u32;
-            let Code(mut code, _) = stub(word, op, &|w| bdd.test(legal, w));
-            code.push(jump(base + 4 * code.len() as u32, pc + 4)?);
+            let code = stub(word, op, pc, base, &|w| bdd.test(legal, w))?;
             ensure!(
                 code.iter().all(|&w| bdd.test(legal, w)),
                 "RV software basis is absent"
@@ -378,16 +613,13 @@ mod tests {
             ] {
                 let word = r(f, 1, dest, a, b);
                 let op = isa::decode(word).unwrap();
-                let Code(code, _) = stub(word, op, &|w| {
-                    isa::decode(w).and_then(isa::register_form).is_none()
-                });
+                let code = stub(word, op, ENTRY, EXTRA, &|w| isa::in_basis(w))?;
+                assert!(code.iter().all(|&w| isa::in_basis(w)));
                 let mut image =
-                    BTreeMap::from([(ENTRY, jump(ENTRY, EXTRA)?), (ENTRY + 4, 0x0041a223)]); // sw x4,4(x3), the board exit port
+                    BTreeMap::from([(ENTRY, jump(ENTRY, EXTRA)?), (ENTRY + 4, 0x0041a223)]);
                 for (offset, &word) in code.iter().enumerate() {
                     image.insert(EXTRA + offset as u32 * 4, word);
                 }
-                let last = EXTRA + code.len() as u32 * 4;
-                image.insert(last, jump(last, ENTRY + 4)?);
                 for x in cases {
                     for y in cases {
                         let mut regs = std::array::from_fn(|r| (r as u32) * 273);
@@ -397,10 +629,64 @@ mod tests {
                         regs[SP] = 0x1ff000;
                         ram[0x1fefc0..0x1ff000].fill(0);
                         let expected = machine::multiply_divide(op, regs[a], regs[b]);
-                        let result = machine::run_image(&image, ram.clone(), regs, 900, end)?;
+                        let result = machine::run_image(&image, ram.clone(), regs, 8000, end)?;
                         regs[dest] = expected;
                         assert_eq!(result.regs, regs, "{op:?} {x:08x} {y:08x}");
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_basis_reconstructs_alu_branches_and_pc_relative_constants() -> Result<()> {
+        let words = [
+            r(0, 0x20, 14, 5, 6),
+            r(4, 0, 5, 5, 6),
+            r(6, 0, 6, 5, 6),
+            r(1, 0, 13, 5, 6),
+            r(5, 0x20, 13, 5, 6),
+            r(2, 0, 13, 5, 6),
+            r(3, 0, 13, 5, 6),
+            i(0x13, 4, 13, 5, 274),
+            i(0x13, 5, 13, 5, 0x41f),
+            0x81234597,
+            0xf00ff637,
+            0x00629463,
+            0x0062c463,
+            0x0062d463,
+            0x0062e463,
+            0x0062f463,
+        ];
+        let end = Instant::now() + Duration::from_secs(15);
+        let values = [0, 1, 31, 32, 0x7fffffff, 0x80000000, 0xfffffffe, u32::MAX];
+        for word in words {
+            let op = isa::decode(word).unwrap();
+            // Distinct exit values detect an incorrect conditional edge.
+            let fall = 0x0041a223; // sw x4,4(x3)
+            let taken = 0x0121a223; // sw x18,4(x3)
+            let original = BTreeMap::from([(ENTRY, word), (ENTRY + 4, fall), (ENTRY + 8, taken)]);
+            let code = stub(word, op, ENTRY, EXTRA, &isa::in_basis)?;
+            assert!(code.iter().all(|&w| isa::in_basis(w)));
+            let mut rewritten = original.clone();
+            rewritten.insert(ENTRY, jump(ENTRY, EXTRA)?);
+            rewritten.extend(
+                code.into_iter()
+                    .enumerate()
+                    .map(|(i, w)| (EXTRA + 4 * i as u32, w)),
+            );
+            for a in values {
+                for b in values {
+                    let mut regs = std::array::from_fn(|i| i as u32 * 51);
+                    regs[SP] = 0x1ff000;
+                    regs[3] = UART;
+                    regs[5] = a;
+                    regs[6] = b;
+                    let old = machine::run_image(&original, vec![0; RAM], regs, 1000, end)?;
+                    let new = machine::run_image(&rewritten, vec![0; RAM], regs, 1000, end)?;
+                    assert_eq!(old.regs, new.regs, "{op:?} {a:08x} {b:08x}");
+                    assert!(old.same(&new), "{op:?} {a:08x} {b:08x}");
                 }
             }
         }

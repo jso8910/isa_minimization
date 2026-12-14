@@ -25,6 +25,20 @@ impl Flags {
         ok ^ (cc & 1 != 0)
     }
 }
+pub(super) fn condition_table(cc: u32) -> u16 {
+    (0..16)
+        .filter(|&x| {
+            Flags {
+                z: x & 1 != 0,
+                c: x & 2 != 0,
+                n: x & 4 != 0,
+                v: x & 8 != 0,
+            }
+            .pass(cc)
+        })
+        .fold(0, |table, x| table | 1 << x)
+}
+
 pub fn shift(x: u32, kind: u32, mut n: u32, reg: bool, c: bool) -> (u32, bool) {
     if n == 0 {
         if reg || kind == 0 {
@@ -443,11 +457,22 @@ mod tests {
                 cases.push(lower::dp(op, d, a, x | 1 << 20))
             }
         }
+        for cc in 0..14 {
+            let cond = cc << 28;
+            for word in [
+                lower::dp(12, 4, 1, 2),
+                lower::dp(2, 4, 1, 2),
+                lower::dp(13, 4, 0, 2 | (7 << 7)),
+                lower::branch(14, pc, pc + 16),
+            ] {
+                cases.push((word & 0x0fffffff) | cond);
+            }
+        }
         for w in cases {
             for virt in [true, false] {
                 let l = if virt { basis } else { 1 };
                 let code = Emit::new(&b, l, pc, at, virt)
-                    .lower(w)
+                    .lower_with_guard(w, !virt && w >> 28 < 14)
                     .unwrap_or_else(|e| panic!("{w:x} {e}"));
                 for k in 0..20 {
                     let mut a = blank();

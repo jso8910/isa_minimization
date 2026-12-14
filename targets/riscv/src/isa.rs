@@ -130,13 +130,6 @@ pub fn decode(word: u32) -> Option<Op> {
     TABLE.iter().find(|e| word & e.mask == e.bits).map(|e| e.op)
 }
 
-pub fn name(word: u32) -> Option<&'static str> {
-    TABLE
-        .iter()
-        .find(|e| word & e.mask == e.bits)
-        .map(|e| e.name)
-}
-
 pub fn m_op(op: Op) -> bool {
     TABLE.iter().any(|e| e.op == op && e.m)
 }
@@ -157,6 +150,29 @@ pub fn register_form(op: Op) -> Option<(u32, u32)> {
     })
 }
 
+/// Preserve native memory access widths and indirect control. They are
+/// part of the board contract. Keep the exact trap encodings emitted
+/// by some C runtimes. Logic, arithmetic and direct predicates
+/// can be reconstructed from the smaller set of word primitives.
+fn basis_mask(op: Op) -> Option<(u32, u32)> {
+    use Op::*;
+    match op {
+        Add | Addi | And | Srl | Beq | Jal | Jalr | Lb | Lbu | Lh | Lhu | Lw | Sb | Sh | Sw => {
+            Some((0, 0))
+        }
+        Ecall | Ebreak => Some((0, 0)),
+        Xori => Some((0xfff00000, 0xfff00000)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub fn in_basis(word: u32) -> bool {
+    decode(word)
+        .and_then(basis_mask)
+        .is_some_and(|(m, v)| word & m == v)
+}
+
 pub fn build(config: &Config) -> Result<Isa> {
     let arithmetic: Vec<String> = TABLE
         .iter()
@@ -168,7 +184,7 @@ pub fn build(config: &Config) -> Result<Isa> {
     forms.extend(
         TABLE
             .iter()
-            .filter(|e| register_form(e.op).is_some())
+            .filter(|e| !e.m && !optional.contains(&e.name) && basis_mask(e.op).is_none())
             .map(|e| e.name.to_owned()),
     );
     let mut scoped_forms = vec!["slli".into(), "srli".into(), "srai".into()];
@@ -245,14 +261,11 @@ pub fn build(config: &Config) -> Result<Isa> {
         },
         "riscv",
         |bdd: &mut Bdd| {
-            // Register-register ALU forms and ADDI suffice to emulate the
-            // optional immediate arithmetic and the M templates. Keep the
-            // other C/ABI primitives in the constructive basis.
             TABLE
                 .iter()
-                .filter(|e| !e.m && !optional.contains(&e.name) && register_form(e.op).is_none())
-                .fold(0, |root, e| {
-                    let id = bdd.cube(e.mask, e.bits);
+                .filter_map(|e| basis_mask(e.op).map(|(m, v)| (e.mask | m, e.bits | v)))
+                .fold(0, |root, (mask, bits)| {
+                    let id = bdd.cube(mask, bits);
                     bdd.or(root, id)
                 })
         },

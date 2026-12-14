@@ -6,6 +6,7 @@ pub mod field_policy;
 pub mod instruction_semantics;
 pub mod isa;
 pub mod isa_specification;
+pub mod lowering;
 pub mod parser;
 pub mod pipeline;
 pub mod search;

@@ -5,6 +5,7 @@ use super::arm::imm;
 use super::flow::{ALL, FLAGS};
 use crate::bdd::{Bdd, Id};
 use anyhow::{Result, bail, ensure};
+use tailor_core::lowering::{self, Additive, Decision, Logic};
 pub const AL: u32 = 0xe0000000;
 pub fn branch(cc: u32, from: u32, to: u32) -> u32 {
     (cc << 28) | 0xa000000 | ((to.wrapping_sub(from + 8) >> 2) & 0xffffff)
@@ -23,17 +24,23 @@ pub fn basis(b: &mut Bdd) -> Id {
         let cube = b.cube(m, v);
         root = b.or(cube, root)
     };
-    for cc in 0..15 {
+    for cc in [0, 2, 4, 6, 14] {
         add(0xff000000, cc << 28 | 0xa000000)
     }
     // Only unshifted operands are required on general operations.
-    for op in [0, 2, 4, 5, 6, 12, 13, 15] {
+    for op in [0, 2, 4, 5, 6, 13, 15] {
         let unary = op == 13 || op == 15;
         let mask = 0xffe00ff0 | if unary { 0xf0000 } else { 0 };
-        add(mask, dp(op, 0, 0, 0))
+        // Flag-setting subtraction has distinct carry and overflow effects.
+        // Data-only subtraction can use the modular addition identity.
+        add(
+            mask | if op == 2 { 1 << 20 } else { 0 },
+            dp(op, 0, 0, if op == 2 { 1 << 20 } else { 0 }),
+        )
     }
     for sh in [0x80, 0xa0, 0xc0, 0xe0, 0x60] {
-        add(0xffef0ff0, dp(13, 0, 0, sh))
+        let s = if sh == 0x80 { 1 << 20 } else { 0 };
+        add(0xffef0ff0 | s, dp(13, 0, 0, sh | s))
     }
     for byte in [true, false] {
         add(0xffe00fff, mem(false, byte, 0, 0, 0))
@@ -109,13 +116,64 @@ impl<'a> Emit<'a> {
     fn pos(&self) -> u32 {
         self.at + 4 * self.words.len() as u32
     }
-    fn skip(&mut self, cc: u32) -> usize {
+    fn skip(&mut self, mut cc: u32) -> usize {
+        if cc < 8 && cc & 1 != 0 && !self.ok(branch(cc, self.pos(), self.pos() + 8)) {
+            // Complement a single-flag test with a skip over the branch.
+            self.push(branch(cc ^ 1, self.pos(), self.pos() + 8));
+            cc = 14;
+        }
         let i = self.words.len();
         self.push(cc << 28);
         i
     }
+    fn patch_to(&mut self, i: usize, target: u32) {
+        self.words[i] = branch(self.words[i] >> 28, self.at + i as u32 * 4, target)
+    }
     fn patch(&mut self, i: usize) {
-        self.words[i] = branch(self.words[i] >> 28, self.at + i as u32 * 4, self.pos())
+        self.patch_to(i, self.pos())
+    }
+    fn jump_if(&mut self, cc: u32, target: u32) {
+        if self.ok(branch(cc, self.pos(), target)) {
+            self.push(branch(cc, self.pos(), target));
+        } else {
+            let slot = self.skip(cc);
+            self.patch_to(slot, target);
+        }
+    }
+    fn guard(&mut self, cc: u32) {
+        if cc == 14 {
+            return;
+        }
+        let reject = self.pc + 4;
+        if self.ok(branch(cc ^ 1, self.pos(), reject)) {
+            self.push(branch(cc ^ 1, self.pos(), reject));
+            return;
+        }
+        // The last success path falls straight into the snippet.
+        fn emit(e: &mut Emit<'_>, tree: &Decision, good: &mut Vec<usize>, reject: u32, tail: bool) {
+            match tree {
+                Decision::Exit(true) if tail => {}
+                Decision::Exit(true) => good.push(e.skip(14)),
+                Decision::Exit(false) => e.push(branch(14, e.pos(), reject)),
+                Decision::Test(flag, low, high) => {
+                    let split = e.skip(2 * *flag as u32);
+                    emit(e, low, good, reject, false);
+                    e.patch(split);
+                    emit(e, high, good, reject, tail);
+                }
+            }
+        }
+        let mut success = vec![];
+        emit(
+            self,
+            &lowering::condition(super::arm::condition_table(cc)),
+            &mut success,
+            reject,
+            true,
+        );
+        for slot in success {
+            self.patch(slot);
+        }
     }
     fn op(&mut self, op: u32, d: u32, a: u32, x: u32) {
         let w = dp(op, d, a, x);
@@ -123,24 +181,48 @@ impl<'a> Emit<'a> {
             self.push(w);
             return;
         }
-        // These alternatives consume only unshifted operands. Tests discard the
-        // result in scratch r11. RSB and RSC exchange the two sources.
+        // These alternatives consume only unshifted operands. Only the
+        // final logical instruction may write flags, preserving C and V.
         let flags = x & 0x100000;
+        let b = x & 15;
         match op {
-            3 | 7 => self.push(dp(op - 1, d, x & 15, a | flags)),
-            // The generic data path uses r0 and r1 as inputs and reserves r6.
-            // Only the final AND writes flags, preserving logical carry and V.
-            1 => {
-                self.push(dp(12, 6, a, x & 15));
-                self.push(dp(0, d, a, x & 15));
-                self.push(dp(15, d, 0, d));
-                self.push(dp(0, d, 6, d | flags));
+            3 | 7 => self.op(op - 1, d, b, a | flags),
+            1 | 12 | 14 => {
+                let mut free = [6, 7, 11].into_iter().filter(|r| *r != a && *r != b);
+                let (Some(t0), Some(t1)) = (free.next(), free.next()) else {
+                    self.push(w);
+                    return;
+                };
+                let regs = [a, b, t0, t1];
+                let table = match op {
+                    1 => lowering::XOR,
+                    12 => lowering::OR,
+                    _ => lowering::AND_NOT,
+                };
+                let program = lowering::logic(table);
+                for &(dest, step) in &program.steps {
+                    match step {
+                        Logic::Not(src) => self.complement(regs[dest], regs[src]),
+                        Logic::And(l, r) => self.push(dp(0, regs[dest], regs[l], regs[r])),
+                    }
+                }
+                let r = regs[program.result];
+                self.push(dp(0, d, r, r | flags));
+            }
+            2 if flags == 0 => {
+                let mut temps = [6, 7, 11].into_iter().filter(|&r| r != a && r != b);
+                if let (Some(tmp), Some(one)) = (temps.next(), temps.next()) {
+                    // The destination can be scratch until the final addition
+                    // if it is neither input.
+                    lowering::subtract(self, d, a, b, tmp, |emit, t| {
+                        emit.unit(one);
+                        emit.add(t, t, one);
+                    });
+                } else {
+                    self.push(w);
+                }
             }
             8..=11 => self.op([0, 1, 2, 4][(op - 8) as usize], 11, a, x),
-            14 => {
-                self.push(dp(15, 11, 0, x & 15));
-                self.push(dp(0, d, a, 11 | flags))
-            }
             _ => self.push(w),
         }
     }
@@ -149,18 +231,28 @@ impl<'a> Emit<'a> {
             self.op(13, d, 0, x)
         }
     }
-    // A completely register-only ALU still has constants. Starting from
-    // r0-r0, ~(~0 + ~0) gives one modulo 2^32 without touching flags.
+    // Starting from zero, ~(~0 + ~0) gives one modulo 2^32 without
+    // touching flags. Prefer the native immediate when it is legal.
     fn unit(&mut self, d: u32) {
         let mov = dp(13, d, 0, 1 << 25 | 1);
         if self.ok(mov) {
             self.push(mov);
         } else {
-            self.push(dp(2, d, 0, 0));
+            self.zero(d);
             self.push(dp(15, d, 0, d));
             self.push(dp(4, d, d, d));
             self.push(dp(15, d, 0, d));
         }
+    }
+    fn zero(&mut self, d: u32) {
+        let sub = dp(2, d, 0, 0);
+        if self.ok(sub) {
+            self.push(sub);
+            return;
+        }
+        let input = u32::from(d == 0);
+        self.complement(d, input);
+        self.push(dp(0, d, input, d));
     }
     fn constant(&mut self, d: u32, x: u32) {
         // Try every rotated-byte encoding, including MVN and alternate rotations.
@@ -200,7 +292,7 @@ impl<'a> Emit<'a> {
         }
         // Binary construction needs only 0, 1 and register addition.
         if x == 0 {
-            self.push(dp(2, d, 0, 0));
+            self.zero(d);
             return;
         }
         self.unit(d);
@@ -246,6 +338,17 @@ impl<'a> Emit<'a> {
                     last[j] = k
                 }
             }
+        }
+        if cost[count] == 99 && kind == 0 {
+            if flags {
+                if count > 1 {
+                    lowering::shift_left(self, d, m, count as u32 - 1);
+                }
+                self.push(dp(13, d, 0, s | 0x80 | if count > 1 { d } else { m }));
+            } else {
+                lowering::shift_left(self, d, m, count as u32);
+            }
+            return;
         }
         let mut j = count;
         let mut seq = vec![];
@@ -373,7 +476,7 @@ impl<'a> Emit<'a> {
             self.op(5, 4, 4, 4);
             self.op(8, 0, 1, 1 | 1 << 20)
         }
-        self.push(branch(1, self.pos(), top));
+        self.jump_if(1, top);
         if self.live & FLAGS != 0 {
             self.restore(!flags);
         }
@@ -437,7 +540,7 @@ impl<'a> Emit<'a> {
                     self.patch(i)
                 }
                 self.op(2, 2, 2, 3 | 1 << 20);
-                self.push(branch(1, self.pos(), top));
+                self.jump_if(1, top);
                 self.patch(empty);
                 if preserve {
                     self.restore(true);
@@ -621,7 +724,10 @@ impl<'a> Emit<'a> {
         self.push(branch(14, self.pos(), self.pc + 4));
         self.words.iter().all(|&x| self.ok(x))
     }
-    pub fn lower(mut self, w: u32) -> Result<Vec<u32>> {
+    pub fn lower(self, w: u32) -> Result<Vec<u32>> {
+        self.lower_with_guard(w, false)
+    }
+    pub fn lower_with_guard(mut self, w: u32, guard: bool) -> Result<Vec<u32>> {
         // The first board instruction establishes SP. No spills are valid
         // before it. Construct its power-of-two constant by repeated doubling.
         if !self.virtualized && w == 0xe3a0d401 {
@@ -636,19 +742,18 @@ impl<'a> Emit<'a> {
             );
             return Ok(self.words);
         }
-        if !self.virtualized {
+        if !self.virtualized && !guard {
             if self.fast(w) {
                 return Ok(self.words);
             }
             self.words.clear()
         }
-        let cc = w >> 28;
+        if self.virtualized || guard {
+            self.guard(w >> 28);
+        }
+        let prefix = self.words.len();
         if self.virtualized {
             self.constant(12, 0x8000);
-            if cc < 14 {
-                self.push(branch(cc, self.pos(), self.pos() + 8));
-                self.push(branch(14, self.pos(), self.pc + 4))
-            }
         }
         let mut dest = self.pc + 4;
         match w >> 25 & 7 {
@@ -707,7 +812,7 @@ impl<'a> Emit<'a> {
             if self.pc_dest {
                 self.push(Self::slot(true, 15, 15))
             }
-            self.words.splice(0..0, save);
+            self.words.splice(prefix..prefix, save);
         }
         if !self.pc_dest {
             self.push(branch(14, self.pos(), dest))
@@ -718,5 +823,15 @@ impl<'a> Emit<'a> {
             self.pc
         );
         Ok(self.words)
+    }
+}
+
+impl Additive for Emit<'_> {
+    type Reg = u32;
+    fn complement(&mut self, dest: u32, src: u32) {
+        self.push(dp(15, dest, 0, src));
+    }
+    fn add(&mut self, dest: u32, a: u32, b: u32) {
+        self.push(dp(4, dest, a, b));
     }
 }

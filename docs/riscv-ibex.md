@@ -85,9 +85,10 @@ counts and approximate expansion costs. Finalists are rewritten before
 mapping. The selected image and the original must agree on output, exit
 status and data/heap memory. Wider application-specific policies can pass
 hardware specialization even when the software translator cannot lower a
-site. The guaranteed fallback covers M, immediate shifts, and immediate
-logic or comparison instructions other than ADDI. A forbidden branch,
-load, store or other unsupported base encoding can make rewriting fail.
+site. The smaller fallback covers M, arithmetic and logic, direct predicates,
+and PC-relative constants. It preserves native memory widths and trap
+encodings. Removing an encoding outside these fallbacks can make
+rewriting fail. See [fallback bases and measurements](fallback-basis.md).
 
 ## Hardware
 

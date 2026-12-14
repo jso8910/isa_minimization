@@ -302,3 +302,18 @@ and restoring integer division are local implementations. The legal-bus
 constant certificate applies Boolean implication to electrical pin
 substitution and uses equal next-state functions for induction. Its
 general hardware edit and liveness proofs retain the existing ABC basis.
+
+
+## Smaller software fallback bases
+
+- Jason requested smaller primitives for both targets and emphasized
+  reuse of automated lowering across ISAs.
+- Claude E. Shannon, [A Symbolic Analysis of Relay and Switching Circuits](https://doi.org/10.1109/T-AIEE.1938.5057767), 1938, IEEE publication notice.
+  Background for Boolean cofactors in `crates/tailor-core/src/lowering.rs`.
+  The decision-tree search and truth-table register search are local
+  Rust implementations. They use the target semantics credited above.
+- The additive helpers use standard words modulo 2³² and two's-complement
+  identities. The exact AND/NOT search and the target adapters are local
+  code. The existing STOKE path remains available under its prior
+  attribution. The measurements in `docs/fallback-basis.md` use the
+  previously credited Embench revision and synthesis/simulation tools.

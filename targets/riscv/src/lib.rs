@@ -779,17 +779,22 @@ impl Feedback for Profile<'_> {
                 continue;
             }
             let count = self.run.visits.get(&pc).copied().unwrap_or(0);
-            let name = isa::name(word).unwrap_or_default();
-            let (dynamic, static_words) = if name == "mul" {
-                (100, 35)
-            } else if name.starts_with("mul") {
-                (190, 50)
-            } else if name.starts_with("div") || name.starts_with("rem") {
-                (325, 55)
-            } else if isa::decode(word).and_then(isa::register_form).is_some() {
-                (26, 26)
-            } else {
+            let Some(op) = isa::decode(word).filter(|op| rewrite::has_fallback(word, *op)) else {
                 return (u64::MAX, usize::MAX);
+            };
+            let Some(static_words) = rewrite::expansion(word, op, b, legal) else {
+                return (u64::MAX, usize::MAX);
+            };
+            let dynamic = match op {
+                isa::Op::Mul => 100.max(static_words as u64 * 2),
+                isa::Op::Mulh | isa::Op::Mulhsu | isa::Op::Mulhu => {
+                    190.max(static_words as u64 * 3)
+                }
+                isa::Op::Div | isa::Op::Divu | isa::Op::Rem | isa::Op::Remu => {
+                    325.max(static_words as u64 * 6)
+                }
+                isa::Op::Sll => static_words as u64 + 60,
+                _ => static_words as u64,
             };
             instructions = instructions.saturating_add(count.saturating_mul(dynamic));
             words += static_words;

@@ -341,6 +341,36 @@ impl Job<'_> {
             remaining(self.deadline)?.min(120),
         )
     }
+    fn replay_legacy_hardware(&self, out: &Path, isa: &mut Isa, l: Id) -> Result<()> {
+        let core = self.core(isa)?;
+        let src = out.join("core_specialized.v");
+        if !self.cfg.sat && fs::read(&src)? == fs::read(&self.cfg.core)? {
+            fs::write(
+                out.join("proof.log"),
+                "Reference selected. Netlists are identical.\n",
+            )?;
+        } else {
+            self.prove(out, isa, l, &core)?;
+        }
+        // Rebuild the mapped output using the same synthesis flow. This
+        // detects stale or edited artifacts while still trusting the mapper.
+        proof::synth(
+            isa.def
+                .hardware
+                .as_ref()
+                .context("missing legacy core binding")?,
+            out,
+            &src,
+            &self.cfg.lib,
+            "remapped",
+            remaining(self.deadline)?.min(30),
+        )?;
+        ensure!(
+            fs::read(out.join("remapped.v"))? == fs::read(out.join("core_resynthesized.v"))?,
+            "mapped Verilog differs from reproducible synthesis, check Yosys and ABC versions"
+        );
+        Ok(())
+    }
     fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id) -> Result<()> {
         let out = &self.cfg.out;
         let (p, baseline) = self.compile(input, isa)?;
@@ -891,10 +921,12 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 "pass --isa with the original ISA definition"
             );
             let policy = read(&directory.join("restricted-isa.json"))?;
-            let pipeline_hardware_only = directory.join(pipeline::MANIFEST).is_file()
-                && !*software_only
+            let hardware_only = !*software_only
+                && directory.join("core_specialized.v").is_file()
                 && !directory.join("application_original.elf").exists()
                 && !directory.join("application_rewritten.elf").exists();
+            let pipeline_hardware_only =
+                hardware_only && directory.join(pipeline::MANIFEST).is_file();
             let l = if pipeline_hardware_only {
                 isa.restrict(&policy)?
             } else {
@@ -908,6 +940,11 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             if pipeline_hardware_only {
                 let has_basis = basis_available(&mut isa, l, basis);
                 return job.pipeline_verify_specialization(directory, &isa, l, has_basis);
+            }
+            if hardware_only {
+                job.replay_legacy_hardware(directory, &mut isa, l)?;
+                println!("Constrained hardware equivalence and remapping passed.");
+                return verified(directory, true, false, false);
             }
             let p = Program::load(&directory.join("application_original.elf"))?;
             let q = Program::load(&directory.join("application_rewritten.elf"))?;
@@ -971,34 +1008,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 println!("Software legality, proof replay and execution passed.");
                 return verified(directory, false, true, !cfg.no_rtl);
             }
-            let core = job.core(&mut isa)?;
+            job.replay_legacy_hardware(directory, &mut isa, l)?;
             let src = directory.join("core_specialized.v");
-            if !cfg.sat && fs::read(&src)? == fs::read(&cfg.core)? {
-                fs::write(
-                    directory.join("proof.log"),
-                    "Reference selected. Netlists are identical.\n",
-                )?;
-            } else {
-                job.prove(directory, &isa, l, &core)?;
-            }
-            // Rebuild the mapped output using the same synthesis flow. This
-            // detects stale or edited artifacts while still trusting the mapper.
-            proof::synth(
-                isa.def
-                    .hardware
-                    .as_ref()
-                    .context("missing legacy core binding")?,
-                directory,
-                &src,
-                &cfg.lib,
-                "remapped",
-                remaining(job.deadline)?.min(30),
-            )?;
-            ensure!(
-                fs::read(directory.join("remapped.v"))?
-                    == fs::read(directory.join("core_resynthesized.v"))?,
-                "mapped Verilog differs from reproducible synthesis, check Yosys and ABC versions"
-            );
             if !cfg.no_rtl {
                 rtl::measure(
                     &directory.join("gate-original"),

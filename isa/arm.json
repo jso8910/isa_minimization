@@ -7,7 +7,7 @@
  },
  "search": {
   "forms":["long","mul","dp_reg","mem_reg","block","half_*","swap","bx","half_reg","half_imm"],
-  "values":[["link",[0,1]],["w",[0,1]],["acc",[0,1]],["signed",[0,1]],["p",[0,1]],["u",[0,1]],["s",[0,1]],["b",[0,1]],["l",[0,1]],["opcode",[3,7,8,9,10,11,14]]],
+  "values":[["link",[0,1]],["w",[0,1]],["acc",[0,1]],["signed",[0,1]],["p",[0,1]],["u",[0,1]],["s",[0,1]],["b",[0,1]],["l",[0,1]],["opcode",[3,7,8,9,10,11,12,14]],["cond",[8,9,10,11,12,13]]],
   "bits":["shift_imm","shift_type","rotate","imm","offset","list"],
   "scoped_forms":["dp_*","mem_*","dp_shift","dp_reg","mem_reg","dp_imm","block","half_*","mul","long"],
   "scoped_rules":[{"not":{"field":"cond","eq":14}},{"field":"s","eq":1},{"field":"w","eq":1},{"field":"p","eq":0},{"field":"u","eq":0},{"field":"b","eq":1},{"field":"rn","eq":15},{"field":"rd","eq":15},{"field":"rm","eq":15}],
