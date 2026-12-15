@@ -9,8 +9,11 @@
 //! - JAL with a link is a call into its known callee. JALR with a link is an
 //!   indirect call. Returns and other JALRs are unknown jumps, which make
 //!   every register live.
-//! - ECALL, EBREAK, words outside RV32IM and anything the effect analysis
-//!   cannot describe read every register and have unknown successors.
+//! - ECALL, EBREAK, MRET, Zicsr, words outside RV32IM and anything the
+//!   effect analysis cannot describe read every register and have unknown
+//!   successors. Traps and trap returns transfer control to code chosen by
+//!   CSRs (mtvec, mepc), and a CSR access may itself trap (undeclared or
+//!   read-only CSR), so no core profile narrows this yet.
 //! - Edges that leave the supplied code make every register live.
 use crate::{
     definitions,
@@ -49,7 +52,7 @@ pub fn lift(spec: &ISA, pc: u32, word: u32) -> Instruction {
     let Some(op) = isa::decode(word) else {
         return unknown;
     };
-    if matches!(op, Op::Ecall | Op::Ebreak) {
+    if matches!(op, Op::Ecall | Op::Ebreak) || isa::zicsr_op(op) {
         return unknown;
     }
     let Some(known) = definitions::decode_word(spec, word)
@@ -150,9 +153,26 @@ mod tests {
                 "{word:08x}"
             );
         }
-        for word in [0x0000_0073, 0x0010_0073, 0x3020_0073, 0xffff_ffff] {
-            let insn = lift(&spec, 0x100, word);
-            assert_eq!((insn.reads, insn.control), (UNIVERSE, Control::Unknown));
+        // ECALL, EBREAK, MRET, CSRRW x5,mscratch,x6, CSRRS x1,mstatus,x0 and
+        // an illegal word stay conservative even when the machine-mode core
+        // defines their effects.
+        let machine = definitions::core_isa(&crate::core_profile::Core::machine());
+        for spec in [&spec, &machine] {
+            for word in [
+                0x0000_0073,
+                0x0010_0073,
+                0x3020_0073,
+                0x3403_12f3,
+                0x3000_20f3,
+                0xffff_ffff,
+            ] {
+                let insn = lift(spec, 0x100, word);
+                assert_eq!(
+                    (insn.reads, insn.control),
+                    (UNIVERSE, Control::Unknown),
+                    "{word:08x}"
+                );
+            }
         }
     }
 

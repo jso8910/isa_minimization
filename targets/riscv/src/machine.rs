@@ -1,5 +1,14 @@
 //! Reference execution for the fixed-width, bare-metal RV32 target.
+//!
+//! The core profile (`core_profile.rs`) decides implementation-defined
+//! behavior. The testbench profile redirects ECALL, EBREAK and accesses
+//! outside RAM to `TEXT` and rejects Zicsr and MRET. The machine profile
+//! takes M-mode traps instead and implements the core's CSRs.
 use crate::{
+    core_profile::{
+        CAUSE_BREAKPOINT, CAUSE_ECALL_M, CAUSE_ILLEGAL_INSTRUCTION, CAUSE_LOAD_ACCESS,
+        CAUSE_STORE_ACCESS, Core, Hart,
+    },
     isa::{self, Op, imm_b, imm_i, imm_j, imm_s, rd, rs1, rs2, sign},
     program::{DATA, EXIT, HEAP_END, Program, TEXT, UART},
 };
@@ -82,17 +91,38 @@ pub fn arithmetic(op: Op, word: u32, a: u32, b: u32) -> Option<u32> {
     })
 }
 
-pub fn run(program: &Program, limit: u64, end: Instant) -> Result<Run> {
-    run_image(&program.code, program.initial.clone(), [0; 32], limit, end)
+pub fn run(program: &Program, core: &Core, limit: u64, end: Instant) -> Result<Run> {
+    run_core(
+        core,
+        &program.code,
+        program.initial.clone(),
+        [0; 32],
+        limit,
+        end,
+    )
 }
 
+/// Runs a probe image on the testbench profile.
+#[cfg(test)]
 pub(crate) fn run_image(
+    code: &BTreeMap<u32, u32>,
+    ram: Vec<u8>,
+    regs: [u32; 32],
+    limit: u64,
+    end: Instant,
+) -> Result<Run> {
+    run_core(&Core::testbench(), code, ram, regs, limit, end)
+}
+
+fn run_core(
+    core: &Core,
     code: &BTreeMap<u32, u32>,
     mut ram: Vec<u8>,
     mut regs: [u32; 32],
     limit: u64,
     end: Instant,
 ) -> Result<Run> {
+    let mut hart = Hart::new(core);
     let mut visits = BTreeMap::new();
     let mut stdout = vec![];
     let mut pc = crate::program::ENTRY;
@@ -104,7 +134,7 @@ pub(crate) fn run_image(
             .get(&pc)
             .with_context(|| format!("fetch outside RV code at {pc:08x}"))?;
         *visits.entry(pc).or_insert(0) += 1;
-        match step(w, pc, &mut regs, &mut ram, &mut stdout)? {
+        match step_hart(w, pc, &mut regs, &mut ram, &mut stdout, &mut hart)? {
             Step::Next(next) => pc = next,
             Step::Exit(status) => {
                 return Ok(Run {
@@ -132,10 +162,8 @@ pub(crate) enum Step {
     Exit(u32),
 }
 
-/// Executes the word `w` fetched from `pc` on the board's memory map.
-///
-/// `ram` is indexed by physical address. A load or store outside it, ECALL
-/// and EBREAK redirect to `TEXT`. Stores to `UART` append to `stdout`.
+/// [`step_hart`] on the testbench profile.
+#[cfg(test)]
 pub(crate) fn step(
     w: u32,
     pc: u32,
@@ -143,9 +171,40 @@ pub(crate) fn step(
     ram: &mut [u8],
     stdout: &mut Vec<u8>,
 ) -> Result<Step> {
+    step_hart(w, pc, regs, ram, stdout, &mut Hart::new(&Core::testbench()))
+}
+
+/// Executes the word `w` fetched from `pc` on the board's memory map.
+///
+/// `ram` is indexed by physical address. Stores to `UART` append to
+/// `stdout` and a store to `EXIT` ends the run in both profiles. On the
+/// testbench profile a load or store outside `ram`, ECALL and EBREAK
+/// redirect to `TEXT`, and Zicsr, MRET and undecodable words are errors.
+/// On the machine profile they trap through `hart`.
+pub(crate) fn step_hart(
+    w: u32,
+    pc: u32,
+    regs: &mut [u32; 32],
+    ram: &mut [u8],
+    stdout: &mut Vec<u8>,
+    hart: &mut Hart,
+) -> Result<Step> {
     use Op::*;
-    let op = isa::decode(w)
-        .with_context(|| format!("unsupported RV instruction {w:08x} at {pc:08x}"))?;
+    let machine = hart.core.machine_mode();
+    let decoded = isa::decode(w).filter(|&op| machine || !isa::zicsr_op(op));
+    let Some(op) = decoded else {
+        ensure!(machine, "unsupported RV instruction {w:08x} at {pc:08x}");
+        return Ok(Step::Next(hart.trap(pc, CAUSE_ILLEGAL_INSTRUCTION, w)));
+    };
+    // Traps redirect to the handler on the machine profile and to the
+    // testbench entry otherwise.
+    let trap = |hart: &mut Hart, cause: u32, tval: u32| {
+        if machine {
+            hart.trap(pc, cause, tval)
+        } else {
+            TEXT
+        }
+    };
     let (a, b) = (regs[rs1(w)], regs[rs2(w)]);
     let imm = imm_i(w);
     let mut next = pc.wrapping_add(4);
@@ -193,7 +252,7 @@ pub(crate) fn step(
                     v
                 }
             } else {
-                next = TEXT;
+                next = trap(hart, CAUSE_LOAD_ACCESS, addr as u32);
                 write = false;
                 0
             }
@@ -220,7 +279,7 @@ pub(crate) fn step(
                     );
                     bytes.copy_from_slice(&b.to_le_bytes()[..width]);
                 } else {
-                    next = TEXT;
+                    next = trap(hart, CAUSE_STORE_ACCESS, addr);
                 }
             }
             0
@@ -230,9 +289,54 @@ pub(crate) fn step(
             0
         }
         Ecall | Ebreak => {
-            next = TEXT;
+            next = trap(
+                hart,
+                if op == Ecall {
+                    CAUSE_ECALL_M
+                } else {
+                    CAUSE_BREAKPOINT
+                },
+                0,
+            );
             write = false;
             0
+        }
+        Mret => {
+            next = hart.mret();
+            write = false;
+            0
+        }
+        Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => {
+            let csr = hart.core.csr(w >> 20);
+            let source = if matches!(op, Csrrw | Csrrs | Csrrc) {
+                a
+            } else {
+                rs1(w) as u32
+            };
+            // CSRRS/CSRRC write only for a nonzero source field.
+            let writes = matches!(op, Csrrw | Csrrwi) || rs1(w) != 0;
+            match csr {
+                Some(i) if !(writes && hart.core.csrs[i].read_only) => {
+                    let old = hart.read(i);
+                    if writes {
+                        hart.write(
+                            i,
+                            match op {
+                                Csrrw | Csrrwi => source,
+                                Csrrs | Csrrsi => old | source,
+                                _ => old & !source,
+                            },
+                        );
+                    }
+                    old
+                }
+                // Undeclared CSR or write to a read-only CSR.
+                _ => {
+                    next = hart.trap(pc, CAUSE_ILLEGAL_INSTRUCTION, w);
+                    write = false;
+                    0
+                }
+            }
         }
         _ => arithmetic(op, w, a, b).context("unknown arithmetic operation")?,
     };

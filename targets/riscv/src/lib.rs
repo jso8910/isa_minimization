@@ -1,6 +1,7 @@
 //! RISC-V target adapter. ISA extensions, ELF layout, and board conventions
 //! live here. The shared engine owns policy, synthesis, equivalence, and GA.
 mod board;
+pub mod core_profile;
 pub mod definitions;
 mod isa;
 mod liveness;
@@ -29,7 +30,18 @@ use tailor_core::{
     write,
 };
 
-struct RiscvExecution;
+/// Executes images on the configured core profile.
+struct RiscvExecution {
+    core: core_profile::Core,
+}
+
+impl RiscvExecution {
+    fn new(config: &Config) -> Result<Self> {
+        Ok(Self {
+            core: core_profile::Core::new(config.core.as_ref())?,
+        })
+    }
+}
 
 impl ExecutionBackend for RiscvExecution {
     type Image = Program;
@@ -40,7 +52,7 @@ impl ExecutionBackend for RiscvExecution {
     }
 
     fn execute(&self, image: &Program, limit: u64, end: Instant) -> Result<machine::Run> {
-        machine::run(image, limit, end)
+        machine::run(image, &self.core, limit, end)
     }
 
     fn same(&self, expected: &machine::Run, result: &machine::Run) -> bool {
@@ -109,8 +121,8 @@ impl TargetFactory for Factory {
                 };
                 job.setup(&isa, &out, &policy)?;
                 let original = program::compile(&config, &application, &out, end)?;
-                let before =
-                    RiscvExecution.execute_legal(&original, &isa.b, isa.base, args.limit, end)?;
+                let before = RiscvExecution::new(&config)?
+                    .execute_legal(&original, &isa.b, isa.base, args.limit, end)?;
                 check_benchmark(&application, &before)?;
                 let after = job.rewrite(&isa, legal, &original, &before, &out, None)?;
                 write(
@@ -370,9 +382,9 @@ impl Job<'_> {
         let witnesses = rewrite::emit(original, &isa.b, legal, &result, replay, self.end)?;
         write(&out.join("rewrite-witnesses.json"), &witnesses)?;
         let rewritten = Program::load(&result)?;
-        let after = RiscvExecution.execute(&rewritten, self.limit, self.end)?;
+        let after = RiscvExecution::new(self.config)?.execute(&rewritten, self.limit, self.end)?;
         ensure!(
-            RiscvExecution.same(before, &after),
+            RiscvExecution::new(self.config)?.same(before, &after),
             "RV rewrite changed stdout, exit status, or final data memory"
         );
         Ok(after)
@@ -410,8 +422,8 @@ impl Job<'_> {
         self.setup(isa, out, policy)?;
         let software = if let Some(input) = application {
             let original = program::compile(self.config, input, out, self.end)?;
-            let before =
-                RiscvExecution.execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
+            let before = RiscvExecution::new(self.config)?
+                .execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
             check_benchmark(input, &before)?;
             let after = self.rewrite(isa, legal, &original, &before, out, None)?;
             Some((software(&original, &before, &after), before))
@@ -501,8 +513,8 @@ impl Job<'_> {
             rewritten.validate(&isa.b, legal)?;
             let replay = out.join("replay");
             fs::create_dir_all(&replay)?;
-            let before =
-                RiscvExecution.execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
+            let before = RiscvExecution::new(self.config)?
+                .execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
             let after = self.rewrite(
                 isa,
                 legal,
@@ -637,8 +649,8 @@ impl Job<'_> {
         );
         self.setup(isa, out, &Policy::default())?;
         let original = program::compile(self.config, input, out, self.end)?;
-        let before =
-            RiscvExecution.execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
+        let before = RiscvExecution::new(self.config)?
+            .execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
         check_benchmark(input, &before)?;
         let mut model = self.model(isa, hw, out)?;
         let anchor = isa.restrict(&isa.def.search.anchor.clone())?;

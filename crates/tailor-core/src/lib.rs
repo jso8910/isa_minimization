@@ -2,6 +2,7 @@ pub mod bdd;
 pub mod bit;
 pub mod candidate_io;
 pub mod capability;
+pub mod core_definition;
 pub mod decoded_program;
 pub mod effect_analysis;
 pub mod evaluator;

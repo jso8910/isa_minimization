@@ -210,7 +210,7 @@ division and helpers for the RISC-V signed forms.
 | Control transfers | Taken branches, JAL and JALR write the PC. JALR clears bit 0 |
 | Division | `UnsignedDivide`, `UnsignedRemainder` and the RISC-V signed helpers |
 | FENCE, FENCE.TSO | No effects, since one hart has no ordering to observe |
-| ECALL, EBREAK | Listed in `UNSUPPORTED_BY_SPEC` and absent from the `ISA`, so they do not decode |
+| ECALL, EBREAK, Zicsr, MRET, traps | Defined by the core profile (below). In the testbench profile ECALL and EBREAK are `UNSUPPORTED_BY_SPEC` and do not decode |
 | Alignment | Not modelled for data or jump targets |
 
 `cargo test -p tailor-riscv definitions` checks that the specification decodes
@@ -223,9 +223,84 @@ wrapping, and loads and stores in a shared memory window. It also checks a few
 | Known difference from `machine.rs` | Cause |
 |---|---|
 | A jump or taken branch to a target that is not 4-byte aligned is an interpreter error | The board allows no compressed code. The specification has no alignment rule |
-| ECALL and EBREAK go to `TEXT` in the interpreter | Board trap convention, not specified |
-| A load or store outside RAM goes to `TEXT` in the interpreter, and a store to read-only memory, `UART` or `EXIT` is special | Board memory map. The evaluator leaves this to the `State` adapter |
+| Testbench profile: ECALL and EBREAK go to `TEXT` in the interpreter | Board trap convention, not specified |
+| A load or store outside RAM goes to `TEXT` (testbench) or takes an access-fault trap (machine profile) in the interpreter, and a store to read-only memory, `UART` or `EXIT` is special | Board memory map. The evaluator leaves this to the `State` adapter |
 | A load into `x0` reads memory in the interpreter | The specification disables the effect, so no read is made or reported |
+
+### Core-defined behavior
+
+An ISA manual leaves CSRs, trap entry, return from trap and which words trap
+to the implementation. These are defined per core, layered on the base
+specification, rather than dropped. `tailor_core::core_definition` is the
+target-neutral mechanism:
+
+- `ControlRegister`: name, architectural address, register identifier
+  outside the base register space, reset value, `read_mask` (other bits
+  read as zero), `write_mask` (other bits keep their value, which models
+  read-only and WARL fields with one legal value) and `read_only`.
+  `read`, `write` (masked software write) and `write_raw` (hardware update)
+  build effects; `read_value` and `written_value` are the concrete forms
+  for interpreters.
+- `CoreDefinition::apply(base)` adds the registers and appends instructions,
+  replacing a base instruction of the same name. Identifier, address or name
+  collisions are errors.
+- `Trap`: an instruction whose single form matches any word, kept out of
+  the ISA so it never decodes. Evaluate a fault by decoding the word with
+  `Trap::decode` and preparing it against `Trap::evaluation_isa`.
+
+RISC-V reads an optional `core` section of the target configuration
+(`targets/riscv/src/core_profile.rs`):
+
+```json
+{"extensions": ["I", "M"],
+ "core": {"profile": "machine",
+          "csrs": [{"name": "acc", "address": 1984, "reset": 0,
+                    "read_mask": 4294967295, "write_mask": 65535}]}}
+```
+
+| Profile | Behavior |
+|---|---|
+| `testbench` (default; also when `core` is absent) | Existing board convention: ECALL, EBREAK and loads or stores outside RAM go to `TEXT`; Zicsr and MRET are rejected. Saved configurations, definitions and results are unchanged |
+| `machine` | M-mode only. Zicsr (CSRRW/S/C, CSRRWI/SI/CI), MRET, ECALL (cause 11), EBREAK (3), illegal instruction (2, `mtval` = word), and in the interpreter only, load/store access faults (5/7, `mtval` = address) |
+
+Default machine CSRs: `mstatus` (only MIE and MPIE writable, MPP reads as M),
+`mtvec` (direct mode, bits 1:0 read 0), `mscratch`, `mepc` (bits 1:0 read 0),
+`mcause`, `mtval` and the read-only `mhartid`. `csrs` adds custom CSRs or
+overrides a default with the same name and address. Masks default to all
+ones, except that CSRs in the read-only address range (bits 11:10 = 11)
+have no writable bits. Trap entry sets `mepc`, `mcause`, `mtval`, moves
+MIE to MPIE, clears MIE and jumps to `mtvec`; `mtval` is 0 for ECALL and
+EBREAK. MRET jumps to `mepc`, sets MIE to MPIE and MPIE to 1. Interrupts,
+lower privilege modes, vectored `mtvec` and counters are not modelled.
+
+In the specification (`definitions::core_isa`), CSRs are fixed registers
+with identifiers from 64 (8-bit identifiers). Each Zicsr instruction has
+one form per CSR, so an undeclared CSR or a write to a read-only CSR does
+not decode and takes the `illegal_instruction` trap. In the forms table
+(`isa.rs`), CSRRW/S/C, the immediate forms and MRET are rows with a `csr`
+field (31:20) and `zimm` (19:15). They exist only in the machine profile,
+where they are search forms: a policy may drop them by name
+(`{"form": "csr*"}`) or by CSR number (`{"field": "csr", "eq": 832}`). A
+program that uses one keeps it legal as a required word. Without the
+machine profile the definition, search space and results are identical
+(`cargo test -p tailor-riscv zicsr_forms_only_with_the_machine_profile`).
+
+Liveness (`liveness.rs`) treats ECALL, EBREAK, MRET and every Zicsr word as
+reading every register with unknown successors in all profiles; no core
+profile narrows this yet.
+
+`cargo test -p tailor-riscv definitions` compares the specification and
+`machine::step_hart` on every Zicsr row, ECALL, EBREAK and MRET with random
+GPR and CSR states (including a custom CSR with partial read and write
+masks and a custom read-only CSR) and on random illegal words, and runs a
+directed sequence: masked CSR writes, ECALL to `mtvec` with `mepc`/`mcause`,
+MRET, EBREAK, and illegal-instruction traps. `testbench_profile_is_unchanged`
+checks the board conventions. ARM SWI, undefined-instruction traps, modes
+and SPSR should use the same mechanism; that port is not done yet.
+
+Hardware binding of CSRs is not implemented: the Ibex binding, proofs and
+specialization cover only the testbench profile, so a machine-profile
+run is software-only evidence.
 
 A target that emits several policies should call `Model::emit_certified` and
 `Model::register` between trials, which lets a stricter policy start from

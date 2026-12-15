@@ -1,8 +1,10 @@
 //! Cross-checks of the RV32IM specification against the forms table and the
-//! native interpreter in `machine.rs`.
+//! native interpreter in `machine.rs`, for the base (testbench) ISA and the
+//! machine-mode core profile.
 use super::*;
+use crate::core_profile::{CoreConfig, Hart};
 use crate::isa::{self as table, Op, imm_i, imm_s, rs1};
-use crate::machine::{Step, step};
+use crate::machine::{Step, step, step_hart};
 use crate::program::DATA;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tailor_core::effect_analysis::{Accesses, KnownAccesses, analyze};
@@ -44,6 +46,7 @@ fn decode_matches_forms_table() {
     let mut seen = std::collections::BTreeSet::new();
     for word in words {
         let expected = table::decode(word)
+            .filter(|&op| !table::zicsr_op(op))
             .map(|op| forms.iter().find(|f| f.0 == op).unwrap().1)
             .filter(|name| !UNSUPPORTED_BY_SPEC.contains(name));
         let decoded = index.decode(&bits(word));
@@ -59,6 +62,7 @@ fn decode_matches_forms_table() {
     // Every supported table row decoded at least once.
     let supported: std::collections::BTreeSet<_> = forms
         .iter()
+        .filter(|f| !table::zicsr_op(f.0))
         .map(|f| f.1)
         .filter(|name| !UNSUPPORTED_BY_SPEC.contains(name))
         .collect();
@@ -72,7 +76,9 @@ fn unsupported_encodings_are_explicit() {
     for (op, name, _, fixed) in table::forms() {
         let listed = UNSUPPORTED_BY_SPEC.contains(&name);
         assert_eq!(listed, matches!(op, Op::Ecall | Op::Ebreak), "{name}");
-        assert_eq!(decode_word(&isa, fixed).is_none(), listed, "{name}");
+        // Zicsr and MRET exist only in the machine-mode core profile.
+        let undefined = listed || table::zicsr_op(op);
+        assert_eq!(decode_word(&isa, fixed).is_none(), undefined, "{name}");
     }
 }
 
@@ -87,9 +93,15 @@ struct Rv {
     regs: [u32; 32],
     pc: u32,
     window: Vec<u8>,
+    /// Stored CSR values, indexed like `Core::csrs` (identifier 64 + index).
+    csrs: Vec<u32>,
 }
 
 impl Rv {
+    fn csr(&self, selector: BitWord) -> Option<usize> {
+        let index = selector.value.checked_sub(64)? as usize;
+        (selector.width == 8 && index < self.csrs.len()).then_some(index)
+    }
     fn gpr(selector: BitWord) -> Option<usize> {
         (selector.width == 5 && (1..32).contains(&selector.value))
             .then_some(selector.value as usize)
@@ -110,11 +122,14 @@ impl ReadState for Rv {
         if Self::is_pc(selector) {
             return Ok(BitWord::new(self.pc.into(), 32));
         }
+        if let Some(index) = self.csr(selector) {
+            return Ok(BitWord::new(self.csrs[index].into(), 32));
+        }
         let index = Self::gpr(selector).ok_or(Fault::Unmapped)?;
         Ok(BitWord::new(self.regs[index].into(), 32))
     }
     fn register_width(&self, selector: BitWord) -> Result<u16, Fault> {
-        (Self::is_pc(selector) || Self::gpr(selector).is_some())
+        (Self::is_pc(selector) || Self::gpr(selector).is_some() || self.csr(selector).is_some())
             .then_some(32)
             .ok_or(Fault::Unmapped)
     }
@@ -130,6 +145,8 @@ impl State for Rv {
     fn write_register(&mut self, selector: BitWord, value: BitWord) {
         if Self::is_pc(selector) {
             self.pc = value.value as u32;
+        } else if let Some(index) = self.csr(selector) {
+            self.csrs[index] = value.value as u32;
         } else {
             let index = Self::gpr(selector).expect("write to x0 or unknown register");
             self.regs[index] = value.value as u32;
@@ -165,7 +182,8 @@ enum Outcome {
     MisalignedTarget,
 }
 
-/// Runs `word` at `pc` on both executions from the same state.
+/// Runs `word` at `pc` on both executions from the same state on the
+/// testbench profile.
 fn compare(
     isa: &ISA,
     word: u32,
@@ -174,12 +192,46 @@ fn compare(
     window: &[u8],
     ram: &mut [u8],
 ) -> Outcome {
-    let decoded = decode_word(isa, word).expect("supported word");
-    let prepared = PreparedInstruction::new(&decoded, isa).expect("well-formed definition");
+    compare_on(&Core::testbench(), isa, word, pc, regs, &[], window, ram)
+}
+
+/// [`compare`] on `core`, whose extended ISA is `isa`, from CSR values
+/// `csrs`. A word that does not decode is evaluated as the core's
+/// illegal-instruction trap.
+#[allow(clippy::too_many_arguments)]
+fn compare_on(
+    core: &Core,
+    isa: &ISA,
+    word: u32,
+    pc: u32,
+    regs: [u32; 32],
+    csrs: &[u32],
+    window: &[u8],
+    ram: &mut [u8],
+) -> Outcome {
+    let (name, prepared) = match decode_word(isa, word) {
+        Some(decoded) => (
+            decoded.name.clone(),
+            PreparedInstruction::new(&decoded, isa),
+        ),
+        None => {
+            let definition = core_definition(core);
+            let trap = definition
+                .trap("illegal_instruction")
+                .unwrap_or_else(|| panic!("{word:08x}: unsupported word"));
+            let decoded = trap.decode(&bits(word)).expect("a trap matches any word");
+            (
+                "illegal".to_owned(),
+                PreparedInstruction::new(&decoded, &trap.evaluation_isa(isa)),
+            )
+        }
+    };
+    let prepared = prepared.expect("well-formed definition");
     let mut spec = Rv {
         regs,
         pc,
         window: window.to_vec(),
+        csrs: csrs.to_vec(),
     };
     let spec_result = PcConvention::RV32.step(&prepared, &mut spec);
 
@@ -187,13 +239,16 @@ fn compare(
     ram[range.clone()].copy_from_slice(window);
     let mut native = regs;
     let mut stdout = vec![];
-    let native_result = step(word, pc, &mut native, ram, &mut stdout);
-    let case = format!("{} {word:08x} pc {pc:08x} regs {regs:08x?}", decoded.name);
+    let mut hart = Hart::new(core);
+    hart.csrs = csrs.to_vec();
+    let native_result = step_hart(word, pc, &mut native, ram, &mut stdout, &mut hart);
+    let case = format!("{name} {word:08x} pc {pc:08x} regs {regs:08x?} csrs {csrs:08x?}");
     let spec_result = spec_result.unwrap_or_else(|e| panic!("{case}: spec error {e}"));
     match native_result {
         Ok(Step::Next(next)) => {
             assert_eq!(spec.pc, next, "{case}: next pc");
             assert_eq!(spec.regs[1..], native[1..], "{case}: registers");
+            assert_eq!(spec.csrs, hart.csrs, "{case}: CSRs");
             assert_eq!(spec.window, ram[range], "{case}: memory");
             assert!(stdout.is_empty());
             Outcome::Same
@@ -236,7 +291,7 @@ fn evaluator_matches_interpreter() {
     let mut misaligned = std::collections::BTreeMap::<&str, usize>::new();
     let mut cases = 0;
     for (op, name, mask, fixed) in table::forms() {
-        if UNSUPPORTED_BY_SPEC.contains(&name) {
+        if UNSUPPORTED_BY_SPEC.contains(&name) || table::zicsr_op(op) {
             continue;
         }
         // Edge operands in x1 and x2 for every pair, then random words.
@@ -369,4 +424,226 @@ fn effect_analysis_is_sane() {
     let fence = known(&isa, 0x0ff0_000f);
     assert!(fence.registers_read.is_empty() && fence.registers_possibly_written.is_empty());
     assert!(fence.memory_reads.is_empty() && fence.memory_writes.is_empty());
+}
+
+/// Machine-mode core with a custom CSR (`acc`: low half writable, top byte
+/// reads as zero) and a custom read-only CSR (`cid`).
+fn machine_core() -> Core {
+    let config: CoreConfig = serde_json::from_str(
+        r#"{"profile": "machine", "csrs": [
+            {"name": "acc", "address": 1984, "reset": 16777221,
+             "write_mask": 65535, "read_mask": 16777215},
+            {"name": "cid", "address": 4032, "reset": 4660}]}"#,
+    )
+    .unwrap();
+    Core::new(Some(&config)).unwrap()
+}
+
+/// Zicsr, ECALL, EBREAK, MRET and illegal words agree between the
+/// specification and the interpreter on the machine-mode profile.
+#[test]
+fn machine_profile_matches_interpreter() {
+    let core = machine_core();
+    let isa = core_isa(&core);
+    assert!(unsupported_by_spec(&core).is_empty());
+    let mut rng = StdRng::seed_from_u64(12);
+    let mut ram = vec![0u8; (WINDOW + WINDOW_BYTES) as usize];
+    let window = vec![0u8; WINDOW_BYTES as usize];
+    let addresses: Vec<u32> = core.csrs.iter().map(|c| c.address.into()).collect();
+    let mepc = core.named("mepc");
+    let mut run = |rng: &mut StdRng, word: u32| {
+        let mut regs: [u32; 32] = rng.random();
+        regs[0] = 0;
+        let mut csrs: Vec<u32> = (0..core.csrs.len()).map(|_| rng.random()).collect();
+        // mepc is always aligned: its write mask clears bits 1:0.
+        csrs[mepc] &= !3;
+        let pc = rng.random::<u32>() & !3;
+        assert_eq!(
+            compare_on(&core, &isa, word, pc, regs, &csrs, &window, &mut ram),
+            Outcome::Same
+        );
+    };
+    let mut cases = 0;
+    for (op, _, mask, fixed) in table::forms() {
+        if !(table::zicsr_op(op) || matches!(op, Op::Ecall | Op::Ebreak)) {
+            continue;
+        }
+        for _ in 0..600 {
+            let mut word = word_of(&mut rng, mask, fixed);
+            if mask != !0 {
+                // Mostly declared CSRs; other numbers take the illegal trap.
+                if rng.random::<u32>() % 8 != 0 {
+                    let pick = addresses[rng.random::<u32>() as usize % addresses.len()];
+                    word = (word & 0xfffff) | pick << 20;
+                }
+                // A zero source field suppresses the CSRRS/CSRRC write.
+                if rng.random::<u32>() % 4 == 0 {
+                    word &= !(31 << 15);
+                }
+            }
+            run(&mut rng, word);
+            cases += 1;
+        }
+    }
+    // Words outside the table take the illegal-instruction trap.
+    let mut illegal = 0;
+    while illegal < 2_000 {
+        let word = rng.random::<u32>();
+        if table::decode(word).is_none() {
+            run(&mut rng, word);
+            illegal += 1;
+        }
+    }
+    assert!(cases >= 9 * 600);
+}
+
+/// Steps one word on the interpreter after checking it against the
+/// specification from the same state.
+fn exec(core: &Core, isa: &ISA, hart: &mut Hart, regs: &mut [u32; 32], pc: u32, word: u32) -> u32 {
+    let mut ram = vec![0u8; (WINDOW + WINDOW_BYTES) as usize];
+    let window = vec![0u8; WINDOW_BYTES as usize];
+    let csrs = hart.csrs.clone();
+    assert_eq!(
+        compare_on(core, isa, word, pc, *regs, &csrs, &window, &mut ram.clone()),
+        Outcome::Same
+    );
+    match step_hart(word, pc, regs, &mut ram, &mut vec![], hart).unwrap() {
+        Step::Next(next) => next,
+        Step::Exit(_) => panic!("unexpected exit"),
+    }
+}
+
+/// CSR encoding: `csr`, source field, funct3, `rd`.
+fn csr_word(csr: u32, source: u32, funct3: u32, rd: u32) -> u32 {
+    csr << 20 | source << 15 | funct3 << 12 | rd << 7 | 0x73
+}
+
+#[test]
+fn machine_csrs_traps_and_mret() {
+    let core = machine_core();
+    let isa = core_isa(&core);
+    let mut hart = Hart::new(&core);
+    let mut regs = [0u32; 32];
+    let csr = |name: &str| core.csrs[core.named(name)].address as u32;
+    let stored = |hart: &Hart, name: &str| hart.csrs[core.named(name)];
+    regs[1] = !0;
+    regs[2] = 0x2003;
+
+    // Read and write masks: mstatus keeps MPP = M and only MIE/MPIE change.
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x100,
+        csr_word(csr("mstatus"), 1, 1, 0),
+    );
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x104,
+        csr_word(csr("mstatus"), 0, 2, 5),
+    );
+    assert_eq!(regs[5], 0x1888);
+    // mtvec is direct mode only; the custom CSR writes its low half and
+    // reads its top byte as zero.
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x108,
+        csr_word(csr("mtvec"), 2, 1, 0),
+    );
+    assert_eq!(stored(&hart, "mtvec"), 0x2000);
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x10c,
+        csr_word(csr("acc"), 1, 1, 6),
+    );
+    assert_eq!(regs[6], 0x0000_0005);
+    assert_eq!(stored(&hart, "acc"), 0x0100_ffff);
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x110,
+        csr_word(csr("acc"), 0x1f, 7, 6),
+    );
+    assert_eq!((regs[6], stored(&hart, "acc")), (0xffff, 0x0100_ffe0));
+    // CSRRSI/CSRRWI on a read-only CSR: a zero source reads it, a write traps.
+    exec(
+        &core,
+        &isa,
+        &mut hart,
+        &mut regs,
+        0x114,
+        csr_word(csr("cid"), 0, 6, 7),
+    );
+    assert_eq!(regs[7], 0x1234);
+
+    // ECALL enters mtvec with mepc, mcause and the interrupt stack.
+    let next = exec(&core, &isa, &mut hart, &mut regs, 0x118, 0x0000_0073);
+    assert_eq!(next, 0x2000);
+    assert_eq!(stored(&hart, "mepc"), 0x118);
+    assert_eq!(stored(&hart, "mcause"), 11);
+    assert_eq!(stored(&hart, "mtval"), 0);
+    assert_eq!(stored(&hart, "mstatus"), 0x1880);
+    // MRET returns to mepc and restores MIE.
+    assert_eq!(
+        exec(&core, &isa, &mut hart, &mut regs, 0x2000, 0x3020_0073),
+        0x118
+    );
+    assert_eq!(stored(&hart, "mstatus"), 0x1888);
+    // EBREAK is cause 3.
+    exec(&core, &isa, &mut hart, &mut regs, 0x11c, 0x0010_0073);
+    assert_eq!(stored(&hart, "mcause"), 3);
+
+    // Illegal instructions: a write to a read-only CSR, an undeclared CSR
+    // and a word outside the ISA. mtval holds the word.
+    for (pc, word) in [
+        (0x120, csr_word(csr("cid"), 1, 1, 8)),
+        (0x124, csr_word(csr("acc") + 1, 0, 2, 8)),
+        (0x128, 0),
+    ] {
+        regs[8] = 0xdead;
+        assert_eq!(exec(&core, &isa, &mut hart, &mut regs, pc, word), 0x2000);
+        assert_eq!(stored(&hart, "mcause"), 2, "{word:08x}");
+        assert_eq!(stored(&hart, "mtval"), word);
+        assert_eq!(stored(&hart, "mepc"), pc);
+        assert_eq!(regs[8], 0xdead, "a trapping CSR access writes no register");
+    }
+}
+
+/// The testbench profile keeps the board conventions of every existing
+/// result: ECALL, EBREAK and accesses outside RAM go to `TEXT`; Zicsr and
+/// MRET are unsupported.
+#[test]
+fn testbench_profile_is_unchanged() {
+    use crate::program::TEXT;
+    assert_eq!(Core::new(None).unwrap(), Core::testbench());
+    assert_eq!(unsupported_by_spec(&Core::testbench()), UNSUPPORTED_BY_SPEC);
+    assert_eq!(
+        core_isa(&Core::testbench()).instructions,
+        isa().instructions
+    );
+    let mut ram = vec![0u8; 0x100];
+    let mut regs = [0u32; 32];
+    let mut stdout = vec![];
+    for word in [0x0000_0073, 0x0010_0073, 0x0001_2083] {
+        // ecall, ebreak, lw x1, 0(x2) with x2 outside RAM
+        regs[2] = 0x1000;
+        let next = step(word, 0x200, &mut regs, &mut ram, &mut stdout).unwrap();
+        assert_eq!(next, Step::Next(TEXT), "{word:08x}");
+    }
+    for word in [csr_word(0x340, 1, 1, 5), 0x3020_0073, 0] {
+        let error = step(word, 0x200, &mut regs, &mut ram, &mut stdout).unwrap_err();
+        assert!(error.to_string().contains("unsupported RV instruction"));
+    }
 }
