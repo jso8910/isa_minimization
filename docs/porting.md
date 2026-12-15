@@ -175,8 +175,8 @@ the ARM optimizer.
 
 ## New ISA or extension
 
-The RV32 port is a small example. `isa.rs` defines forms and fields,
-`machine.rs` implements execution, `program.rs` controls the executable
+The RV32 port is a small example. `definitions.rs` specifies encodings and
+effects, `isa.rs` adds the search metadata, `machine.rs` implements execution, `program.rs` controls the executable
 and ABI, `rewrite.rs` provides the constructive lowering, and
 `stoke_rv.rs` connects the shared search to RV semantics. The ARM port
 has more lowering, flag tracking and recipe persistence.
@@ -205,8 +205,10 @@ division and helpers for the RISC-V signed forms.
 
 ### RV32IM specification
 
-`targets/riscv/src/definitions.rs` describes every RV32I and M form of the
-`isa.rs` table as an `ISA`. No CLI path uses it yet. Its conventions:
+`targets/riscv/src/definitions.rs` describes every RV32I and M instruction as
+an `ISA`. It is the single source of encodings: `isa.rs` generates its decode
+table and the policy forms and fields of the search `Definition` from it
+(below). Its conventions:
 
 | Rule | Choice |
 |---|---|
@@ -215,15 +217,53 @@ division and helpers for the RISC-V signed forms.
 | Control transfers | Taken branches, JAL and JALR write the PC. JALR clears bit 0 |
 | Division | `UnsignedDivide`, `UnsignedRemainder` and the RISC-V signed helpers |
 | FENCE, FENCE.TSO | No effects, since one hart has no ordering to observe |
-| ECALL, EBREAK, Zicsr, MRET, traps | Defined by the core profile (below). In the testbench profile ECALL and EBREAK are `UNSUPPORTED_BY_SPEC` and do not decode |
+| ECALL, EBREAK, Zicsr, MRET, traps | Defined by the core profile (below). In the testbench profile ECALL and EBREAK are `UNSUPPORTED_BY_SPEC` and do not decode; `definitions::encoding_only` gives their encodings, without effects, for policy forms only |
 | Alignment | Not modelled for data or jump targets |
 
 `cargo test -p tailor-riscv definitions` checks that the specification decodes
-each word to the same table row on random words, random words of each form and
+each word to the same row of the original hand-written forms table (kept as a
+test oracle in `isa.rs`) on random words, random words of each form and
 one-bit near misses. It runs the evaluator and `machine::step` on edge and
 random operands for every supported form, including `x0` operands, PCs near
 wrapping, and loads and stores in a shared memory window. It also checks a few
 `effect_analysis` access sets.
+
+#### Policy forms from the specification
+
+`tailor_core::isa::spec_forms` turns specification instructions into the rows
+of a search `Definition` and its field map. It is target-neutral; ARM still
+loads `isa/arm.json`.
+
+- Each instruction becomes one policy form named after it. Unnamed constant
+  fields give the mask and match bits.
+- Named fields, including named constants such as the per-CSR `csr` field
+  or a read-only CSR's fixed `rs1`, are policy fields and stay free. All
+  forms of one instruction must agree on fixed bits and field positions, so
+  the policy form is the union of its forms.
+- A vocabulary lists each policy field and the specification fields it
+  concatenates, value MSB first. For example `bimm` is
+  `imm_12 imm_11 imm_10_5 imm_4_1`, which gives `31,7,30:25,11:8`. A policy field
+  applies to a form only when the form has all of its parts. Each specification
+  field must fall in exactly one policy field. Forms list their fields in
+  vocabulary order, and bit ranges come from the encoding.
+- Conditional forms (`when` predicates) are rejected.
+
+RISC-V keeps only search metadata in `isa.rs`: the operation enum, the
+vocabulary, the `word` pseudo-field, search genes, scoped rules, the anchor
+and the fixed basis. The form order is RV32I, ECALL and EBREAK, RV32M, then the
+core profile's Zicsr and MRET. ECALL and EBREAK come from the core
+(`core_definition`) in the machine profile and from
+`definitions::encoding_only` in the testbench profile.
+
+The generated `Definition` serializes exactly like the hand-written table
+it replaced, so earlier policies and saved `isa-definition.json` files
+still verify with no compatibility path. `cargo test -p tailor-riscv
+generated_definition_matches_the_old_table` compares the JSON, the legal
+word counts of the base ISA, basis and each form, and the words that
+several policies leave legal. Policies also round-trip through JSON. The
+check covers RV32I and RV32IM in the testbench profile, the default
+machine profile and a machine profile with extra CSRs (one of them
+read-only). `decode_table_matches_the_old_table` checks the decode rows.
 
 | Known difference from `machine.rs` | Cause |
 |---|---|
@@ -281,9 +321,10 @@ lower privilege modes, vectored `mtvec` and counters are not modelled.
 In the specification (`definitions::core_isa`), CSRs are fixed registers
 with identifiers from 64 (8-bit identifiers). Each Zicsr instruction has
 one form per CSR, so an undeclared CSR or a write to a read-only CSR does
-not decode and takes the `illegal_instruction` trap. In the forms table
+not decode and takes the `illegal_instruction` trap. In the policy forms
 (`isa.rs`), CSRRW/S/C, the immediate forms and MRET are rows with a `csr`
-field (31:20) and `zimm` (19:15). They exist only in the machine profile,
+field (31:20) and `zimm` (19:15): the per-CSR forms collapse into one form
+because the CSR number is a named field. They exist only in the machine profile,
 where they are search forms: a policy may drop them by name
 (`{"form": "csr*"}`) or by CSR number (`{"field": "csr", "eq": 832}`). A
 program that uses one keeps it legal as a required word. Without the

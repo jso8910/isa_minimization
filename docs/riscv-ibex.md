@@ -3,7 +3,8 @@
 The RISC-V target links at build time. ARM remains the default. RISC-V
 accepts fixed-width RV32I or RV32IM with the ILP32 ABI, one hart, and
 bare-metal C/newlib. Extension selection belongs to
-`targets/riscv/src/isa.rs`. Compressed instructions, CSRs, atomics, float
+`targets/riscv/src/isa.rs`, which builds the policy forms from the
+specification in `targets/riscv/src/definitions.rs`. Compressed instructions, CSRs, atomics, float
 hardware, interrupts, and self-modifying code are outside this profile.
 
 ## Reproduce

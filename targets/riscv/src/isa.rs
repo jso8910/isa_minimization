@@ -1,10 +1,15 @@
-//! One encoding table drives decoding, field policy scope, and compiler profiles.
-use anyhow::{Result, ensure};
+//! The RV32IM specification (`definitions.rs`, with the core profile)
+//! drives decoding and policy forms; this adds the search metadata.
+use crate::core_profile::Core;
+use crate::definitions;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use tailor_core::bdd::Bdd;
 use tailor_core::capability::{Capability, Rule, RuleSet, Width};
-use tailor_core::isa::{Definition, Expr, Isa, Policy, SearchSpace};
+use tailor_core::isa::{Definition, Expr, Isa, Policy, SearchSpace, spec_forms};
+use tailor_core::isa_specification::Instruction;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +63,7 @@ impl Config {
     }
 
     /// Whether the selected core defines Zicsr and MRET.
+    #[cfg(test)]
     pub fn machine_mode(&self) -> bool {
         self.core
             .as_ref()
@@ -72,111 +78,157 @@ impl Config {
     }
 }
 
-macro_rules! forms {
-    ($($op:ident $name:literal $mask:literal $bits:literal $layout:literal $ext:literal;)*) => {
+macro_rules! ops {
+    ($($op:ident $name:literal,)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Op { $($op),* }
-        const TABLE: &[Encoding] = &[$(Encoding { op: Op::$op, name: $name,
-            mask: $mask, bits: $bits, fields: $layout, ext: $ext }),*];
+        /// The operation of each specification instruction, by name.
+        const OPS: &[(Op, &str)] = &[$((Op::$op, $name)),*];
     }
 }
 
-struct Encoding {
-    op: Op,
-    name: &'static str,
-    mask: u32,
-    bits: u32,
-    fields: &'static str,
-    /// `I`, `M`, or `Zicsr` (Zicsr and MRET, defined only by a machine-mode
-    /// core profile; see `core_profile.rs`).
-    ext: &'static str,
+// Encodings, fields and extensions come from `definitions.rs`; this only
+// names the operations that the interpreter and rewriter match on.
+ops! {
+    Lui "lui", Auipc "auipc", Jal "jal", Jalr "jalr",
+    Beq "beq", Bne "bne", Blt "blt", Bge "bge", Bltu "bltu", Bgeu "bgeu",
+    Lb "lb", Lh "lh", Lw "lw", Lbu "lbu", Lhu "lhu", Sb "sb", Sh "sh", Sw "sw",
+    Addi "addi", Slti "slti", Sltiu "sltiu", Xori "xori", Ori "ori", Andi "andi",
+    Slli "slli", Srli "srli", Srai "srai",
+    Add "add", Sub "sub", Sll "sll", Slt "slt", Sltu "sltu", Xor "xor",
+    Srl "srl", Sra "sra", Or "or", And "and",
+    Fence "fence", FenceTso "fence_tso", Ecall "ecall", Ebreak "ebreak",
+    Mul "mul", Mulh "mulh", Mulhsu "mulhsu", Mulhu "mulhu",
+    Div "div", Divu "divu", Rem "rem", Remu "remu",
+    Csrrw "csrrw", Csrrs "csrrs", Csrrc "csrrc",
+    Csrrwi "csrrwi", Csrrsi "csrrsi", Csrrci "csrrci", Mret "mret",
 }
 
-forms! {
-    Lui "lui" 0x7f 0x37 "rd uimm" "I";
-    Auipc "auipc" 0x7f 0x17 "rd uimm" "I";
-    Jal "jal" 0x7f 0x6f "rd jimm" "I";
-    Jalr "jalr" 0x707f 0x67 "rd rs1 imm" "I";
-    Beq "beq" 0x707f 0x63 "rs1 rs2 bimm" "I";
-    Bne "bne" 0x707f 0x1063 "rs1 rs2 bimm" "I";
-    Blt "blt" 0x707f 0x4063 "rs1 rs2 bimm" "I";
-    Bge "bge" 0x707f 0x5063 "rs1 rs2 bimm" "I";
-    Bltu "bltu" 0x707f 0x6063 "rs1 rs2 bimm" "I";
-    Bgeu "bgeu" 0x707f 0x7063 "rs1 rs2 bimm" "I";
-    Lb "lb" 0x707f 0x03 "rd rs1 imm" "I";
-    Lh "lh" 0x707f 0x1003 "rd rs1 imm" "I";
-    Lw "lw" 0x707f 0x2003 "rd rs1 imm" "I";
-    Lbu "lbu" 0x707f 0x4003 "rd rs1 imm" "I";
-    Lhu "lhu" 0x707f 0x5003 "rd rs1 imm" "I";
-    Sb "sb" 0x707f 0x23 "rs1 rs2 simm" "I";
-    Sh "sh" 0x707f 0x1023 "rs1 rs2 simm" "I";
-    Sw "sw" 0x707f 0x2023 "rs1 rs2 simm" "I";
-    Addi "addi" 0x707f 0x13 "rd rs1 imm" "I";
-    Slti "slti" 0x707f 0x2013 "rd rs1 imm" "I";
-    Sltiu "sltiu" 0x707f 0x3013 "rd rs1 imm" "I";
-    Xori "xori" 0x707f 0x4013 "rd rs1 imm" "I";
-    Ori "ori" 0x707f 0x6013 "rd rs1 imm" "I";
-    Andi "andi" 0x707f 0x7013 "rd rs1 imm" "I";
-    Slli "slli" 0xfe00707f 0x1013 "rd rs1 shamt" "I";
-    Srli "srli" 0xfe00707f 0x5013 "rd rs1 shamt" "I";
-    Srai "srai" 0xfe00707f 0x40005013 "rd rs1 shamt" "I";
-    Add "add" 0xfe00707f 0x33 "rd rs1 rs2" "I";
-    Sub "sub" 0xfe00707f 0x40000033 "rd rs1 rs2" "I";
-    Sll "sll" 0xfe00707f 0x1033 "rd rs1 rs2" "I";
-    Slt "slt" 0xfe00707f 0x2033 "rd rs1 rs2" "I";
-    Sltu "sltu" 0xfe00707f 0x3033 "rd rs1 rs2" "I";
-    Xor "xor" 0xfe00707f 0x4033 "rd rs1 rs2" "I";
-    Srl "srl" 0xfe00707f 0x5033 "rd rs1 rs2" "I";
-    Sra "sra" 0xfe00707f 0x40005033 "rd rs1 rs2" "I";
-    Or "or" 0xfe00707f 0x6033 "rd rs1 rs2" "I";
-    And "and" 0xfe00707f 0x7033 "rd rs1 rs2" "I";
-    Fence "fence" 0xf00fffff 0x0f "pred succ" "I";
-    FenceTso "fence_tso" 0xffffffff 0x8330000f "" "I";
-    Ecall "ecall" 0xffffffff 0x00000073 "" "I";
-    Ebreak "ebreak" 0xffffffff 0x00100073 "" "I";
-    Mul "mul" 0xfe00707f 0x02000033 "rd rs1 rs2" "M";
-    Mulh "mulh" 0xfe00707f 0x02001033 "rd rs1 rs2" "M";
-    Mulhsu "mulhsu" 0xfe00707f 0x02002033 "rd rs1 rs2" "M";
-    Mulhu "mulhu" 0xfe00707f 0x02003033 "rd rs1 rs2" "M";
-    Div "div" 0xfe00707f 0x02004033 "rd rs1 rs2" "M";
-    Divu "divu" 0xfe00707f 0x02005033 "rd rs1 rs2" "M";
-    Rem "rem" 0xfe00707f 0x02006033 "rd rs1 rs2" "M";
-    Remu "remu" 0xfe00707f 0x02007033 "rd rs1 rs2" "M";
-    Csrrw "csrrw" 0x707f 0x1073 "rd rs1 csr" "Zicsr";
-    Csrrs "csrrs" 0x707f 0x2073 "rd rs1 csr" "Zicsr";
-    Csrrc "csrrc" 0x707f 0x3073 "rd rs1 csr" "Zicsr";
-    Csrrwi "csrrwi" 0x707f 0x5073 "rd zimm csr" "Zicsr";
-    Csrrsi "csrrsi" 0x707f 0x6073 "rd zimm csr" "Zicsr";
-    Csrrci "csrrci" 0x707f 0x7073 "rd zimm csr" "Zicsr";
-    Mret "mret" 0xffffffff 0x30200073 "" "Zicsr";
+/// Which configuration selects a form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ext {
+    I,
+    M,
+    /// Zicsr and MRET, defined only by a machine-mode core profile (see
+    /// `core_profile.rs`).
+    Zicsr,
 }
+
+/// One policy form: a specification instruction with its fixed bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row {
+    op: Op,
+    name: String,
+    mask: u32,
+    bits: u32,
+    /// Policy field names, space separated.
+    fields: String,
+    ext: Ext,
+}
+
+/// Policy fields and the specification fields each concatenates, most
+/// significant value bit first, in the order forms list them. These names
+/// are what policies and saved definitions use; the specification names the
+/// immediate pieces after their value bits instead.
+const VOCABULARY: &[(&str, &[&str])] = &[
+    ("rd", &["rd"]),
+    ("rs1", &["rs1"]),
+    ("rs2", &["rs2"]),
+    ("zimm", &["zimm"]),
+    ("imm", &["imm"]),
+    ("uimm", &["imm_31_12"]),
+    ("shamt", &["shamt"]),
+    ("simm", &["imm_11_5", "imm_4_0"]),
+    ("bimm", &["imm_12", "imm_11", "imm_10_5", "imm_4_1"]),
+    ("jimm", &["imm_20", "imm_19_12", "imm_11", "imm_10_1"]),
+    ("pred", &["pred"]),
+    ("succ", &["succ"]),
+    ("csr", &["csr"]),
+];
+
+/// The pseudo-field for the whole encoding, which no form declares.
+const WORD_FIELD: (&str, &str) = ("word", "31:0");
+
+/// Specification instructions of `core` in policy-form order: RV32I, ECALL
+/// and EBREAK (the core's, or effect-free encodings for the testbench), RV32M
+/// if selected, then the remaining core instructions (Zicsr and MRET).
+fn spec_instructions(core: &Core, has_m: bool) -> Vec<(Ext, Instruction)> {
+    let mut out: Vec<_> = definitions::rv32i()
+        .into_iter()
+        .map(|i| (Ext::I, i))
+        .collect();
+    let (system, zicsr): (Vec<_>, Vec<_>) = definitions::core_definition(core)
+        .instructions
+        .into_iter()
+        .partition(|i| definitions::UNSUPPORTED_BY_SPEC.contains(&i.name.as_str()));
+    let system = if core.machine_mode() {
+        system
+    } else {
+        definitions::encoding_only()
+    };
+    out.extend(system.into_iter().map(|i| (Ext::I, i)));
+    if has_m {
+        out.extend(definitions::rv32m().into_iter().map(|i| (Ext::M, i)));
+    }
+    out.extend(zicsr.into_iter().map(|i| (Ext::Zicsr, i)));
+    out
+}
+
+/// Policy forms and field map generated from the specification of `core`.
+fn spec_rows(core: &Core, has_m: bool) -> Result<(Vec<Row>, BTreeMap<String, String>)> {
+    let (exts, instructions): (Vec<_>, Vec<_>) = spec_instructions(core, has_m).into_iter().unzip();
+    let (forms, mut fields) = spec_forms(&instructions, VOCABULARY)?;
+    fields.insert(WORD_FIELD.0.into(), WORD_FIELD.1.into());
+    let rows = forms
+        .into_iter()
+        .zip(exts)
+        .map(|(form, ext)| {
+            let op = OPS
+                .iter()
+                .find(|(_, name)| *name == form.name)
+                .with_context(|| format!("no Op for specification instruction {}", form.name))?
+                .0;
+            Ok(Row {
+                op,
+                fields: form.fields.join(" "),
+                name: form.name,
+                mask: form.mask.try_into()?,
+                bits: form.bits.try_into()?,
+                ext,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((rows, fields))
+}
+
+/// Every form, for decoding. Zicsr masks do not depend on the declared
+/// CSRs (the CSR number is a policy field), so the default machine core
+/// gives the forms of every configuration.
+static TABLE: LazyLock<Vec<Row>> = LazyLock::new(|| {
+    spec_rows(&Core::machine(), true)
+        .expect("the RV32IM specification generates policy forms")
+        .0
+});
 
 pub fn decode(word: u32) -> Option<Op> {
     TABLE.iter().find(|e| word & e.mask == e.bits).map(|e| e.op)
 }
 
-/// Every row of the forms table as (operation, mnemonic, mask, match bits).
+/// Every row of the original hand-written forms table as (operation,
+/// mnemonic, mask, match bits). Tests use it as an oracle independent of
+/// the generated table.
 #[cfg(test)]
 pub(crate) fn forms() -> impl Iterator<Item = (Op, &'static str, u32, u32)> {
-    TABLE.iter().map(|e| (e.op, e.name, e.mask, e.bits))
+    oracle::TABLE.iter().map(|e| (e.op, e.name, e.mask, e.bits))
 }
 
 pub fn m_op(op: Op) -> bool {
-    TABLE.iter().any(|e| e.op == op && e.ext == "M")
+    TABLE.iter().any(|e| e.op == op && e.ext == Ext::M)
 }
 
 /// Zicsr and MRET: defined only by a machine-mode core profile.
 pub fn zicsr_op(op: Op) -> bool {
-    TABLE.iter().any(|e| e.op == op && e.ext == "Zicsr")
-}
-
-/// Whether the configuration includes the row of `e`.
-fn selected(config: &Config, e: &Encoding) -> bool {
-    match e.ext {
-        "M" => config.has_m(),
-        "Zicsr" => config.machine_mode(),
-        _ => true,
-    }
+    TABLE.iter().any(|e| e.op == op && e.ext == Ext::Zicsr)
 }
 
 /// These immediate operations have a register form with identical semantics.
@@ -216,7 +268,7 @@ fn encoding(op: Op) -> (u32, u32) {
     let e = TABLE
         .iter()
         .find(|e| e.op == op)
-        .expect("every Op has a table entry");
+        .expect("every Op has a specification instruction");
     (e.mask, e.bits)
 }
 
@@ -293,19 +345,27 @@ pub fn in_basis(word: u32) -> bool {
 }
 
 pub fn build(config: &Config) -> Result<Isa> {
-    let arithmetic: Vec<String> = TABLE
+    let core = Core::new(config.core.as_ref())?;
+    let (rows, fields) = spec_rows(&core, config.has_m())?;
+    assemble(config, &rows, fields)
+}
+
+/// The definition of `config` from its policy forms and fields. Everything
+/// here except `rows` and `fields` is search metadata the specification does
+/// not carry: search genes, scoped rules, the anchor and the fixed basis.
+fn assemble(config: &Config, rows: &[Row], fields: BTreeMap<String, String>) -> Result<Isa> {
+    let arithmetic: Vec<String> = rows
         .iter()
-        .filter(|e| e.ext == "M" && config.has_m())
-        .map(|e| e.name.to_owned())
+        .filter(|e| e.ext == Ext::M)
+        .map(|e| e.name.clone())
         .collect();
     let optional = ["fence", "fence_tso", "ecall", "ebreak"];
     let mut forms = arithmetic.clone();
     forms.extend(
-        TABLE
-            .iter()
-            .filter(|e| e.ext != "M" && selected(config, e))
-            .filter(|e| !optional.contains(&e.name) && basis_mask(e.op).is_none())
-            .map(|e| e.name.to_owned()),
+        rows.iter()
+            .filter(|e| e.ext != Ext::M)
+            .filter(|e| !optional.contains(&e.name.as_str()) && basis_mask(e.op).is_none())
+            .map(|e| e.name.clone()),
     );
     let mut scoped_forms = vec!["slli".into(), "srli".into(), "srai".into()];
     if config.has_m() {
@@ -346,42 +406,15 @@ pub fn build(config: &Config) -> Result<Isa> {
                 ],
                 anchor,
             },
-            fields: BTreeMap::from_iter(
-                [
-                    ("rd", "11:7"),
-                    ("rs1", "19:15"),
-                    ("rs2", "24:20"),
-                    ("imm", "31:20"),
-                    ("uimm", "31:12"),
-                    ("shamt", "24:20"),
-                    ("simm", "31:25,11:7"),
-                    ("bimm", "31,7,30:25,11:8"),
-                    ("jimm", "31,19:12,20,30:21"),
-                    ("pred", "27:24"),
-                    ("succ", "23:20"),
-                    ("word", "31:0"),
-                ]
-                .into_iter()
-                // CSR fields exist only with the machine-mode rows, so the
-                // definition of a testbench configuration is unchanged.
-                .chain(
-                    config
-                        .machine_mode()
-                        .then_some([("csr", "31:20"), ("zimm", "19:15")])
-                        .into_iter()
-                        .flatten(),
-                )
-                .map(|(a, b)| (a.into(), b.into())),
-            ),
-            forms: TABLE
+            fields,
+            forms: rows
                 .iter()
-                .filter(|e| selected(config, e))
                 .map(|e| {
                     (
-                        e.name.into(),
+                        e.name.clone(),
                         format!("{:08x}", e.mask),
                         format!("{:08x}", e.bits),
-                        e.fields.into(),
+                        e.fields.clone(),
                     )
                 })
                 .collect(),
@@ -391,8 +424,7 @@ pub fn build(config: &Config) -> Result<Isa> {
         },
         "riscv",
         |bdd: &mut Bdd| {
-            TABLE
-                .iter()
+            rows.iter()
                 .filter_map(|e| basis_mask(e.op).map(|(m, v)| (e.mask | m, e.bits | v)))
                 .fold(0, |root, (mask, bits)| {
                     let id = bdd.cube(mask, bits);
@@ -436,6 +468,137 @@ pub fn imm_j(w: u32) -> u32 {
     )
 }
 
+/// The hand-written forms table and field map that the specification
+/// replaced, kept verbatim as the oracle for the generated ones.
+#[cfg(test)]
+mod oracle {
+    use super::{Config, Ext, Op, Row};
+    use std::collections::BTreeMap;
+
+    pub struct Encoding {
+        pub op: Op,
+        pub name: &'static str,
+        pub mask: u32,
+        pub bits: u32,
+        pub fields: &'static str,
+        pub ext: Ext,
+    }
+
+    macro_rules! forms {
+        ($($op:ident $name:literal $mask:literal $bits:literal $layout:literal $ext:ident;)*) => {
+            pub const TABLE: &[Encoding] = &[$(Encoding { op: Op::$op, name: $name,
+                mask: $mask, bits: $bits, fields: $layout, ext: Ext::$ext }),*];
+        }
+    }
+
+    forms! {
+        Lui "lui" 0x7f 0x37 "rd uimm" I;
+        Auipc "auipc" 0x7f 0x17 "rd uimm" I;
+        Jal "jal" 0x7f 0x6f "rd jimm" I;
+        Jalr "jalr" 0x707f 0x67 "rd rs1 imm" I;
+        Beq "beq" 0x707f 0x63 "rs1 rs2 bimm" I;
+        Bne "bne" 0x707f 0x1063 "rs1 rs2 bimm" I;
+        Blt "blt" 0x707f 0x4063 "rs1 rs2 bimm" I;
+        Bge "bge" 0x707f 0x5063 "rs1 rs2 bimm" I;
+        Bltu "bltu" 0x707f 0x6063 "rs1 rs2 bimm" I;
+        Bgeu "bgeu" 0x707f 0x7063 "rs1 rs2 bimm" I;
+        Lb "lb" 0x707f 0x03 "rd rs1 imm" I;
+        Lh "lh" 0x707f 0x1003 "rd rs1 imm" I;
+        Lw "lw" 0x707f 0x2003 "rd rs1 imm" I;
+        Lbu "lbu" 0x707f 0x4003 "rd rs1 imm" I;
+        Lhu "lhu" 0x707f 0x5003 "rd rs1 imm" I;
+        Sb "sb" 0x707f 0x23 "rs1 rs2 simm" I;
+        Sh "sh" 0x707f 0x1023 "rs1 rs2 simm" I;
+        Sw "sw" 0x707f 0x2023 "rs1 rs2 simm" I;
+        Addi "addi" 0x707f 0x13 "rd rs1 imm" I;
+        Slti "slti" 0x707f 0x2013 "rd rs1 imm" I;
+        Sltiu "sltiu" 0x707f 0x3013 "rd rs1 imm" I;
+        Xori "xori" 0x707f 0x4013 "rd rs1 imm" I;
+        Ori "ori" 0x707f 0x6013 "rd rs1 imm" I;
+        Andi "andi" 0x707f 0x7013 "rd rs1 imm" I;
+        Slli "slli" 0xfe00707f 0x1013 "rd rs1 shamt" I;
+        Srli "srli" 0xfe00707f 0x5013 "rd rs1 shamt" I;
+        Srai "srai" 0xfe00707f 0x40005013 "rd rs1 shamt" I;
+        Add "add" 0xfe00707f 0x33 "rd rs1 rs2" I;
+        Sub "sub" 0xfe00707f 0x40000033 "rd rs1 rs2" I;
+        Sll "sll" 0xfe00707f 0x1033 "rd rs1 rs2" I;
+        Slt "slt" 0xfe00707f 0x2033 "rd rs1 rs2" I;
+        Sltu "sltu" 0xfe00707f 0x3033 "rd rs1 rs2" I;
+        Xor "xor" 0xfe00707f 0x4033 "rd rs1 rs2" I;
+        Srl "srl" 0xfe00707f 0x5033 "rd rs1 rs2" I;
+        Sra "sra" 0xfe00707f 0x40005033 "rd rs1 rs2" I;
+        Or "or" 0xfe00707f 0x6033 "rd rs1 rs2" I;
+        And "and" 0xfe00707f 0x7033 "rd rs1 rs2" I;
+        Fence "fence" 0xf00fffff 0x0f "pred succ" I;
+        FenceTso "fence_tso" 0xffffffff 0x8330000f "" I;
+        Ecall "ecall" 0xffffffff 0x00000073 "" I;
+        Ebreak "ebreak" 0xffffffff 0x00100073 "" I;
+        Mul "mul" 0xfe00707f 0x02000033 "rd rs1 rs2" M;
+        Mulh "mulh" 0xfe00707f 0x02001033 "rd rs1 rs2" M;
+        Mulhsu "mulhsu" 0xfe00707f 0x02002033 "rd rs1 rs2" M;
+        Mulhu "mulhu" 0xfe00707f 0x02003033 "rd rs1 rs2" M;
+        Div "div" 0xfe00707f 0x02004033 "rd rs1 rs2" M;
+        Divu "divu" 0xfe00707f 0x02005033 "rd rs1 rs2" M;
+        Rem "rem" 0xfe00707f 0x02006033 "rd rs1 rs2" M;
+        Remu "remu" 0xfe00707f 0x02007033 "rd rs1 rs2" M;
+        Csrrw "csrrw" 0x707f 0x1073 "rd rs1 csr" Zicsr;
+        Csrrs "csrrs" 0x707f 0x2073 "rd rs1 csr" Zicsr;
+        Csrrc "csrrc" 0x707f 0x3073 "rd rs1 csr" Zicsr;
+        Csrrwi "csrrwi" 0x707f 0x5073 "rd zimm csr" Zicsr;
+        Csrrsi "csrrsi" 0x707f 0x6073 "rd zimm csr" Zicsr;
+        Csrrci "csrrci" 0x707f 0x7073 "rd zimm csr" Zicsr;
+        Mret "mret" 0xffffffff 0x30200073 "" Zicsr;
+    }
+
+    /// The rows of the old table that `config` selects.
+    pub fn rows(config: &Config) -> Vec<Row> {
+        TABLE
+            .iter()
+            .filter(|e| match e.ext {
+                Ext::M => config.has_m(),
+                Ext::Zicsr => config.machine_mode(),
+                Ext::I => true,
+            })
+            .map(|e| Row {
+                op: e.op,
+                name: e.name.into(),
+                mask: e.mask,
+                bits: e.bits,
+                fields: e.fields.into(),
+                ext: e.ext,
+            })
+            .collect()
+    }
+
+    /// The old field map of `config`.
+    pub fn fields(config: &Config) -> BTreeMap<String, String> {
+        [
+            ("rd", "11:7"),
+            ("rs1", "19:15"),
+            ("rs2", "24:20"),
+            ("imm", "31:20"),
+            ("uimm", "31:12"),
+            ("shamt", "24:20"),
+            ("simm", "31:25,11:7"),
+            ("bimm", "31,7,30:25,11:8"),
+            ("jimm", "31,19:12,20,30:21"),
+            ("pred", "27:24"),
+            ("succ", "23:20"),
+            ("word", "31:0"),
+        ]
+        .into_iter()
+        .chain(
+            config
+                .machine_mode()
+                .then_some([("csr", "31:20"), ("zimm", "19:15")])
+                .into_iter()
+                .flatten(),
+        )
+        .map(|(a, b)| (a.into(), b.into()))
+        .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +617,142 @@ mod tests {
     /// testbench profile, builds the same definition as before Zicsr rows
     /// existed. The machine profile adds the Zicsr/MRET rows as search
     /// forms that a policy can select or drop by name or by `csr` field.
+
+    /// Every configuration: I or I+M, testbench or machine (default CSRs and
+    /// extra CSRs, one of them read-only).
+    fn configs() -> Vec<Config> {
+        let custom: crate::core_profile::CoreConfig = serde_json::from_value(serde_json::json!({
+            "profile": "machine",
+            "csrs": [
+                {"name": "scratch2", "address": 0x7c0},
+                {"name": "id", "address": 0xfc0, "reset": 7}
+            ]
+        }))
+        .expect("CSR configuration parses");
+        let mut out = vec![];
+        for extensions in [vec!["I".into()], vec!["I".into(), "M".into()]] {
+            let base = Config {
+                extensions,
+                ..Config::default()
+            };
+            out.push(machine(&base));
+            out.push(Config {
+                core: Some(custom.clone()),
+                ..base.clone()
+            });
+            out.push(base);
+        }
+        out
+    }
+
+    /// Policies of the documented runs, the search anchor and policies
+    /// over every field family.
+    fn policies() -> Vec<Policy> {
+        [
+            serde_json::json!({"exclude": [{"form": "mul*"}, {"form": "div*"}, {"form": "rem*"}]}),
+            serde_json::json!({"exclude": [{"form": "mul"}, {"form": "mulh"}, {"form": "mulhsu"},
+                {"form": "mulhu"}, {"form": "div"}, {"form": "divu"}, {"form": "rem"}, {"form": "remu"}]}),
+            serde_json::json!({"exclude": [{"field": "rd", "eq": 31}, {"field": "imm", "range": [100, 4095]}]}),
+            serde_json::json!({"exclude": [{"field": "bimm", "mask": 1, "eq": 1},
+                {"field": "jimm", "mask": 3, "eq": 2}, {"field": "simm", "eq": 5}]}),
+            serde_json::json!({"exclude": [{"field": "rs1", "same": "rs2"}, {"field": "uimm", "eq": 0},
+                {"field": "shamt", "mask": 16, "eq": 16}, {"field": "pred", "eq": 0}, {"field": "succ", "eq": 15}]}),
+            serde_json::json!({"exclude": [{"form": "sub"}, {"not": {"form": "s*"}}], "basis_only": false}),
+            serde_json::json!({"exclude": [{"form": "lui"}], "basis_only": true}),
+        ]
+        .into_iter()
+        .map(|v| serde_json::from_value(v).expect("policy parses"))
+        .collect()
+    }
+
+    /// The generated definition is exactly the old table's: same JSON (so
+    /// saved `isa-definition.json` files still verify), same legal words for
+    /// the base ISA, each form, the basis and every policy.
+    #[test]
+    fn generated_definition_matches_the_old_table() -> Result<()> {
+        let machine_only = [
+            serde_json::json!({"exclude": [{"form": "csr*"}, {"form": "mret"}]}),
+            serde_json::json!({"exclude": [{"field": "csr", "eq": 0x340}, {"field": "zimm", "eq": 3}]}),
+        ];
+        for config in configs() {
+            let mut new = build(&config)?;
+            let mut old = assemble(&config, &oracle::rows(&config), oracle::fields(&config))?;
+            assert_eq!(
+                serde_json::to_value(&new.def)?,
+                serde_json::to_value(&old.def)?,
+                "{config:?}"
+            );
+            // Equal definitions build equal BDDs; check the sets anyway.
+            assert_eq!(new.b.count(new.base), old.b.count(old.base));
+            assert_eq!(new.b.count(new.basis), old.b.count(old.basis));
+            for ((name, a), (_, b)) in new.forms.clone().iter().zip(old.forms.clone()) {
+                assert_eq!(new.b.count(*a), old.b.count(b), "{name}");
+            }
+            let mut all = policies();
+            if config.machine_mode() {
+                all.extend(
+                    machine_only
+                        .iter()
+                        .map(|v| serde_json::from_value(v.clone()).unwrap()),
+                );
+            }
+            all.push(new.def.search.anchor.clone());
+            for policy in all {
+                // Policies round-trip through JSON unchanged.
+                let text = serde_json::to_string(&policy)?;
+                let again: Policy = serde_json::from_str(&text)?;
+                assert_eq!(serde_json::to_string(&again)?, text);
+                let (a, b) = match (new.restrict(&again), old.restrict(&policy)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    // Forms of an unselected extension are unknown to both.
+                    (Err(a), Err(b)) => {
+                        assert_eq!(a.to_string(), b.to_string());
+                        continue;
+                    }
+                    (a, b) => panic!("{text}: {:?} vs {:?}", a.err(), b.err()),
+                };
+                assert_eq!(new.b.count(a), old.b.count(b), "{text} {config:?}");
+                // The same words: neither set differs on any form's words.
+                for (mask, bits) in old.def.forms.iter().map(|f| {
+                    (
+                        u32::from_str_radix(&f.1, 16).unwrap(),
+                        u32::from_str_radix(&f.2, 16).unwrap(),
+                    )
+                }) {
+                    let (ca, cb) = (new.b.cube(mask, bits), old.b.cube(mask, bits));
+                    let (ia, ib) = (new.b.and(a, ca), old.b.and(b, cb));
+                    assert_eq!(new.b.count(ia), old.b.count(ib), "{text}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decoding uses the generated table and agrees with the old one on
+    /// every row, and every `Op` names a specification instruction.
+    #[test]
+    fn decode_table_matches_the_old_table() {
+        let new: Vec<_> = TABLE
+            .iter()
+            .map(|e| {
+                (
+                    e.op,
+                    e.name.as_str(),
+                    e.mask,
+                    e.bits,
+                    e.fields.as_str(),
+                    e.ext,
+                )
+            })
+            .collect();
+        let old: Vec<_> = oracle::TABLE
+            .iter()
+            .map(|e| (e.op, e.name, e.mask, e.bits, e.fields, e.ext))
+            .collect();
+        assert_eq!(new, old);
+        assert_eq!(OPS.len(), TABLE.len());
+    }
+
     #[test]
     fn zicsr_forms_only_with_the_machine_profile() -> Result<()> {
         let zicsr = [

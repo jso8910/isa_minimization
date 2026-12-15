@@ -1,7 +1,8 @@
 //! RV32IM instruction effects and encodings in the shared ISA specification.
 //!
-//! One `Instruction` per mnemonic in the forms table of `isa.rs`, each with a
-//! single form named `base`. Conventions:
+//! One `Instruction` per mnemonic, each with a single form named `base`
+//! (CSR instructions have one form per CSR). `isa.rs` generates its decode
+//! table and policy forms from these instructions. Conventions:
 //!
 //! - Registers `x0`..`x31` have 5-bit identifiers. `x0` is hardwired to zero:
 //!   reads of a register field select the constant zero when the field is 0,
@@ -394,6 +395,13 @@ fn bit_to_word(value: Expr) -> Expr {
 
 /// Every RV32IM instruction except [`UNSUPPORTED_BY_SPEC`].
 pub fn instructions() -> Vec<Instruction> {
+    let mut all = rv32i();
+    all.extend(rv32m());
+    all
+}
+
+/// RV32I except [`UNSUPPORTED_BY_SPEC`], in policy-form order.
+pub fn rv32i() -> Vec<Instruction> {
     let (a, b, i, sh) = (
         || derived("a"),
         || derived("b"),
@@ -465,6 +473,13 @@ pub fn instructions() -> Vec<Instruction> {
         r_type("and", FUNCT7_BASE, "111", and_expr(a(), b())),
         fence(),
         fence_tso(),
+    ]
+}
+
+/// The M extension, in policy-form order.
+pub fn rv32m() -> Vec<Instruction> {
+    let (a, b) = (|| derived("a"), || derived("b"));
+    vec![
         r_type("mul", FUNCT7_MULDIV, "000", mul(a(), b())),
         r_type("mulh", FUNCT7_MULDIV, "001", mul_high(true, true)),
         r_type("mulhsu", FUNCT7_MULDIV, "010", mul_high(true, false)),
@@ -539,6 +554,19 @@ fn trap_entry(core: &Core, cause: u32, tval: Expr) -> Vec<Effect> {
         csr("mtval").write_raw(one(), tval),
         status.write_raw(one(), stacked),
         write_pc_if(one(), and_expr(csr("mtvec").read(), c32(!3))),
+    ]
+}
+
+const ECALL_BITS: &str = "00000000000000000000000001110011";
+const EBREAK_BITS: &str = "00000000000100000000000001110011";
+
+/// ECALL and EBREAK as encodings without effects, for decoding and policy
+/// forms in the testbench profile only. Their behavior there is a board
+/// convention, so they stay out of [`isa`] (see [`UNSUPPORTED_BY_SPEC`]).
+pub fn encoding_only() -> Vec<Instruction> {
+    vec![
+        exact("ecall", ECALL_BITS, vec![]),
+        exact("ebreak", EBREAK_BITS, vec![]),
     ]
 }
 
@@ -645,7 +673,8 @@ fn csr_instruction(
 
 /// The core's CSRs, Zicsr, ECALL, EBREAK, MRET and illegal-instruction
 /// trap. Empty for the testbench profile, whose conventions are not ISA
-/// effects.
+/// effects. The instruction order is the policy-form order of `isa.rs`:
+/// ECALL and EBREAK join the base forms, the rest follow RV32M.
 pub fn core_definition(core: &Core) -> CoreDefinition {
     if !core.machine_mode() {
         return CoreDefinition {
@@ -660,23 +689,19 @@ pub fn core_definition(core: &Core) -> CoreDefinition {
             .map(|i| core.control_register(i))
             .collect(),
         instructions: vec![
-            exact(
-                "ecall",
-                "00000000000000000000000001110011",
-                trap_entry(core, CAUSE_ECALL_M, c32(0)),
-            ),
+            exact("ecall", ECALL_BITS, trap_entry(core, CAUSE_ECALL_M, c32(0))),
             exact(
                 "ebreak",
-                "00000000000100000000000001110011",
+                EBREAK_BITS,
                 trap_entry(core, CAUSE_BREAKPOINT, c32(0)),
             ),
-            mret(core),
             csr_instruction(core, "csrrw", "001", false, Write),
             csr_instruction(core, "csrrs", "010", false, Set),
             csr_instruction(core, "csrrc", "011", false, Clear),
             csr_instruction(core, "csrrwi", "101", true, Write),
             csr_instruction(core, "csrrsi", "110", true, Set),
             csr_instruction(core, "csrrci", "111", true, Clear),
+            mret(core),
         ],
         traps: vec![Trap::new(
             "illegal_instruction",
