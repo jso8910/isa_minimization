@@ -9,8 +9,8 @@ in-order bus adapter. See [the RISC-V guide](riscv-ibex.md).
 
 | Location | Responsibilities |
 |---|---|
-| `crates/tailor-core` | Policy BDDs, NSGA-II, STOKE search, semantic expressions, Yosys graph, sequential proof, mapping and structural audit |
-| `targets/arm7tdmi` | ARM execution and liveness, ELF/newlib runtime, fallback recipes and STOKE adapter, ARM boards and legacy cell-level flow |
+| `crates/tailor-core` | Policy BDDs, NSGA-II, STOKE search, control flow and liveness, semantic expressions, Yosys graph, sequential proof, mapping and structural audit |
+| `targets/arm7tdmi` | ARM execution and liveness effects, ELF/newlib runtime, fallback recipes and STOKE adapter, ARM boards and legacy cell-level flow |
 | `targets/riscv` | Encodings and extension profile, RV32 execution, ELF/newlib runtime, STOKE adapter and M lowering, Ibex elaboration and replay board |
 | `src/bin/tailor/main.rs` | Registration and default target selection |
 
@@ -45,6 +45,30 @@ effects. See [fallback bases](fallback-basis.md).
 one fixed basis. No target uses it yet. Read its
 [soundness conditions](fallback-basis.md#checking-for-alternatives) before
 writing rules.
+
+### Control flow and liveness
+
+`tailor_core::liveness::Analysis` takes one lifted `Instruction` per address
+and returns static blocks, graph edges, and live-in and live-out masks. A
+target supplies 64-bit state masks and follows these conventions:
+
+- Omit hardwired registers such as RISC-V x0 from all masks. Give flags their
+  own bits.
+- Put only complete, unconditional overwrites in `writes`. Put predicated
+  writes and partial flag updates in `possible_writes`.
+- List direct branches and calls with their targets. A call defines its link
+  register and is expected to return to the next address. No calling
+  convention is assumed.
+- Mark returns and indirect jumps `Unknown`. These, unknown callees, and
+  edges that leave the supplied code make all state live.
+- Make a trap read every register its handler may observe. Use `Unknown` if
+  the trap may not resume at the next instruction. Faults on ordinary
+  instructions are outside the model.
+
+Blocks reflect static edges only. Indirect jumps can still enter at any
+address the program takes, so a rewrite that spans several instructions must
+handle those entries. Test a new lifting with `cargo test -p tailor-core
+liveness` as a template. Its RV32-like example covers JAL, JALR and ECALL.
 
 ## New core, same ISA
 
