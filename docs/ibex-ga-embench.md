@@ -82,7 +82,7 @@ artifact's SKY130 Liberty. The unrestricted SKY130 baseline is
 | picojpeg | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 114,425 (−0.5%) |
 | ud | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 126,873 (−0.1%) |
 | wikisort | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 111,800 (−14.0%) |
-| primecount | failed | | | 112,520 (−3.5%) |
+| primecount | failed | | | 111,940 (−3.5%) |
 | geomean, 12 | −10.8% | −11.7% | | (−3.1%) |
 
 The æSIP column is computed from its Table III as PDAG area × (1 + Δ).
@@ -149,3 +149,38 @@ gave the same edn, wikisort and md5sum areas, and 31,638.306 for ud. ud
 keeps `mul`, `div` and `rem`, so the multiplier and divider stay. Its
 three proved precision edits give the small gain. picojpeg was not rerun.
 
+
+### Final suite
+
+This pass reran all 13 programs on `ai-rewrite`, including the
+sequential proof reduction ([pipeline support](pipeline-support.md)) and
+the RISC-V loader and library fixes. It used the same command, 4
+concurrent programs and `RAYON_NUM_THREADS=4`. wikisort links newlib libm
+and a soft-float rv32im/ilp32 libgcc through the `libm` and `libgcc`
+config fields. primecount comes from the æSIP artifact's Embench copy.
+Its board-support includes were removed and `CPU_MHZ` was renamed to
+`GLOBAL_SCALE_FACTOR`. All 13 runs passed `optimize` and `verify`:
+software, hardware equivalence and gate replay. Some ABC proof jobs
+still timed out, 0 to 2 per program. These failures are recorded in each
+run's log and were not used. The table above is superseded.
+
+| Workload | Nangate area | SKY130 µm² | Cycles ratio | æSIP 1.2×, SKY130 µm² (Δ vs PDAG) |
+|---|---:|---:|---:|---:|
+| nsichneu | 25,161 (−20.8%) | 121,308 (−22.6%) | 1.000 | 89,834 (−3.3%) |
+| huffbench | 25,277 (−20.5%) | 122,061 (−22.1%) | 1.009 | 90,410 (−0.1%) |
+| slre | 25,277 (−20.5%) | 122,061 (−22.1%) | 1.000 | 90,772 (−2.5%) |
+| md5sum | 25,300 (−20.4%) | 121,986 (−22.1%) | 1.009 | 93,032 (−0.5%) |
+| statemate | 25,343 (−20.3%) | 122,454 (−21.8%) | 1.000 | 90,695 (−3.0%) |
+| primecount | 28,889 (−9.1%) | 141,847 (−9.5%) | 1.000 | 111,940 (−3.5%) |
+| matmult-int | 28,999 (−8.8%) | 142,492 (−9.1%) | 1.117 | 111,630 (−8.5%) |
+| wikisort | 28,999 (−8.8%) | 142,492 (−9.1%) | 1.023 | 111,800 (−14.0%) |
+| picojpeg | 29,064 (−8.5%) | 143,062 (−8.7%) | 1.000 | 114,425 (−0.5%) |
+| edn | 29,087 (−8.5%) | 143,012 (−8.7%) | 1.012 | 112,632 (−1.2%) |
+| aha-mont64 | 29,156 (−8.3%) | 142,362 (−9.1%) | 1.004 | 112,000 (0.0%) |
+| tarfind | 30,356 (−4.5%) | 149,301 (−4.7%) | 1.000 | 112,520 (−3.0%) |
+| ud | 31,628 (−0.5%) | 155,880 (−0.5%) | 1.031 | 126,873 (−0.1%) |
+| geomean, 13 | −12.5% | −13.4% | | (−3.2%) |
+
+The caveats above still apply. Our absolute SKY130 areas average 1.30
+times æSIP's, which reflects the different baselines and flows. ud keeps
+`mul`, `div` and `rem` under the 1.2× cap. tarfind keeps most of the ISA.
