@@ -35,6 +35,25 @@ The ARM vocabulary covers unconditional flag-independent register arithmetic, lo
 
 Every fourth generation, consider product and area leaders and designs near the cap. Estimate savings from up to six recent neighbors with the same step budget and opcode group. Compare word bits, liveness and a 64-probe legality signature. Rank by executed count times expected savings divided by search time, boosted by the square root of sharing count. Include misses, a prior and one exploratory attempt in ten. Similarity only orders searches. Every improvement reprices the archive, including discarded candidates. NSGA-II ranks estimated area, fetches and static words. Measure up to five finalists plus the reference. A policy that cannot express the program natively or through whole-image virtualization gets the maximal (infeasible) cost and never becomes a finalist. A finalist that fails the completeness check, translation, hardware or proof is skipped, and `rejected.json` records its policy, stage and reason. Failed final gate simulations stay in `gate-failure.json` in the trial directory. Setup failures (I/O errors, a missing or timed-out tool, an exhausted budget) abort the run instead, so a broken environment cannot pass as a run that kept the original design. When the original is selected after rejections, `report.md` says so, and says when every finalist was rejected. The fetch estimate charges an enumerated instruction pair only when the predicated entry branch is legal. Otherwise translation uses the guarded lowering, and the estimate charges that lowering instead. The default limits are 32 walks, 4096 proposals each, 500 ms per scheduled job and a one-hour overall budget. Time limits are cooperative.
 
+### Open-ended genome
+
+`search::run` searches subsets of the definition's preset rules and keeps a fixed basis. `search::explore` searches a larger genome built from any `isa::Definition` in [`genome.rs`](../crates/tailor-core/src/genome.rs):
+
+- one toggle per form;
+- one shared pattern per field: a value bitmap for fields of at most five bits, otherwise fixed and free bits;
+- optional (form, field) overrides that replace the shared pattern inside one form;
+- every preset rule as an on/off gene, so every preset policy is reachable.
+
+The legal set is the OR over active forms of the form AND its field patterns, minus enabled presets. Field genes include register operands by default. `Options::fixed_fields` takes fields out of the search, for example registers. Global and implicit fields such as ARM `cond` belong to every form.
+
+Seeds are the full ISA, the program minimum (observed forms and values, shared and per form), the anchor, each preset alone, greedily stacked presets, optional form-preset combinations and random genomes. If a program-minimum seed is not viable, the search tightens the full ISA toward it one gene at a time, using at most a quarter of the remaining time and nodes.
+
+A caller-supplied viability closure replaces the fixed basis. Verdicts are cached per legal set. Repair widens patterns and reactivates forms so that every required word stays legal. Presets that would remove a required word are dropped. A nonviable child is blended toward its viable parent up to eight times, then discarded.
+
+Candidates use only ordered containers and seeded xorshift, so equal seeds give equal results unless the deadline stops the search or truncates seeding. The node limit and deadline are checked before each candidate. Infeasible estimates (`u64::MAX` cycles) never enter the front. Policies are exported only for the front and the form probe, because on random ARM genomes export built about twice as many nodes as lowering. Export rebuilds the set from the emitted exclusions and fails unless `isa.restrict(policy)` equals the legal set.
+
+Test with `cargo test -p tailor-core genome`. The tests cover the preset superset, exact JSON round trips, repair, program-minimum coverage, a restriction presets cannot express, determinism, viability and infeasibility filtering, and the node limit. `cargo test -p tailor-core --release -- --ignored --nocapture measure_` prints throughput on `isa/arm.json`.
+
 ## Hardware and checks
 
 TAILOR fields compile as OR over forms, AND over fields and OR over allowed patterns. Both formats intersect the ARM base and must contain the complete fallback basis. One function performs that check, and `verification.json` and `restricted-isa.md` report its result for the published policy. One BDD governs translation, monitoring and hardware.

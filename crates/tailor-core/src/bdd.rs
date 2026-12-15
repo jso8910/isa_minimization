@@ -1,5 +1,5 @@
 //! Reduced ordered decision diagrams. Bit 31 comes first. 0 and 1 are terminals.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 pub type Id = u32;
 #[derive(Clone, Copy, Eq, Hash, PartialEq, Debug)]
 pub struct Node(pub u8, pub Id, pub Id);
@@ -136,17 +136,109 @@ impl Bdd {
         }
         r
     }
-    // SAT of a conjunction without materializing another BDD.
+    /// True if every word in `a` is also in `b`.
+    pub fn subset(&mut self, a: Id, b: Id) -> bool {
+        self.and(a, b) == a
+    }
+    /// SAT of a conjunction without materializing another BDD. Disjoint
+    /// pairs are remembered, so shared subgraphs cost one visit per pair
+    /// instead of one per path. A satisfiable pair ends the whole query.
     pub fn intersects(&self, a: Id, b: Id) -> bool {
+        fn visit(bdd: &Bdd, a: Id, b: Id, disjoint: &mut HashSet<(Id, Id)>) -> bool {
+            if a == 0 || b == 0 {
+                return false;
+            }
+            if a == 1 || b == 1 || a == b {
+                return true;
+            }
+            let pair = (a.min(b), a.max(b));
+            if disjoint.contains(&pair) {
+                return false;
+            }
+            let Node(i, x, y) = bdd.nodes[a as usize];
+            let Node(j, z, w) = bdd.nodes[b as usize];
+            let found = visit(
+                bdd,
+                if i < j { a } else { x },
+                if j < i { b } else { z },
+                disjoint,
+            ) || visit(
+                bdd,
+                if i < j { a } else { y },
+                if j < i { b } else { w },
+                disjoint,
+            );
+            if !found {
+                disjoint.insert(pair);
+            }
+            found
+        }
+        visit(self, a, b, &mut HashSet::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive(bdd: &Bdd, a: Id, b: Id) -> bool {
         if a == 0 || b == 0 {
             return false;
         }
         if a == 1 || b == 1 || a == b {
             return true;
         }
-        let Node(i, x, y) = self.nodes[a as usize];
-        let Node(j, z, w) = self.nodes[b as usize];
-        self.intersects(if i < j { a } else { x }, if j < i { b } else { z })
-            || self.intersects(if i < j { a } else { y }, if j < i { b } else { w })
+        let Node(i, x, y) = bdd.nodes[a as usize];
+        let Node(j, z, w) = bdd.nodes[b as usize];
+        naive(bdd, if i < j { a } else { x }, if j < i { b } else { z })
+            || naive(bdd, if i < j { a } else { y }, if j < i { b } else { w })
+    }
+
+    #[test]
+    fn memoized_intersection_matches_naive_and_materialized() {
+        let mut bdd = Bdd::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        };
+        // Sparse cube unions over ten bits yield both overlapping and disjoint pairs.
+        let mut roots = vec![0, 1];
+        for _ in 0..40 {
+            let mut root = 0;
+            for _ in 0..=random() % 4 {
+                let mask = (random() | random()) & 0x3ff;
+                let value = random() & mask;
+                let cube = bdd.cube(mask, value);
+                root = bdd.or(root, cube);
+            }
+            roots.push(root);
+        }
+        let (mut hits, mut misses) = (0, 0);
+        for &a in &roots {
+            for &b in &roots {
+                let expected = naive(&bdd, a, b);
+                assert_eq!(bdd.intersects(a, b), expected);
+                assert_eq!(bdd.and(a, b) != 0, expected);
+                if expected { hits += 1 } else { misses += 1 }
+            }
+        }
+        assert!(hits > 100 && misses > 100);
+    }
+
+    #[test]
+    fn intersection_of_dense_disjoint_sets_is_not_path_bound() {
+        // Odd and even parity share every prefix, giving 2^32 paths but 32 levels.
+        let mut bdd = Bdd::new();
+        let mut odd = 0;
+        for bit in 0..32 {
+            let x = bdd.bit(bit);
+            odd = bdd.xor(odd, x);
+        }
+        let even = bdd.not(odd);
+        assert!(!bdd.intersects(odd, even));
+        assert!(bdd.subset(odd, 1) && !bdd.subset(odd, even));
     }
 }
