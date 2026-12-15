@@ -111,6 +111,7 @@ pub struct Database {
     steps: usize,
     seed: u64,
     mode: Schedule,
+    adapter: tailor_core::stoke_isa::Adapter,
 }
 struct Request {
     w: u32,
@@ -162,6 +163,7 @@ impl Database {
             limit: cfg.searches,
             seed: cfg.seed,
             mode: cfg.schedule,
+            adapter: cfg.stoke_adapter,
         })
     }
     pub fn save(&self, cfg: &crate::Cli) -> Result<()> {
@@ -303,8 +305,15 @@ impl Database {
             self.tried.insert((j.w, j.live, j.signature));
             let start = Instant::now();
             let until = end.min(start + Duration::from_millis(500));
-            let output =
-                stoke_arm::solve(&[j.w], j.live, &|w| b.test(j.l, w), self.steps, seed, until);
+            let legal = |w| b.test(j.l, w);
+            let output = match self.adapter {
+                tailor_core::stoke_isa::Adapter::Native => {
+                    stoke_arm::solve(&[j.w], j.live, &legal, self.steps, seed, until)
+                }
+                tailor_core::stoke_isa::Adapter::Generic => {
+                    stoke_arm::solve_generic(&[j.w], j.live, &legal, self.steps, seed, until)
+                }
+            };
             let mut after = j.before;
             if let Some(body) = output.best {
                 let recipe = Recipe {

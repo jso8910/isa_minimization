@@ -2,7 +2,8 @@ pub mod arm32;
 mod database;
 use arm32::{arm, lower, program, stoke_arm};
 pub use tailor_core::{
-    bdd, bit, decoded_program, instruction_semantics, isa_specification, semantic_matching, stoke,
+    bdd, bit, decoded_program, evaluator, instruction_semantics, isa_specification,
+    semantic_matching, stoke, stoke_isa,
 };
 use tailor_core::{isa, search, target::ExecutionBackend};
 // isaopt driver. Candidate estimates never substitute for a verified result.
@@ -42,6 +43,10 @@ struct Cli {
     /// MCMC proposals per search.
     #[arg(long, global = true, default_value_t = 4096)]
     steps: usize,
+    /// STOKE problem adapter. `generic` derives it from the shared ISA spec;
+    /// see docs/stoke-isa.md for the measured comparison.
+    #[arg(long, global = true, value_enum, default_value = "native")]
+    stoke_adapter: tailor_core::stoke_isa::Adapter,
     #[arg(long, global = true, value_enum, default_value = "payoff")]
     schedule: Schedule,
     /// Minimize mapped area under this execution ratio instead of area x fetches.

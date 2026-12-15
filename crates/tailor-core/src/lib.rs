@@ -19,6 +19,7 @@ pub mod search;
 pub mod semantic_matching;
 pub mod stdcell_library;
 pub mod stoke;
+pub mod stoke_isa;
 pub mod target;
 
 use anyhow::{Result, ensure};

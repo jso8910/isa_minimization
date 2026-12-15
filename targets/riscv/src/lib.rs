@@ -117,6 +117,7 @@ impl TargetFactory for Factory {
                     limit: args.limit,
                     resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
+                    stoke_adapter: args.stoke_adapter,
                     config: &config,
                 };
                 job.setup(&isa, &out, &policy)?;
@@ -143,6 +144,7 @@ impl TargetFactory for Factory {
                     limit: args.limit,
                     resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
+                    stoke_adapter: args.stoke_adapter,
                     config: &config,
                 };
                 job.specialize(
@@ -167,6 +169,7 @@ impl TargetFactory for Factory {
                     limit: args.limit,
                     resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
+                    stoke_adapter: args.stoke_adapter,
                     config: &config,
                 };
                 job.optimize(
@@ -200,6 +203,7 @@ impl TargetFactory for Factory {
                     limit: args.limit,
                     resource_proof_seconds: args.resource_proof_seconds,
                     software_only: args.no_rtl,
+                    stoke_adapter: args.stoke_adapter,
                     config: &config,
                 };
                 job.verify(&mut isa, hardware.as_ref(), &out)?;
@@ -226,6 +230,10 @@ struct Cli {
     /// Skip gate simulation. Hardware specialization and proof still run.
     #[arg(long, global = true)]
     no_rtl: bool,
+    /// STOKE problem adapter. `generic` derives it from the shared ISA spec;
+    /// see docs/stoke-isa.md for the measured comparison.
+    #[arg(long, global = true, value_enum, default_value = "native")]
+    stoke_adapter: tailor_core::stoke_isa::Adapter,
     #[command(subcommand)]
     command: Action,
 }
@@ -324,6 +332,7 @@ struct Job<'a> {
     end: Instant,
     software_only: bool,
     resource_proof_seconds: Option<u64>,
+    stoke_adapter: tailor_core::stoke_isa::Adapter,
 }
 
 impl Job<'_> {
@@ -379,7 +388,15 @@ impl Job<'_> {
         replay: Option<&rewrite::Replacements>,
     ) -> Result<machine::Run> {
         let result = out.join("application_rewritten.elf");
-        let witnesses = rewrite::emit(original, &isa.b, legal, &result, replay, self.end)?;
+        let witnesses = rewrite::emit(
+            original,
+            &isa.b,
+            legal,
+            &result,
+            replay,
+            self.stoke_adapter,
+            self.end,
+        )?;
         write(&out.join("rewrite-witnesses.json"), &witnesses)?;
         let rewritten = Program::load(&result)?;
         let after = RiscvExecution::new(self.config)?.execute(&rewritten, self.limit, self.end)?;

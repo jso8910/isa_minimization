@@ -16,6 +16,8 @@ The ARM effect definitions, candidate import, and sequential Z3 verifier come fr
 
 The [STOKE implementation](../crates/tailor-core/src/stoke.rs) changes an opcode, changes an operand, swaps slots or replaces a slot. Two slots can be inactive. Legal mutation buckets give symmetric proposals. The walk accepts improvements and probabilistically accepts regressions. First minimize live-output bit errors over edge cases and seeded probes, with credit for a value in the wrong register. Validate exact test matches symbolically, add counterexamples, then optimize fetch cost while keeping the best proved body. Unknown is a miss.
 
+[`stoke_isa`](stoke-isa.md) derives a `Problem` from the shared ISA spec: the vocabulary comes from the forms and the policy, the tests run on the strict evaluator, the access sets come from effect analysis, and the proofs use the Z3 check. Use it with `--stoke-adapter generic`. Each target keeps its native adapter as the default, because the measured comparison shows regressions on some problems.
+
 `stoke::search_with` also accepts a starting body, as STOKE's optimization phase does. The default workflow does not use it yet.
 
 - The starting body is proved before anything else. If that succeeds, the walk minimizes cost at once. If it is refuted or unknown, the walk still starts there but never returns it. `Outcome::initial` records the verdict.

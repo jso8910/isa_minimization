@@ -555,6 +555,7 @@ pub fn emit(
     legal: Id,
     out: &Path,
     replay: Option<&Replacements>,
+    adapter: tailor_core::stoke_isa::Adapter,
     end: Instant,
 ) -> Result<Replacements> {
     let mut patches = vec![];
@@ -576,7 +577,9 @@ pub fn emit(
         } else if let Some(replay) = replay {
             if let Some(&value) = replay.get(&word) {
                 ensure!(
-                    bdd.test(legal, value) && crate::stoke_rv::equivalent(word, value, end),
+                    bdd.test(legal, value)
+                        && (crate::stoke_rv::equivalent(word, value, end)
+                            || crate::stoke_rv::equivalent_generic(word, value, end)),
                     "invalid recorded RV replacement {word:08x} -> {value:08x}"
                 );
                 Some(value)
@@ -584,7 +587,14 @@ pub fn emit(
                 None
             }
         } else if unsuccessful.len() < 32 && unsuccessful.insert(word) {
-            crate::stoke_rv::solve(word, &|w| bdd.test(legal, w), end)
+            match adapter {
+                tailor_core::stoke_isa::Adapter::Native => {
+                    crate::stoke_rv::solve(word, &|w| bdd.test(legal, w), end)
+                }
+                tailor_core::stoke_isa::Adapter::Generic => {
+                    crate::stoke_rv::solve_generic(word, &|w| bdd.test(legal, w), end)
+                }
+            }
         } else {
             None
         };
