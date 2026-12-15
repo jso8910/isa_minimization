@@ -82,7 +82,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Profile, search, synthesize and verify.
-    Optimize { input: PathBuf },
+    Optimize {
+        input: PathBuf,
+        /// Use the old fixed-preset search that keeps the whole lowering
+        /// basis legal, for comparison with the default search.
+        #[arg(long)]
+        legacy_search: bool,
+    },
     /// Apply a certified policy directly to the core.
     Specialize {
         policy: PathBuf,
@@ -135,6 +141,33 @@ fn admit(isa: &mut Isa, c: &search::Candidate, basis: Id) -> Result<Id> {
         "policy does not reproduce the searched encodings"
     );
     Ok(legal)
+}
+/// Register operand fields. `search::explore` keeps them unrestricted.
+const REGISTER_FIELDS: [&str; 8] = ["rn", "rd", "rm", "rs", "hi", "lo", "mul_rd", "addend"];
+/// Words every searched candidate must keep legal: program words that even
+/// whole-image virtualization under `basis` cannot lower (the guaranteed
+/// fallback, see `lower::rules`), and on the pipeline board the reset branch
+/// and speculative filler. In-place, learned and paired replacements are not
+/// counted on, since they depend on the candidate.
+fn required_words(p: &Program, b: &bdd::Bdd, basis: Id, pipeline: bool) -> Vec<u32> {
+    let mut words: Vec<u32> = p
+        .code()
+        .iter()
+        .filter(|&&(pc, w)| {
+            lower::Emit::new(b, basis, pc, program::EXTRA, true)
+                .lower(w)
+                .is_err()
+        })
+        .map(|&(_, w)| w)
+        .chain(if pipeline {
+            pipeline::FETCH.to_vec()
+        } else {
+            vec![]
+        })
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words
 }
 fn feasible(c: &search::Candidate) -> bool {
     (c.estimated_cycles, c.estimated_words) != rewrite::INFEASIBLE
@@ -435,7 +468,7 @@ impl Job<'_> {
         );
         Ok(())
     }
-    fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id) -> Result<()> {
+    fn optimize(&self, input: &Path, isa: &mut Isa, basis: Id, legacy_search: bool) -> Result<()> {
         let out = &self.cfg.out;
         let (p, baseline) = self.compile(input, isa)?;
         let mut pipeline = self.pipeline(out, isa)?;
@@ -506,23 +539,49 @@ impl Job<'_> {
         let profile = rewrite::profile(&p, &baseline);
         let mut db = Database::open(self.cfg)?;
         let search_started = Instant::now();
-        let found = search::run(
-            isa,
-            basis,
-            |bdd, legal| {
-                if let Some(model) = &pipeline {
-                    model.estimate(bdd, legal)
-                } else {
-                    let t = core.as_ref().unwrap().trim(bdd, legal);
-                    t.area + calibration[0] + calibration[1] * t.adders as f64
-                }
-            },
-            &mut ArmFeedback(&profile, &mut db),
-            self.cfg.max_slowdown.map(|v| v * baseline.cycles as f64),
-            pipeline.is_some(),
-            self.cfg.seed,
-            until,
-        )?;
+        let estimate_area = |bdd: &bdd::Bdd, legal| {
+            if let Some(model) = &pipeline {
+                model.estimate(bdd, legal)
+            } else {
+                let t = core.as_ref().unwrap().trim(bdd, legal);
+                t.area + calibration[0] + calibration[1] * t.adders as f64
+            }
+        };
+        let search_cap = self.cfg.max_slowdown.map(|v| v * baseline.cycles as f64);
+        let found = if legacy_search {
+            search::run(
+                isa,
+                basis,
+                estimate_area,
+                &mut ArmFeedback(&profile, &mut db),
+                search_cap,
+                pipeline.is_some(),
+                self.cfg.seed,
+                until,
+            )?
+        } else {
+            // The rules accept exactly the policies that keep `basis`, so
+            // `admit` below still holds for every searched candidate.
+            let rules = lower::rules(&mut isa.b);
+            let mut viable = |b: &mut bdd::Bdd, legal: Id| Ok(rules.solve(b, legal).is_ok());
+            let program_words: Vec<u32> = p.code().iter().map(|&(_, w)| w).collect();
+            let required = required_words(&p, &isa.b, basis, pipeline.is_some());
+            let mut options = search::Options::new(&mut viable, until);
+            options.program_words = &program_words;
+            options.required_words = &required;
+            // Register operands keep no pattern genes, as on RISC-V, so the
+            // search spends its time on forms and the remaining fields.
+            options.fixed_fields = &REGISTER_FIELDS;
+            options.cap = search_cap;
+            options.pipeline = pipeline.is_some();
+            options.seed = self.cfg.seed;
+            search::explore(
+                isa,
+                options,
+                estimate_area,
+                &mut ArmFeedback(&profile, &mut db),
+            )?
+        };
         let search_seconds = search_started.elapsed().as_secs_f64();
         eprintln!(
             "{} candidates, {} generations, {} Pareto points in {:.2}s",
@@ -533,6 +592,13 @@ impl Job<'_> {
         );
         db.save(self.cfg)?;
         write(&out.join("pareto.json"), &found.front)?;
+        write(
+            &out.join("search.json"),
+            &json!({"search":if legacy_search {"run"} else {"explore"},
+            "evaluated":found.evaluated,"generations":found.generations,
+            "rejected":found.rejected,"infeasible":found.infeasible,
+            "stop":format!("{:?}",found.stop),"seconds":search_seconds}),
+        )?;
         let mut candidates = found.front.clone();
         let form_index = found.form_probe.as_ref().map(|probe| {
             if let Some(index) = candidates.iter().position(|c| c.legal == probe.legal) {
@@ -574,9 +640,10 @@ impl Job<'_> {
             started: self.started,
         };
         let mut trial = 0;
+        let single_cycle = pipeline.is_none();
         for (i, c) in shortlist
             .into_iter()
-            .filter(|(_, c)| pipeline.is_none() || c.legal != reference_isa)
+            .filter(|(_, c)| single_cycle || c.legal != reference_isa)
         {
             if measured.len() == 5 || (pipeline.is_none() && trial == 5) {
                 break;
@@ -613,9 +680,14 @@ impl Job<'_> {
                     continue;
                 }
             }
-            let hw = if let Some(model) = &pipeline {
+            let hw = if let Some(model) = pipeline.as_mut() {
                 match trial_job.pipeline_trial(model, &dir, isa, l) {
-                    Ok(hw) => hw,
+                    Ok((mut hw, certified)) => {
+                        // The hardware proof holds whatever the gate checks
+                        // below decide, so later stricter trials may reuse it.
+                        hw["certificate_added"] = json!(model.register(&mut isa.b, &certified)?);
+                        hw
+                    }
                     Err(err) if setup_error(&err) => return Err(err),
                     Err(err) => {
                         reject(&mut rejected, i, c, "hardware", &err.to_string());
@@ -694,7 +766,7 @@ impl Job<'_> {
             fs::create_dir_all(&dir)?;
             let sw = self.translate(&dir, isa, isa.base, &p, &baseline, &db.book)?;
             let hw = if let Some(model) = &pipeline {
-                self.pipeline_trial(model, &dir, isa, isa.base)?
+                self.pipeline_trial(model, &dir, isa, isa.base)?.0
             } else {
                 let core = core.as_ref().unwrap();
                 fs::copy(&self.cfg.core, dir.join("core_specialized.v"))?;
@@ -940,7 +1012,10 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             Ok(())
         }
-        Action::Optimize { input } => job.optimize(input, &mut isa, basis),
+        Action::Optimize {
+            input,
+            legacy_search,
+        } => job.optimize(input, &mut isa, basis, *legacy_search),
         Action::Specialize {
             policy,
             hardware_only,
@@ -1149,6 +1224,128 @@ mod tests {
     }
     fn arm() -> Isa {
         load_isa(&fixture("isa/arm.json")).unwrap()
+    }
+    /// Union of the encodings the lowering rules require.
+    fn rule_floor(isa: &mut Isa) -> (tailor_core::capability::RuleSet, Id) {
+        let rules = lower::rules(&mut isa.b);
+        let sets: Vec<Id> = rules
+            .rules()
+            .iter()
+            .flat_map(|r| r.encodings.iter().map(|e| e.set))
+            .collect();
+        let floor = sets.into_iter().fold(0, |acc, set| isa.b.or(acc, set));
+        (rules, floor)
+    }
+    #[test]
+    fn lowering_rules_partition_the_basis() {
+        let mut isa = arm();
+        let basis = lower::basis(&mut isa.b);
+        let (rules, floor) = rule_floor(&mut isa);
+        // The emitter follows the fixed basis only, so the rules must say
+        // exactly that: viable if and only if the basis stays legal.
+        assert_eq!(floor, basis);
+        assert!(rules.solve(&isa.b, isa.base).is_ok());
+        assert!(rules.solve(&isa.b, basis).is_ok());
+        for rule in rules.rules() {
+            for e in &rule.encodings {
+                let keep = isa.b.not(e.set);
+                let legal = isa.b.and(isa.base, keep);
+                assert!(rules.solve(&isa.b, legal).is_err(), "{}", rule.name);
+            }
+        }
+    }
+    #[test]
+    fn lowering_rules_reject_a_policy_whose_only_store_is_pc_relative() {
+        use tailor_core::capability::{Capability, Width};
+        let mut isa = arm();
+        let rules = lower::rules(&mut isa.b);
+        let b = &mut isa.b;
+        // Every store: single transfers, halfword stores, STM and SWP.
+        let mut stores = b.cube(0x0c10_0000, 0x0400_0000);
+        for (m, v) in [
+            (0x0e10_00f0, 0x0000_00b0),
+            (0x0e10_00f0, 0x0000_00d0),
+            (0x0e10_00f0, 0x0000_00f0),
+            (0x0e10_0000, 0x0800_0000),
+            (0x0fb0_0ff0, 0x0100_0090),
+        ] {
+            let cube = b.cube(m, v);
+            stores = b.or(stores, cube);
+        }
+        // Except STR rd, [pc, #+/-imm] without writeback.
+        let pc_store = b.cube(0x0f7f_0000, 0x050f_0000);
+        assert!(b.test(pc_store, 0xe58f_1008));
+        let keep = b.not(pc_store);
+        let removed = b.and(stores, keep);
+        let keep = b.not(removed);
+        let legal = b.and(isa.base, keep);
+        assert!(b.test(legal, 0xe58f_1008) && !b.test(legal, 0xe581_0000));
+        let missing = rules.solve(b, legal).unwrap_err();
+        assert!(
+            missing
+                .missing
+                .iter()
+                .any(|m| m.capability == Capability::StoreComputed(Width::Word))
+        );
+    }
+    /// Whole-image virtualization within the rule encodings alone lowers
+    /// every supported instruction class.
+    #[test]
+    fn every_fallback_lowers_within_the_rule_encodings() {
+        let mut isa = arm();
+        let (_, floor) = rule_floor(&mut isa);
+        let mut words = vec![
+            0xe3a0_d401, // startup MOV sp, #0x01000000
+            0xe12f_ff1e, // BX lr
+            0xeb00_0010, // BL
+            0x1a00_0004, // BNE
+            0xe8bd_a000, // LDMIA sp!, {sp, pc}
+            0xe92d_4ff0, // STMDB sp!, {r4-r11, lr}
+            0xe109_1092, // SWP
+            0xe149_1092, // SWPB
+            0xe1d1_20b2, // LDRH
+            0xe1c1_20b2, // STRH
+            0xe1d1_20d1, // LDRSB
+            0xe191_20f3, // LDRSH register
+            0xe002_0391, // MUL
+            0xe022_3491, // MLA
+            0xe0c3_2194, // SMULL
+            0xe0a3_2194, // UMLAL
+        ];
+        for cond in [0x0, 0x1, 0x8, 0xb, 0xd, 0xe] {
+            for (d, n, m) in [(0, 1, 2), (13, 13, 14), (15, 15, 15), (12, 3, 12)] {
+                let regs = cond << 28 | n << 16 | d << 12;
+                for op in 0..16 {
+                    for s in [0, 1 << 20] {
+                        let w = regs | op << 21 | s;
+                        words.push(w | m);
+                        words.push(w | m | 0x2 << 5 | 7 << 7);
+                        words.push(w | m | 0x3 << 5 | 1 << 8 | 0x10);
+                        words.push(w | 1 << 25 | 0x4ff);
+                    }
+                }
+                for l in [0, 1 << 20] {
+                    for b in [0, 1 << 22] {
+                        // Offset, pre-indexed and post-indexed addressing.
+                        for mode in [0x0180_0000, 0x0120_0000, 0x0080_0000] {
+                            words.push(regs | 0x0400_0000 | mode | l | b | 0x24);
+                            words.push(regs | 0x0600_0000 | mode | l | b | m | 3 << 7);
+                        }
+                    }
+                }
+            }
+        }
+        let mut checked = 0;
+        for w in words {
+            if !isa.b.test(isa.base, w) {
+                continue;
+            }
+            let lowered =
+                lower::Emit::new(&isa.b, floor, program::TEXT + 4, program::EXTRA, true).lower(w);
+            assert!(lowered.is_ok(), "{w:08x}: {:?}", lowered.err());
+            checked += 1;
+        }
+        assert!(checked > 1000, "only {checked} words checked");
     }
     #[test]
     fn imported_policy_matches_arm_intersection() -> Result<()> {

@@ -5,6 +5,7 @@ use super::arm::imm;
 use super::flow::{ALL, FLAGS};
 use crate::bdd::{Bdd, Id};
 use anyhow::{Result, bail, ensure};
+use tailor_core::capability::{Capability, Rule, RuleSet, Width};
 use tailor_core::lowering::{self, Additive, Decision, Logic};
 pub const AL: u32 = 0xe0000000;
 pub fn branch(cc: u32, from: u32, to: u32) -> u32 {
@@ -69,6 +70,127 @@ pub fn basis(b: &mut Bdd) -> Id {
     let keep = b.not(pc);
     root = b.and(root, keep);
     b.or(root, jump)
+}
+/// Capability rules for the guaranteed fallback, whole-image virtualization.
+///
+/// `Emit` tries a native word first at every step and otherwise uses one
+/// fixed sequence built from `basis` families; it never chooses between two
+/// alternative primitive sets. The native spill path (SP-relative slots) is
+/// optional: when it fails, `rewrite::rewrite` virtualizes the whole image,
+/// which addresses guest registers through r12 and emits only basis words.
+/// The rules therefore partition `basis` exactly, one rule per family, with
+/// each family restricted like `basis` (no r13-r15 operands, no PC
+/// destination). Every capability is required, so `solve` accepts a legal
+/// set exactly when `basis` is a subset of it. The test
+/// `lowering_rules_partition_the_basis` enforces that equivalence.
+///
+/// - B EQ, B CS, B MI, B VS, B AL: flag tests, guards and jumps. Odd
+///   conditions are complemented with a skip.
+/// - AND, ADD, ADC, SBC, SUBS, MOV, MVN with an unshifted register operand.
+///   ORR, EOR, BIC, data-only SUB and constants are lowered to these.
+/// - MOVS LSL #1, MOV(S) LSR/ASR/ROR #1 and RRX: the immediate shifts.
+/// - LDR, STR, LDRB, STRB `[rn, #0]`: guest memory accesses.
+/// - LDR, STR `[r12, #0..60]`: the virtual register bank.
+/// - MOV pc, rN: computed jumps.
+///
+/// Halfword and PC-relative accesses, writeback and offset addressing,
+/// multiplies and block transfers are never emitted by this path; they stay legal only where the
+/// caller requires them, for example as program words it cannot rewrite.
+pub fn rules(b: &mut Bdd) -> RuleSet {
+    use Capability as C;
+    let root = basis(b);
+    let mut family = |m: u32, v: u32| {
+        let cube = b.cube(m, v);
+        b.and(cube, root)
+    };
+    // Same families as `basis`, one encoding set each.
+    let bcc = |cc: u32| (0xff00_0000, cc << 28 | 0x0a00_0000);
+    let reg = |op: u32| {
+        let unary = op == 13 || op == 15;
+        (
+            0xffe0_0ff0 | if unary { 0xf_0000 } else { 0 },
+            dp(op, 0, 0, 0),
+        )
+    };
+    // Only LSL #1 must set flags. The other shifts leave S free.
+    let shift = |sh: u32, s: bool| {
+        let s = if s { 1 << 20 } else { 0 };
+        (0xffef_0ff0 | s, dp(13, 0, 0, sh | s))
+    };
+    // `basis` leaves L free in one family; split it into loads and stores.
+    let access = |load: bool, byte: bool| (0xfff0_0fff, mem(load, byte, 0, 0, 0));
+    let mut rule = |name: &str, yields, (m, v): (u32, u32)| {
+        Rule::new(name, yields, 1).emits(name, family(m, v))
+    };
+    let mut rules = vec![
+        rule("b eq", C::BranchIfZero, bcc(0)),
+        rule("b cs", C::Target("branch-carry"), bcc(2)),
+        rule("b mi", C::Target("branch-negative"), bcc(4)),
+        rule("b vs", C::Target("branch-overflow"), bcc(6)),
+        rule("b al", C::Jump, bcc(14)),
+        rule("and", C::And, reg(0)),
+        rule("subs", C::Target("subtract-flags"), {
+            let (m, v) = reg(2);
+            (m | 1 << 20, v | 1 << 20)
+        }),
+        rule("add", C::Add, reg(4)),
+        rule("adc", C::Target("add-carry"), reg(5)),
+        rule("sbc", C::Target("subtract-carry"), reg(6)),
+        rule("mov", C::Move, reg(13)),
+        rule("mvn", C::Not, reg(15)),
+        rule(
+            "movs lsl #1",
+            C::Target("shift-left-flags"),
+            shift(0x80, true),
+        ),
+        rule("mov lsr #1", C::ShiftRightLogical, shift(0xa0, false)),
+        rule("mov asr #1", C::ShiftRightArithmetic, shift(0xc0, false)),
+        rule("mov ror #1", C::Target("rotate"), shift(0xe0, false)),
+        rule("mov rrx", C::Target("rotate-extend"), shift(0x60, false)),
+        rule(
+            "ldr [rn]",
+            C::LoadComputed(Width::Word),
+            access(true, false),
+        ),
+        rule(
+            "str [rn]",
+            C::StoreComputed(Width::Word),
+            access(false, false),
+        ),
+        rule(
+            "ldrb [rn]",
+            C::LoadComputed(Width::Byte),
+            access(true, true),
+        ),
+        rule(
+            "strb [rn]",
+            C::StoreComputed(Width::Byte),
+            access(false, true),
+        ),
+        rule(
+            "ldr/str [r12, #0..60]",
+            C::Target("register-bank"),
+            (0xffef_0fc3, mem(false, false, 0, 12, 0)),
+        ),
+        rule("mov pc, rn", C::JumpComputed, (0xffff_fff0, 0xe1a0_f000)),
+    ];
+    let derived = [
+        // `unit` and `zero` build 0 and 1 from MVN, AND and ADD; `constant`
+        // doubles and adds.
+        Rule::new("binary constant", C::Constant, 1).needs([C::Not, C::And, C::Add]),
+        // ~(~a + b) without touching flags.
+        Rule::new("complement subtract", C::Subtract, 1).needs([C::Not, C::Add]),
+        Rule::new("de Morgan or", C::Or, 1).needs([C::Not, C::And]),
+        Rule::new("and-not xor", C::Xor, 1).needs([C::Not, C::And]),
+    ];
+    let mut required: Vec<C> = vec![];
+    for rule in rules.iter().chain(&derived) {
+        if !required.contains(&rule.yields) {
+            required.push(rule.yields)
+        }
+    }
+    rules.extend(derived);
+    RuleSet::new(required, rules).expect("ARM lowering rules are well formed")
 }
 pub struct Emit<'a> {
     pub words: Vec<u32>,

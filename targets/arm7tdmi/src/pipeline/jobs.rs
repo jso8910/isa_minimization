@@ -1,5 +1,5 @@
 //! Pipeline-specific artifacts and replay, shared with the normal CLI.
-use super::{Binding, Mapping, Model, ProofMethod, board, map};
+use super::{Binding, Certified, Mapping, Model, ProofMethod, board, map};
 use crate::{Id, Isa, Job, arm, remaining, write};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -28,18 +28,28 @@ impl Job<'_> {
         Ok(Some(model))
     }
 
-    pub fn pipeline_trial(&self, model: &Model, dir: &Path, isa: &Isa, legal: Id) -> Result<Value> {
-        let (area, edits, traced, precision) =
-            model.emit(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
+    /// Emit and prove a pipeline design. Pass the certificate to
+    /// `Model::register` so that stricter policies can reuse the proof.
+    pub fn pipeline_trial(
+        &self,
+        model: &Model,
+        dir: &Path,
+        isa: &Isa,
+        legal: Id,
+    ) -> Result<(Value, Certified)> {
+        let certified = model.emit_certified(dir, &isa.b, legal, &self.cfg.lib, self.deadline)?;
+        let edits = &certified.edits;
         let resources = edits.iter().filter(|e| e.removed().is_some()).count();
-        Ok(json!({
-            "mapped_area":area,"baseline_mapped_area":model.baseline,
+        let metrics = json!({
+            "mapped_area":certified.area,"baseline_mapped_area":model.baseline,
             "estimated_area":model.estimate(&isa.b,legal),
             "eliminated_resources":resources,
             "tied_inputs":edits.len()-resources,
-            "trace_tied_inputs":traced,
-            "precision_tied_inputs":precision
-        }))
+            "trace_tied_inputs":certified.traced,
+            "precision_tied_inputs":certified.precision,
+            "proof":certified.method
+        });
+        Ok((metrics, certified))
     }
 
     pub fn pipeline_gate(
@@ -324,6 +334,6 @@ impl Job<'_> {
         let until = std::time::Instant::now()
             + std::time::Duration::from_secs((remaining(self.deadline)? / 3).clamp(1, 60));
         model.propose(&mut isa.b, legal, &self.cfg.lib, until)?;
-        self.pipeline_trial(model, dir, isa, legal)
+        Ok(self.pipeline_trial(model, dir, isa, legal)?.0)
     }
 }
