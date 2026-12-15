@@ -295,8 +295,67 @@ GPR and CSR states (including a custom CSR with partial read and write
 masks and a custom read-only CSR) and on random illegal words, and runs a
 directed sequence: masked CSR writes, ECALL to `mtvec` with `mepc`/`mcause`,
 MRET, EBREAK, and illegal-instruction traps. `testbench_profile_is_unchanged`
-checks the board conventions. ARM SWI, undefined-instruction traps, modes
-and SPSR should use the same mechanism; that port is not done yet.
+checks the board conventions.
+
+ARM uses the same mechanism (`targets/arm7tdmi/src/arm32/core_profile.rs`).
+The profile is chosen in code (`core_profile::Profile`); no CLI option or
+configuration selects it yet, so every ARM run uses `testbench`.
+
+| ARM profile | Behavior |
+|---|---|
+| `testbench` (default) | Every existing result. No modes or SPSR. SWI, undefined and coprocessor words do not decode and stop the interpreter. An S-form data-processing write to the PC changes only the PC |
+| `supervisor` | User, System, Supervisor and Undefined modes; banked R13/R14. SWI enters Supervisor at 0x08 and an undefined word (architecturally undefined space or any coprocessor word) enters Undefined at 0x04: SPSR_mode = CPSR, R14 = address + 4, I = 1, T = 0, F kept. An S-form data-processing write to the PC in Supervisor or Undefined mode moves SPSR_mode to CPSR and switches banks |
+
+Control registers have 5-bit identifiers from 20: `cpsr_control` (CPSR
+7:0, reset 0xd3), `spsr_svc`, `spsr_und` (NZCV and bits 7:0), and the
+inactive-bank copies `r13_usr`, `r14_usr`, `r13_svc`, `r14_svc`, `r13_und`,
+`r14_und`. SWI is a core instruction, the S-form PC write replaces
+`branch_ops_dproc`, and `undefined` is a `Trap`. Not modelled in either
+profile: MRS/MSR, LDM/STM with the S bit, FIQ/IRQ/Abort modes, interrupts,
+aborts and Thumb; these words stay unsupported. Liveness (`flow.rs`) and
+the search space ignore the profile.
+
+### ARM7TDMI specification
+
+`cargo test -p tailor-arm7tdmi spec_tests` cross-checks
+`arm32/definitions.rs` (run by the strict evaluator, `PcConvention::ARM`)
+with the interpreter (`arm.rs`) and the `isa/arm.json` policy BDD:
+
+- every form from random states with all condition codes and flag values,
+  edge operands (shift amounts 0, 1, 31, 32, 33, 255, 256) and memory
+  operands placed in a shared window;
+- directed cases: all 16 conditions against all 16 NZCV values; register
+  and immediate shifts by 0/32/>32 with carry-out; PC+8 and PC+12 operands;
+  base write-back conflicts; S-form PC writes;
+- decode agreement of the three decoders on random words, words of every
+  form and one-bit neighbours;
+- the supervisor profile: SWI, undefined words and SPSR restore from random
+  modes and banks, and a hand-checked SWI/MOVS round trip.
+
+Fixed in this check (both now follow the ARM7TDMI data sheet):
+
+| Case | Before |
+|---|---|
+| Rn = PC with a register-specified shift reads PC+12 (4.5.5) | Interpreter read PC+8 |
+| LDM with write-back and the base in the list keeps the loaded value (4.11.6) | Interpreter kept the written-back base; the specification wrote the base twice (evaluator error) |
+| STM with write-back stores the written-back base when the base is not the lowest listed register (4.11.6) | Both stored the original base |
+| LDR/LDRB/LDRH/LDRSB/LDRSH with write-back and Rd = Rn keep the loaded value (10.7) | The specification wrote Rd twice (evaluator error) |
+| MRS/MSR, the undefined space, LDM/STM with the S bit, signed halfword stores and malformed multiply/swap-space words are unsupported | The interpreter executed them as TST..CMN, LDR/STR, plain LDM/STM or halfword transfers |
+| S-form data processing with Rd = PC leaves NZCV unchanged (testbench profile) | The interpreter set NZCV from the result; the specification did not |
+| PC arithmetic wraps | The interpreter panicked on overflow in debug builds |
+
+Remaining differences, asserted by name:
+
+| Difference | Cause |
+|---|---|
+| A PC write with bits 1:0 set: the interpreter clears them, the specification keeps them | ARM state ignores the bits; the specification has no alignment rule |
+| BX to an odd address stops the interpreter; the specification writes the odd PC | Thumb is not supported |
+| MUL/MULL with Rd = PC: the specification writes the PC, the interpreter loses the write | Forbidden by the manual (4.7.1, 4.8.1) |
+| MULL with RdHi = RdLo: evaluator error (register written twice) | Forbidden by the manual (4.8.1) |
+| Words only the interpreter executes: condition NV (never), SBZ violations (TST..CMN with Rd != 0, MOV/MVN with Rn != 0, LDRH/STRH register offset with bits 11:8 != 0), transfers with Rn = PC and write-back, register-offset transfers with Rm = PC, LDM/STM with Rn = PC or an empty list, SWP with R15 | Forbidden, reserved or "should be zero" in the manual |
+| Words only the policy allows: transfers with Rn = PC and write-back, register-offset transfers with Rm = PC, LDM/STM with Rn = PC, SWP with R15 | `isa/arm.json` has no such PC restrictions |
+| Words only the specification allows: MUL with nonzero SBZ Rn | `isa/arm.json` enforces it |
+| Unaligned word and halfword accesses read and write little-endian bytes in both | The ARM7TDMI rotates unaligned LDR data; neither models it |
 
 Hardware binding of CSRs is not implemented: the Ibex binding, proofs and
 specialization cover only the testbench profile, so a machine-profile

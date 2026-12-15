@@ -24,7 +24,7 @@ const CARRY: u32 = 1 << REG_C.0;
 /// NZCV as separate bits 16 to 19. `flow.rs` tracks them as one bit.
 const NZCV: u32 = 1 << REG_N.0 | 1 << REG_Z.0 | CARRY | 1 << REG_V.0;
 
-fn bits(word: u32) -> [Bit; 32] {
+pub(super) fn bits(word: u32) -> [Bit; 32] {
     std::array::from_fn(|i| {
         if word >> (31 - i) & 1 != 0 {
             Bit::High
@@ -36,7 +36,7 @@ fn bits(word: u32) -> [Bit; 32] {
 
 /// A random encoding which satisfies every field predicate of `form`. Values
 /// with all free bits equal are common, to reach special shifts and registers.
-fn word_of(form: &InstructionForm, rng: &mut StdRng) -> u32 {
+pub(super) fn word_of(form: &InstructionForm, rng: &mut StdRng) -> u32 {
     let mut word = 0;
     let mut start = 0;
     for field in &form.fields {
@@ -186,6 +186,17 @@ fn derived_accesses_explain_every_difference_from_flow() {
             note("flow reads Rn of AND or TST with zero, but the result is zero");
             explained |= reg(16);
         }
+        // Manual 10.7: with Rd = Rn the loaded value replaces the written-back
+        // base, so the offset register only matters for the address.
+        let load = name.contains("load_ops") || name == "branch_ops_data_tfr";
+        let writes_back = !bit(24) || bit(21);
+        let unused_offset = load && writes_back && reg(12) == reg(16) && !bit(24);
+        if unused_offset && extra & reg(0) != 0 {
+            note(
+                "flow reads the post-index offset Rm of a load whose Rd = Rn replaces the write-back",
+            );
+            explained |= reg(0);
+        }
         assert_eq!(extra & !explained, 0, "{word:08x} {name}: extra flow reads");
 
         // Reads in the specification only.
@@ -210,8 +221,9 @@ fn derived_accesses_explain_every_difference_from_flow() {
         let extra = flow_kills & !writes_group;
         let mut explained = 0;
         if dproc && reg(12) == PC && bit(20) && extra & FLAGS != 0 {
-            // The specification does not model restoring CPSR from SPSR. The
-            // linked-image frontend must not rely on it for such a return.
+            // The testbench core profile has no SPSR, so the write leaves
+            // NZCV unchanged; the supervisor profile (core_profile.rs) moves
+            // SPSR to CPSR. The linked-image frontend must not rely on it.
             note("flow kills the flags for an arithmetic S form that writes PC");
             explained |= FLAGS;
         }
@@ -259,6 +271,7 @@ fn derived_accesses_explain_every_difference_from_flow() {
             "flow omits the old C which a flag-setting logical form can copy",
             "flow reads Rm of LSR #32, but the result is zero",
             "flow reads Rn of AND or TST with zero, but the result is zero",
+            "flow reads the post-index offset Rm of a load whose Rd = Rn replaces the write-back",
         ],
         "{causes:#?}"
     );
