@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tailor_core::bdd::Bdd;
+use tailor_core::capability::{Capability, Rule, RuleSet, Width};
 use tailor_core::isa::{Definition, Expr, Isa, Policy, SearchSpace};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +165,80 @@ fn basis_mask(op: Op) -> Option<(u32, u32)> {
         Xori => Some((0xfff00000, 0xfff00000)),
         _ => None,
     }
+}
+
+/// Mask and match bits of one form.
+fn encoding(op: Op) -> (u32, u32) {
+    let e = TABLE
+        .iter()
+        .find(|e| e.op == op)
+        .expect("every Op has a table entry");
+    (e.mask, e.bits)
+}
+
+/// Stack pointer, the only base register that rewrite stubs load or store
+/// through (`rewrite::FRAME` spill slots).
+const SP: u32 = 2;
+
+/// Capability rules for the lowering in `rewrite.rs`.
+///
+/// The stub emitter has one path per capability. It tries the native word
+/// first and otherwise falls back to one fixed set of primitives; it never
+/// chooses between alternative primitive sets. Each rule therefore lists
+/// exactly the words its path can emit:
+///
+/// - `addi`: moves, increments, SP adjustment, 12-bit and 11-bit digit
+///   constants, and immediate operands. Any registers and immediate.
+/// - `add`, `and`, `srl`: the remaining word primitives. `sub`, `or`,
+///   `xor`, `sll`, `sra`, `slt*` and the M loops are lowered to these.
+/// - `xori-not`: complement, `xori rd, rs, -1` only.
+/// - `beq`: every conditional branch lowers to BEQ (and a JAL for BNE).
+/// - `jal-x0`: local jumps and stub returns. Stubs never link.
+/// - `lw-sp`, `sw-sp`: scratch spills, always based on x2.
+/// - Constants need `addi` and `add` (for the 11-bit shifts) and take no
+///   encodings of their own; LUI is used only when that exact word is legal.
+///
+/// Hence the rules describe the fixed basis of `basis_mask` minus the
+/// encodings that only the guest program, never the emitter, produces: JALR,
+/// JAL with a link register, byte and half loads and stores, loads and stores
+/// not based on SP, ECALL and EBREAK. Those must stay legal only where the
+/// program itself uses them, which the caller enforces as required words.
+/// Register pressure is not modelled: stubs spill every scratch they use.
+pub fn lowering_rules(b: &mut Bdd) -> RuleSet {
+    use Capability as C;
+    let mut cube = |op, mask: u32, bits: u32| {
+        let (m, v) = encoding(op);
+        b.cube(m | mask, v | bits)
+    };
+    let addi = C::Target("addi");
+    let rules = vec![
+        Rule::new("addi", addi, 1).emits("addi", cube(Op::Addi, 0, 0)),
+        Rule::new("add", C::Add, 1).emits("add", cube(Op::Add, 0, 0)),
+        Rule::new("and", C::And, 1).emits("and", cube(Op::And, 0, 0)),
+        Rule::new("srl", C::ShiftRightLogical, 1).emits("srl", cube(Op::Srl, 0, 0)),
+        Rule::new("xori-not", C::Not, 1)
+            .emits("xori rd, rs1, -1", cube(Op::Xori, 0xfff0_0000, 0xfff0_0000)),
+        Rule::new("beq", C::BranchIfZero, 1).emits("beq", cube(Op::Beq, 0, 0)),
+        Rule::new("jal-x0", C::Jump, 1).emits("jal x0", cube(Op::Jal, 0xf80, 0)),
+        Rule::new("lw-sp", C::LoadComputed(Width::Word), 1)
+            .emits("lw rd, imm(x2)", cube(Op::Lw, 0xf8000, SP << 15)),
+        Rule::new("sw-sp", C::StoreComputed(Width::Word), 1)
+            .emits("sw rs2, imm(x2)", cube(Op::Sw, 0xf8000, SP << 15)),
+        Rule::new("addi-digits", C::Constant, 1).needs([addi, C::Add]),
+    ];
+    let required = [
+        addi,
+        C::Add,
+        C::And,
+        C::ShiftRightLogical,
+        C::Not,
+        C::BranchIfZero,
+        C::Jump,
+        C::LoadComputed(Width::Word),
+        C::StoreComputed(Width::Word),
+        C::Constant,
+    ];
+    RuleSet::new(required, rules).expect("RISC-V lowering rules are well formed")
 }
 
 #[cfg(test)]

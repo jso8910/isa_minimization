@@ -145,6 +145,7 @@ impl TargetFactory for Factory {
                 application,
                 max_slowdown,
                 seed,
+                legacy_search,
                 out,
             } => {
                 let job = Job {
@@ -154,7 +155,15 @@ impl TargetFactory for Factory {
                     software_only: args.no_rtl,
                     config: &config,
                 };
-                job.optimize(&mut isa, &hardware, &application, max_slowdown, seed, &out)?;
+                job.optimize(
+                    &mut isa,
+                    &hardware,
+                    &application,
+                    max_slowdown,
+                    seed,
+                    legacy_search,
+                    &out,
+                )?;
             }
             Action::Verify {
                 out,
@@ -254,6 +263,10 @@ enum Action {
         max_slowdown: f64,
         #[arg(long, default_value_t = 1)]
         seed: u64,
+        /// Use the old fixed-preset search that keeps the whole fixed
+        /// software basis legal, for comparison with the default search.
+        #[arg(long)]
+        legacy_search: bool,
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -370,18 +383,17 @@ impl Job<'_> {
         hardware: &Hardware,
         model: &Model,
         out: &Path,
-    ) -> Result<Value> {
-        let (area, edits, trace, precision) =
-            model.emit(out, &isa.b, legal, &hardware.lib, self.end)?;
+    ) -> Result<(Value, pipeline::Certified)> {
+        let certified = model.emit_certified(out, &isa.b, legal, &hardware.lib, self.end)?;
         fs::write(
             out.join("instruction_legal.v"),
             pipeline::legality(&isa.b, legal),
         )?;
-        Ok(
-            json!({"baseline_mapped_area":model.baseline,"mapped_area":area,
-            "estimated_area":model.estimate(&isa.b,legal),"pipeline_edits":edits.len(),
-            "trace_edits":trace,"precision_edits":precision}),
-        )
+        let metrics = json!({"baseline_mapped_area":model.baseline,"mapped_area":certified.area,
+            "estimated_area":model.estimate(&isa.b,legal),"pipeline_edits":certified.edits.len(),
+            "trace_edits":certified.traced,"precision_edits":certified.precision,
+            "proof":certified.method});
+        Ok((metrics, certified))
     }
 
     fn specialize(
@@ -421,7 +433,7 @@ impl Job<'_> {
         if legal != isa.base || !self.config.has_m() {
             model.propose(&mut isa.b, legal, &hw.lib, hardware.discovery_deadline())?;
         }
-        let mut metrics = hardware.finish(isa, legal, hw, &model, out)?;
+        let (mut metrics, _) = hardware.finish(isa, legal, hw, &model, out)?;
         if let Some((software, before)) = software {
             metrics["software"] = software;
             if !self.software_only {
@@ -614,6 +626,7 @@ impl Job<'_> {
         input: &Path,
         cap: f64,
         seed: u64,
+        legacy_search: bool,
         out: &Path,
     ) -> Result<()> {
         ensure!(
@@ -631,23 +644,46 @@ impl Job<'_> {
             model.propose(&mut isa.b, anchor, &hw.lib, self.discovery_deadline())?;
         }
         let mut feedback = Profile::new(&original.code, &before);
-        let until = self.end.min(Instant::now() + Duration::from_secs(5));
         // The search compares absolute estimated instruction counts.
         let instruction_cap = cap * before.instructions as f64;
-        let selected = search::run(
-            isa,
-            isa.basis,
-            |b, l| model.estimate(b, l),
-            &mut feedback,
-            Some(instruction_cap),
-            true,
-            seed,
-            until,
-        )?;
+        let selected = if legacy_search {
+            let until = self.end.min(Instant::now() + Duration::from_secs(5));
+            search::run(
+                isa,
+                isa.basis,
+                |b, l| model.estimate(b, l),
+                &mut feedback,
+                Some(instruction_cap),
+                true,
+                seed,
+                until,
+            )?
+        } else {
+            // The open-ended search costs more per candidate than the
+            // fixed presets, and its result bounds everything after it.
+            let until = self.end.min(Instant::now() + Duration::from_secs(20));
+            let rules = isa::lowering_rules(&mut isa.b);
+            let mut viable = |b: &mut Bdd, legal: Id| Ok(rules.solve(b, legal).is_ok());
+            let program_words: Vec<u32> = original.code.values().copied().collect();
+            let required = required_words(&original);
+            let mut options = search::Options::new(&mut viable, until);
+            options.program_words = &program_words;
+            options.required_words = &required;
+            // Stubs may use any guest register natively, and the rules
+            // cover every register, so register patterns are not searched.
+            options.fixed_fields = &["rd", "rs1", "rs2"];
+            options.cap = Some(instruction_cap);
+            options.pipeline = true;
+            options.seed = seed;
+            search::explore(isa, options, |b, l| model.estimate(b, l), &mut feedback)?
+        };
         write(
             &out.join("search.json"),
-            &json!({"evaluated":selected.evaluated,
-            "generations":selected.generations,"front":selected.front,"form_probe":selected.form_probe}),
+            &json!({"search":if legacy_search {"run"} else {"explore"},
+            "evaluated":selected.evaluated,"generations":selected.generations,
+            "rejected":selected.rejected,"infeasible":selected.infeasible,
+            "stop":format!("{:?}",selected.stop),
+            "front":selected.front,"form_probe":selected.form_probe}),
         )?;
         let mut candidates = selected.front;
         candidates.retain(|c| c.legal != isa.base);
@@ -669,7 +705,7 @@ impl Job<'_> {
             .collect();
         let order = trial_order(&costs, probe, instruction_cap);
         let default_dir = out.join("legal-baseline");
-        let mut default_metrics = self.finish(isa, isa.base, hw, &model, &default_dir)?;
+        let (mut default_metrics, _) = self.finish(isa, isa.base, hw, &model, &default_dir)?;
         let default_area = default_metrics["mapped_area"]
             .as_f64()
             .context("missing legal baseline area")?;
@@ -720,10 +756,12 @@ impl Job<'_> {
                 })?;
                 // Software rejections above are cheap and keep the slot free.
                 proofs += 1;
-                let mut metrics = job.finish(isa, c.legal, hw, &model, &trial)?;
-                let area = metrics["mapped_area"]
-                    .as_f64()
-                    .context("missing candidate area")?;
+                let (mut metrics, certified) = job.finish(isa, c.legal, hw, &model, &trial)?;
+                // The hardware proof holds whatever the software and gate
+                // checks below decide, so later stricter trials may reuse it.
+                let reused = model.register(&mut isa.b, &certified)?;
+                metrics["certificate_added"] = json!(reused);
+                let area = certified.area;
                 ensure!(
                     area < default_area,
                     "candidate did not improve the mapped area of the legal baseline"
@@ -798,6 +836,25 @@ impl Job<'_> {
         println!("{}", serde_json::to_string_pretty(&metrics)?);
         Ok(())
     }
+}
+
+/// Words every candidate must keep legal: the NOP that replaces dead
+/// arithmetic, and every program word that `rewrite::emit` has no stub for.
+/// In-place and STOKE replacements are not counted on, since they may fail.
+fn required_words(program: &Program) -> Vec<u32> {
+    let mut words: Vec<u32> = program
+        .code
+        .iter()
+        .filter(|&(&pc, &word)| {
+            pc >= program::EXTRA
+                || !isa::decode(word).is_some_and(|op| rewrite::has_fallback(word, op))
+        })
+        .map(|(_, &word)| word)
+        .chain([program::NOP])
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words
 }
 
 /// Proof and mapping trials per optimization run.
@@ -908,6 +965,82 @@ mod tests {
         let front = [(1., u64::MAX), (3., 90), (3., 80), (2., 121), (4., 120)];
         assert_eq!(trial_order(&front, None, 120.), [2, 1, 4, 3]);
         assert_eq!(trial_order(&front[..1], Some(0), 120.), [0usize; 0]);
+    }
+
+    /// Smallest legal set the lowering rules accept: the union of their
+    /// encodings.
+    fn rule_floor(isa: &mut Isa) -> (tailor_core::capability::RuleSet, Id) {
+        let rules = isa::lowering_rules(&mut isa.b);
+        let sets: Vec<Id> = rules
+            .rules()
+            .iter()
+            .flat_map(|r| r.encodings.iter().map(|e| e.set))
+            .collect();
+        let floor = sets.into_iter().fold(0, |acc, set| isa.b.or(acc, set));
+        (rules, floor)
+    }
+
+    #[test]
+    fn lowering_rules_reject_a_policy_without_a_computed_store() -> Result<()> {
+        let mut isa = isa::build(&Config::default())?;
+        let (rules, floor) = rule_floor(&mut isa);
+        assert!(rules.solve(&isa.b, isa.base).is_ok());
+        assert!(rules.solve(&isa.b, isa.basis).is_ok());
+        assert!(rules.solve(&isa.b, floor).is_ok());
+        // Spills store through x2 only, so dropping that store is fatal even
+        // when every other store stays legal.
+        let sw_sp = isa.b.cube(0xf807f, 0x0001_2023);
+        let without = isa.b.not(sw_sp);
+        let legal = isa.b.and(isa.base, without);
+        let missing = rules.solve(&isa.b, legal).unwrap_err();
+        assert!(missing.missing.iter().any(|m| m.capability
+            == tailor_core::capability::Capability::StoreComputed(
+                tailor_core::capability::Width::Word
+            )));
+        // A store based on another register is not needed by the stubs.
+        let sw_a0 = isa.b.cube(0xf807f, 0x0005_2023);
+        let without = isa.b.not(sw_a0);
+        let legal = isa.b.and(isa.base, without);
+        assert!(rules.solve(&isa.b, legal).is_ok());
+        Ok(())
+    }
+
+    /// The rules must cover every word a stub can emit: each fallback lowers
+    /// using only the union of the rule encodings.
+    #[test]
+    fn every_fallback_lowers_within_the_rule_encodings() -> Result<()> {
+        let mut isa = isa::build(&Config::default())?;
+        let (_, floor) = rule_floor(&mut isa);
+        let regs = [(10, 11, 12), (2, 2, 14), (5, 31, 0), (0, 12, 10)];
+        let mut words = vec![0x1234_5537, 0xfffff517, 0x8000_00b7];
+        for (d, a, b) in regs {
+            let (d, a, b) = (d << 7, a << 15, b << 20);
+            for f in 0..8 {
+                for high in [0, 0x20, 0x01] {
+                    words.push(high << 25 | b | a | f << 12 | d | 0x33);
+                }
+                words.push(b | a | f << 12 | 0x0080_0063);
+                for imm in [0x7ff, 0x800, 0x41f, 3] {
+                    words.push(imm << 20 | a | f << 12 | d | 0x13);
+                }
+            }
+        }
+        let mut checked = 0;
+        for word in words {
+            let Some(op) = isa::decode(word) else {
+                continue;
+            };
+            if !rewrite::has_fallback(word, op) || isa.b.test(floor, word) {
+                continue;
+            }
+            assert!(
+                rewrite::expansion(word, op, &isa.b, floor).is_some(),
+                "{op:?} {word:08x} needs a word outside the rules"
+            );
+            checked += 1;
+        }
+        assert!(checked > 100, "only {checked} words checked");
+        Ok(())
     }
 
     #[test]
