@@ -33,7 +33,8 @@ Use a stable ID and save `target.json` with the normalized configuration so
 Implement `ExecutionBackend` for static legality and reference execution.
 Supply an `Isa::from_definition` encoding table and a constructive basis,
 then implement `search::Feedback` for software costs and optional recipe
-discovery. Implement `stoke::Problem` for target vocabulary, probes, and
+discovery. Return `(u64::MAX, usize::MAX)` when a policy leaves the program
+with no translation, and drop such candidates before measuring finalists. Implement `stoke::Problem` for target vocabulary, probes, and
 equivalence. Wrapping an architecture-specific toolchain or emulator belongs
 in the target crate. The engine's current instruction width is 32 bits. Reuse
 `tailor_core::lowering` for AND/NOT synthesis, additive identities and

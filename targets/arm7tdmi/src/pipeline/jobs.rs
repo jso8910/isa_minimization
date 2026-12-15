@@ -75,6 +75,7 @@ impl Job<'_> {
         reference: &arm::Run,
         metrics: &Value,
         software_only: bool,
+        basis: bool,
     ) -> Result<()> {
         let (configured, design) = self.pipeline_replay_input(dir)?;
         if !software_only {
@@ -138,7 +139,7 @@ impl Job<'_> {
             }
         }
         eprintln!("Pipeline legality, execution and replay passed.");
-        crate::verified(dir, !software_only, true, !self.cfg.no_rtl)
+        crate::verification(dir, !software_only, true, !self.cfg.no_rtl, basis)
     }
 
     fn pipeline_replay_input(&self, dir: &Path) -> Result<(Binding, super::Design)> {
