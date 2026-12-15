@@ -242,7 +242,28 @@ pub fn expansion(w: u32, live: u32, b: &Bdd, l: Id) -> Option<usize> {
         .ok()
         .map(|s| s.len())
 }
+/// Cost of a policy under which the program cannot be translated at all.
+/// Maximal values rank it last without an extra field in the search.
+pub const INFEASIBLE: (u64, usize) = (u64::MAX, usize::MAX);
+
+/// Whole-image virtualization replaces every word, including legal ones, and
+/// enters each body through an unconditional branch. Try the real emitter:
+/// the program may not need every encoding in the fixed basis. The probe
+/// address makes this an estimate. Translation rechecks each actual address.
+fn virtualizable(profile: &[Group], b: &Bdd, l: Id) -> bool {
+    let pc = TEXT + 4;
+    b.test(l, branch(14, pc, EXTRA))
+        && profile.iter().all(|group| {
+            Emit::new(b, l, pc, EXTRA, true)
+                .lower_with_guard(group.word, false)
+                .is_ok()
+        })
+}
+
+/// Estimated fetches and static words, or `INFEASIBLE`.
 pub fn estimate(profile: &[Group], b: &Bdd, l: Id, book: &Book) -> (u64, usize) {
+    // Snippets return, and may be entered, through unconditional branches.
+    let linkable = b.test(l, branch(14, TEXT + 4, EXTRA)) && b.test(l, branch(14, EXTRA, TEXT + 4));
     let mut cycles = 0;
     let mut size = 0;
     for group in profile {
@@ -250,25 +271,36 @@ pub fn estimate(profile: &[Group], b: &Bdd, l: Id, book: &Book) -> (u64, usize) 
         let extra = match group.replacement(b, l, book) {
             Replacement::Keep | Replacement::Single(_) => 0,
             Replacement::Learned(r) => {
+                if r.body.len() > 1 && !linkable {
+                    return INFEASIBLE;
+                }
                 let fetched = r.cost();
                 cycles += count.fetched + count.taken * (fetched - 1);
                 size += group.sites * fetched as usize;
                 continue;
             }
-            Replacement::Pair(_) => 3,
-            Replacement::Lower => match expansion(group.word, group.live, b, l) {
-                Some(words) => words,
-                // Treat a native lowering failure as whole-image virtualization,
-                // even when the instruction is cold.
-                None => {
-                    return profile.iter().fold((0, 0), |(cycles, size), g| {
-                        (
-                            cycles + 22 * g.frequency.fetched + g.frequency.loop_extra,
-                            size + 26 * g.sites,
-                        )
-                    });
+            Replacement::Pair(_) if !linkable => return INFEASIBLE,
+            // `translate` emits the pair only behind a legal predicated entry
+            // branch. Otherwise it uses the guarded lowering, so cost that.
+            Replacement::Pair(_) if b.test(l, branch(group.word >> 28, TEXT + 4, EXTRA)) => 3,
+            Replacement::Pair(_) | Replacement::Lower => {
+                match expansion(group.word, group.live, b, l) {
+                    Some(words) => words,
+                    // Treat a native lowering failure as whole-image virtualization,
+                    // even when the instruction is cold.
+                    None => {
+                        if !virtualizable(profile, b, l) {
+                            return INFEASIBLE;
+                        }
+                        return profile.iter().fold((0, 0), |(cycles, size), g| {
+                            (
+                                cycles + 22 * g.frequency.fetched + g.frequency.loop_extra,
+                                size + 26 * g.sites,
+                            )
+                        });
+                    }
                 }
-            },
+            }
         };
         cycles += count.fetched;
         if extra != 0 {
@@ -296,4 +328,95 @@ pub fn profile(p: &Program, run: &Run) -> Vec<Group> {
         group.sites += 1
     }
     map.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower;
+
+    fn group(word: u32) -> Group {
+        Group {
+            word,
+            live: 0xffff,
+            frequency: Frequency {
+                fetched: 10,
+                taken: 10,
+                loop_extra: 0,
+            },
+            sites: 1,
+            pairs: superopt::enumerate(word),
+        }
+    }
+    // LDMIA sp!, {sp, pc} writes both control destinations, so only the
+    // private register bank can lower it.
+    const VIRTUAL_ONLY: u32 = 0xe8bd_8000 | 1 << 13;
+
+    #[test]
+    fn fallback_cost_requires_a_legal_virtual_image() {
+        let mut b = Bdd::new();
+        let basis = lower::basis(&mut b);
+        let book = Book::default();
+        let profile = [group(VIRTUAL_ONLY), group(0xe080_1002)];
+        assert!(expansion(VIRTUAL_ONLY, 0xffff, &b, basis).is_none());
+        // Basis-preserving policies keep the established fallback charge.
+        assert_eq!(estimate(&profile, &b, basis, &book), (440, 52));
+
+        // Removing word loads breaks every virtual register read.
+        let load = b.cube(0x0c50_0000, 0x0410_0000);
+        let keep = b.not(load);
+        let legal = b.and(basis, keep);
+        assert_eq!(estimate(&profile, &b, legal, &book), INFEASIBLE);
+
+        // A missing basis word the program never needs is not a failure.
+        let byte_store = b.cube(0x0c50_0000, 0x0440_0000);
+        let keep = b.not(byte_store);
+        let legal = b.and(basis, keep);
+        assert_ne!(legal, basis);
+        assert_eq!(estimate(&profile, &b, legal, &book), (440, 52));
+    }
+
+    #[test]
+    fn snippets_require_unconditional_branches() {
+        let mut b = Bdd::new();
+        // ADD r1, r0, #0x101 needs two immediates and a trampoline.
+        let word = 0xe280_1f41;
+        let exact = b.cube(u32::MAX, word);
+        let legal = b.not(exact);
+        let profile = [group(word)];
+        let book = Book::default();
+        assert!(matches!(
+            profile[0].replacement(&b, legal, &book),
+            Replacement::Pair(_)
+        ));
+        assert_ne!(estimate(&profile, &b, legal, &book), INFEASIBLE);
+        let jump = b.cube(0xff00_0000, 0xea00_0000);
+        let keep = b.not(jump);
+        let legal = b.and(legal, keep);
+        assert_eq!(estimate(&profile, &b, legal, &book), INFEASIBLE);
+    }
+
+    #[test]
+    fn guarded_pairs_cost_the_guarded_lowering() {
+        let mut b = Bdd::new();
+        // ADDHI r1, r0, #0x101 with BHI excluded: `translate` cannot enter
+        // the pair conditionally, so it emits the guarded lowering.
+        let word = 0x8280_1f41;
+        let exact = b.cube(u32::MAX, word);
+        let bhi = b.cube(0xff00_0000, 0x8a00_0000);
+        let barred = b.or(exact, bhi);
+        let legal = b.not(barred);
+        let profile = [group(word)];
+        let book = Book::default();
+        assert!(matches!(
+            profile[0].replacement(&b, legal, &book),
+            Replacement::Pair(_)
+        ));
+        let words = expansion(word, 0xffff, &b, legal).unwrap();
+        assert!(words > 3);
+        assert_eq!(
+            estimate(&profile, &b, legal, &book),
+            (10 + 10 * words as u64, 1 + words)
+        );
+    }
 }

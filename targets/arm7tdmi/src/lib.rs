@@ -121,9 +121,73 @@ fn certified(isa: &mut Isa, p: &Policy, basis: Id) -> Result<Id> {
     );
     Ok(legal)
 }
+/// The one completeness check. A sufficient condition: every encoding of the
+/// constructive lowering basis is legal. All gates and reports derive from it.
 fn basis_available(isa: &mut Isa, legal: Id, basis: Id) -> bool {
     let bad = isa.b.not(legal);
     !isa.b.intersects(bad, basis)
+}
+/// Recheck a searched policy. Failure disqualifies only this candidate.
+fn admit(isa: &mut Isa, c: &search::Candidate, basis: Id) -> Result<Id> {
+    let legal = certified(isa, &c.policy, basis)?;
+    ensure!(
+        c.legal == legal,
+        "policy does not reproduce the searched encodings"
+    );
+    Ok(legal)
+}
+fn feasible(c: &search::Candidate) -> bool {
+    (c.estimated_cycles, c.estimated_words) != rewrite::INFEASIBLE
+}
+/// Order the feasible candidates for measurement, keeping their indices.
+fn shortlist(
+    candidates: &[search::Candidate],
+    cap: Option<f64>,
+    form_index: Option<usize>,
+) -> Vec<(usize, &search::Candidate)> {
+    let mut list: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| feasible(c))
+        .collect();
+    if let Some(cap) = cap {
+        // Preserve the unconstrained Pareto set for later comparisons.
+        list.sort_by(|(_, a), (_, b)| {
+            ((a.estimated_cycles as f64) > cap)
+                .cmp(&((b.estimated_cycles as f64) > cap))
+                .then_with(|| a.estimated_area.total_cmp(&b.estimated_area))
+                .then(a.estimated_cycles.cmp(&b.estimated_cycles))
+        });
+    }
+    // Give the lower-complexity fallback a measured trial before
+    // expensive policies with uncertain area and execution estimates.
+    if let Some(slot) = list.iter().position(|(i, _)| Some(*i) == form_index) {
+        list[..=slot].rotate_right(1);
+    }
+    list
+}
+/// True for failures of the environment rather than of one candidate: I/O,
+/// a missing or killed tool (`timeout` exits 124, the shell 126/127), an
+/// exhausted budget, or a missing binding. These abort `optimize`, so a broken
+/// setup cannot pass as a run whose finalists were all rejected.
+fn setup_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    err.chain().any(|e| e.is::<std::io::Error>())
+        || [
+            "time budget exhausted",
+            "execution deadline",
+            "missing legacy core binding",
+            "exit status: 124",
+            "exit status: 126",
+            "exit status: 127",
+        ]
+        .iter()
+        .any(|pattern| text.contains(pattern))
+}
+/// Record why a finalist was dropped. The search continues without it.
+fn reject(log: &mut Vec<Value>, i: usize, c: &search::Candidate, stage: &str, reason: &str) {
+    eprintln!("candidate {i} rejected at {stage}: {reason}");
+    log.push(json!({"trial":i,"stage":stage,"reason":reason,"policy":c.policy}));
 }
 fn read(path: &Path) -> Result<Policy> {
     let source = fs::read_to_string(path).with_context(|| path.display().to_string())?;
@@ -180,7 +244,7 @@ fn describe(out: &Path, p: &Policy, isa: &Isa, l: Id, basis: bool) -> Result<()>
     let basis_status = if basis {
         "The general lowering basis is available."
     } else {
-        "The hardware-only policy does not retain the general lowering basis."
+        "The policy does not retain the general lowering basis."
     };
     let mut md = format!(
         "# Restricted ARM ISA\n\n{basis_status} All matching exclusions apply.\n\n| Form | Availability |\n|---|---|\n"
@@ -469,11 +533,6 @@ impl Job<'_> {
         );
         db.save(self.cfg)?;
         write(&out.join("pareto.json"), &found.front)?;
-        let cap = self
-            .cfg
-            .max_slowdown
-            .map(|ratio| ratio * baseline.cycles as f64)
-            .unwrap_or(f64::INFINITY);
         let mut candidates = found.front.clone();
         let form_index = found.form_probe.as_ref().map(|probe| {
             if let Some(index) = candidates.iter().position(|c| c.legal == probe.legal) {
@@ -483,23 +542,21 @@ impl Job<'_> {
                 candidates.len() - 1
             }
         });
-        let mut shortlist: Vec<_> = candidates.iter().enumerate().collect();
-        if self.cfg.max_slowdown.is_some() {
-            // Preserve the unconstrained Pareto set for later comparisons.
-            shortlist.sort_by(|(_, a), (_, b)| {
-                ((a.estimated_cycles as f64) > cap)
-                    .cmp(&((b.estimated_cycles as f64) > cap))
-                    .then_with(|| a.estimated_area.total_cmp(&b.estimated_area))
-                    .then(a.estimated_cycles.cmp(&b.estimated_cycles))
-            });
+        let mut rejected = vec![];
+        for (i, c) in candidates.iter().enumerate().filter(|(_, c)| !feasible(c)) {
+            reject(
+                &mut rejected,
+                i,
+                c,
+                "estimate",
+                "no native or virtualized lowering",
+            );
         }
-        if let Some(index) = form_index {
-            // Give the lower-complexity fallback a measured trial before
-            // expensive policies with uncertain area and execution estimates.
-            if let Some(slot) = shortlist.iter().position(|(i, _)| *i == index) {
-                shortlist[..=slot].rotate_right(1);
-            }
-        }
+        let cap = self
+            .cfg
+            .max_slowdown
+            .map(|ratio| ratio * baseline.cycles as f64);
+        let shortlist = shortlist(&candidates, cap, form_index);
         // Re-rank a shortlist using actual linked executions and matched ABC maps.
         let mut trials = vec![];
         let mut measured = vec![];
@@ -516,10 +573,10 @@ impl Job<'_> {
             deadline: self.deadline - Duration::from_secs(reserve),
             started: self.started,
         };
-        for (trial, (i, c)) in shortlist
+        let mut trial = 0;
+        for (i, c) in shortlist
             .into_iter()
             .filter(|(_, c)| pipeline.is_none() || c.legal != reference_isa)
-            .enumerate()
         {
             if measured.len() == 5 || (pipeline.is_none() && trial == 5) {
                 break;
@@ -528,14 +585,21 @@ impl Job<'_> {
             if (pipeline.is_some() || trial > 0) && time.as_secs() < 12 {
                 break;
             }
+            let l = match admit(isa, c, basis) {
+                Ok(l) => l,
+                Err(err) => {
+                    // Nothing was measured, so leave the trial slot available.
+                    reject(&mut rejected, i, c, "completeness", &err.to_string());
+                    continue;
+                }
+            };
+            trial += 1;
             let dir = out.join(format!("trial-{i}"));
             fs::create_dir_all(&dir)?;
-            let l = certified(isa, &c.policy, basis)?;
-            ensure!(c.legal == l);
             let sw = match trial_job.translate(&dir, isa, l, &p, &baseline, &db.book) {
                 Ok(sw) => sw,
                 Err(err) => {
-                    eprintln!("candidate {i}: {err}");
+                    reject(&mut rejected, i, c, "software", &err.to_string());
                     continue;
                 }
             };
@@ -552,13 +616,21 @@ impl Job<'_> {
             let hw = if let Some(model) = &pipeline {
                 match trial_job.pipeline_trial(model, &dir, isa, l) {
                     Ok(hw) => hw,
+                    Err(err) if setup_error(&err) => return Err(err),
                     Err(err) => {
-                        eprintln!("pipeline candidate {i}: {err}");
+                        reject(&mut rejected, i, c, "hardware", &err.to_string());
                         continue;
                     }
                 }
             } else {
-                self.hardware(&dir, core.as_ref().unwrap(), isa, l)?
+                match self.hardware(&dir, core.as_ref().unwrap(), isa, l) {
+                    Ok(hw) => hw,
+                    Err(err) if setup_error(&err) => return Err(err),
+                    Err(err) => {
+                        reject(&mut rejected, i, c, "hardware", &err.to_string());
+                        continue;
+                    }
+                }
             };
             let mut cycles = sw["cycles"].as_u64().unwrap();
             let mut reference_cycles = baseline.cycles;
@@ -579,8 +651,9 @@ impl Job<'_> {
                             cycles = measured;
                             measured_cycles = Some(json!({"original":n,"restricted":measured}));
                         }
+                        Err(err) if setup_error(&err) => return Err(err),
                         Err(err) => {
-                            eprintln!("pipeline gate candidate {i}: {err}");
+                            reject(&mut rejected, i, c, "gate simulation", &err.to_string());
                             write(&dir.join("gate-failure.json"), &err.to_string())?;
                             continue;
                         }
@@ -614,6 +687,7 @@ impl Job<'_> {
                 trials.push((objective, words, i, item, dir));
             }
         }
+        write(&out.join("rejected.json"), &rejected)?;
         // Keep the original as an explicit fallback for failed or slower trials.
         {
             let dir = out.join("reference");
@@ -650,12 +724,17 @@ impl Job<'_> {
                 self.deadline,
             )?;
         }
+        // Candidates that reached the final ranking and then failed a check.
+        let mut final_rejects = 0;
         for (_, _, i, mut item, dir) in trials {
             let (policy, legal) = if let Some(c) = candidates.get(i) {
                 if let Some(core) = &core {
                     eprintln!("Proving trial {i} against original state boundaries");
                     if let Err(e) = self.prove(&dir, isa, c.legal, core) {
-                        eprintln!("{e}");
+                        // A failed proof stays on record with its policy.
+                        reject(&mut rejected, i, c, "proof", &e.to_string());
+                        write(&out.join("rejected.json"), &rejected)?;
+                        final_rejects += 1;
                         continue;
                     }
                 }
@@ -688,6 +767,11 @@ impl Job<'_> {
                     Err(e) => {
                         eprintln!("gate simulation failed: {e}");
                         write(&dir.join("gate-failure.json"), &e.to_string())?;
+                        if let Some(c) = candidates.get(i) {
+                            reject(&mut rejected, i, c, "final gate simulation", &e.to_string());
+                            write(&out.join("rejected.json"), &rejected)?;
+                            final_rejects += 1;
+                        }
                         continue;
                     }
                 }
@@ -716,7 +800,8 @@ impl Job<'_> {
                 }
             }
             program::disasm(out)?;
-            describe(out, &policy, isa, legal, true)?;
+            let has_basis = basis_available(isa, legal, basis);
+            describe(out, &policy, isa, legal, has_basis)?;
             item["baseline_mapped_area"] = json!(area);
             item["evaluated"] = json!(found.evaluated);
             item["search_seconds"] = json!(search_seconds);
@@ -763,19 +848,31 @@ impl Job<'_> {
                 if self.cfg.no_rtl { "skipped" } else { "passed" },
                 sw["stoke_sites"]
             );
+            // Say plainly when no restricted design survived its checks.
+            let finalist_rejects = rejected.iter().filter(|r| r["stage"] != "estimate").count();
+            let report = if i < candidates.len() || finalist_rejects == 0 {
+                report
+            } else if measured.len() - 1 == final_rejects {
+                format!(
+                    "{report}\nEvery finalist was rejected ({finalist_rejects} rejections, see rejected.json). The original core and program are reported.\n"
+                )
+            } else {
+                format!(
+                    "{report}\nThe original design was selected. {finalist_rejects} finalist rejections are listed in rejected.json.\n"
+                )
+            };
+            item["rejected_finalists"] = json!(finalist_rejects);
             item["max_slowdown"] = json!(self.cfg.max_slowdown);
             item["seconds"] = json!(self.started.elapsed().as_secs_f64());
             fs::write(out.join("report.md"), &report)?;
             println!("{report}");
             write(&out.join("metrics.json"), &item)?;
-            return verified(out, true, true, !self.cfg.no_rtl);
+            return verification(out, true, true, !self.cfg.no_rtl, has_basis);
         }
         bail!("no finalist passed both execution and hardware verification within the budget")
     }
 }
-fn verified(out: &Path, hardware: bool, software: bool, gates: bool) -> Result<()> {
-    verification(out, hardware, software, gates, true)
-}
+/// `basis` is the result of `basis_available`, not an assumption of the caller.
 fn verification(
     out: &Path,
     hardware: bool,
@@ -821,11 +918,12 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Action::Inspect { policy } => {
             let p = read(policy)?;
             let legal = isa.restrict(&p)?;
+            let has_basis = basis_available(&mut isa, legal, basis);
             let barred = isa.b.not(legal);
             let missing = isa.b.and(basis, barred);
             println!(
                 "{}",
-                json!({"legal_words":isa.b.count(legal),"basis_certified":missing==0,
+                json!({"legal_words":isa.b.count(legal),"basis_certified":has_basis,
                 "missing_basis_words":isa.b.count(missing)})
             );
             Ok(())
@@ -858,8 +956,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             } else {
                 certified(&mut isa, &pol, basis)?
             };
+            let has_basis = basis_available(&mut isa, l, basis);
             if cfg.pipeline_binding.is_some() {
-                let has_basis = basis_available(&mut isa, l, basis);
                 let hw = job.pipeline_specialize(out, &mut isa, l, application.as_deref())?;
                 describe(out, &pol, &isa, l, has_basis)?;
                 write(&out.join("metrics.json"), &hw)?;
@@ -886,14 +984,15 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 remaining(job.deadline)?.min(30)
             )?);
             job.prove(out, &isa, l, &core)?;
-            describe(out, &pol, &isa, l, true)?;
+            describe(out, &pol, &isa, l, has_basis)?;
             write(&out.join("metrics.json"), &hw)?;
             println!("{hw}");
-            verified(out, true, false, false)
+            verification(out, true, false, false, has_basis)
         }
         Action::Rewrite { policy, input } => {
             let pol = read(policy)?;
             let l = certified(&mut isa, &pol, basis)?;
+            let has_basis = basis_available(&mut isa, l, basis);
             let (_, stats) = job.rewrite_application(input, &isa, l)?;
             if let Some(binding) = &cfg.pipeline_binding {
                 write(
@@ -901,10 +1000,10 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     &pipeline::Binding::load(binding)?,
                 )?;
             }
-            describe(out, &pol, &isa, l, true)?;
+            describe(out, &pol, &isa, l, has_basis)?;
             write(&out.join("metrics.json"), &stats)?;
             println!("{stats}");
-            verified(out, false, true, false)
+            verification(out, false, true, false, has_basis)
         }
         Action::Verify {
             directory,
@@ -937,14 +1036,14 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     == tailor_core::pipeline::monitor(&isa.b, l),
                 "instruction monitor does not match policy"
             );
+            let has_basis = basis_available(&mut isa, l, basis);
             if pipeline_hardware_only {
-                let has_basis = basis_available(&mut isa, l, basis);
                 return job.pipeline_verify_specialization(directory, &isa, l, has_basis);
             }
             if hardware_only {
                 job.replay_legacy_hardware(directory, &mut isa, l)?;
                 println!("Constrained hardware equivalence and remapping passed.");
-                return verified(directory, true, false, false);
+                return verification(directory, true, false, false, has_basis);
             }
             let p = Program::load(&directory.join("application_original.elf"))?;
             let q = Program::load(&directory.join("application_rewritten.elf"))?;
@@ -983,6 +1082,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     &original,
                     &metrics,
                     *software_only,
+                    has_basis,
                 );
             }
             if let Some(cap) = metrics["max_slowdown"].as_f64() {
@@ -1006,7 +1106,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     }
                 }
                 println!("Software legality, proof replay and execution passed.");
-                return verified(directory, false, true, !cfg.no_rtl);
+                return verification(directory, false, true, !cfg.no_rtl, has_basis);
             }
             job.replay_legacy_hardware(directory, &mut isa, l)?;
             let src = directory.join("core_specialized.v");
@@ -1034,7 +1134,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 )?;
             }
             println!("Legality, execution, constrained hardware equivalence and remapping passed.");
-            verified(directory, true, true, !cfg.no_rtl)
+            verification(directory, true, true, !cfg.no_rtl, has_basis)
         }
     }
 }
@@ -1118,6 +1218,76 @@ mod tests {
             )?)
             .is_err()
         );
+        Ok(())
+    }
+    #[test]
+    fn bad_candidates_are_dropped_individually() -> Result<()> {
+        struct Costs(Id);
+        impl search::Feedback for Costs {
+            fn estimate(&self, b: &bdd::Bdd, legal: Id) -> (u64, usize) {
+                // Without a sample of the basis, report an impossible rewrite.
+                if b.intersects(legal, self.0) {
+                    (1000, 100)
+                } else {
+                    rewrite::INFEASIBLE
+                }
+            }
+        }
+        let mut isa = arm();
+        let basis = lower::basis(&mut isa.b);
+        // LDR r0, [r12, r1] belongs to `mem_reg`, a whole-form gene.
+        let load = isa.b.cube(u32::MAX, 0xe79c_0001);
+        // An empty required set (basis 0) disables the gene filter, so the
+        // search proposes incomplete policies. Keep form and field-value
+        // genes (some of which remove basis words). Bit and scoped genes
+        // would push the rule count past the 128-bit genome.
+        isa.def.search.bits.clear();
+        isa.def.search.scoped_forms.clear();
+        let found = search::run(
+            &mut isa,
+            0,
+            |b, l| b.count(l) as f64,
+            &mut Costs(load),
+            None,
+            false,
+            1,
+            // Later generations combine value genes into incomplete policies.
+            // Stagnation ends the seeded search well before this bound.
+            Instant::now() + Duration::from_secs(2),
+        )?;
+        let front = &found.front;
+        assert!(front.iter().any(|c| !feasible(c)));
+        for cap in [None, Some(1200.), Some(f64::MAX)] {
+            let list = shortlist(front, cap, None);
+            assert!(!list.is_empty() && list.iter().all(|(_, c)| feasible(c)));
+            // An infeasible form probe must not displace a real candidate.
+            let bad = front.iter().position(|c| !feasible(c));
+            assert_eq!(list.len(), shortlist(front, cap, bad).len());
+            let (last, _) = *list.last().unwrap();
+            assert_eq!(shortlist(front, cap, Some(last))[0].0, last);
+        }
+        let mut log = vec![];
+        for (i, c) in front.iter().enumerate() {
+            match admit(&mut isa, c, basis) {
+                Ok(legal) => assert!(basis_available(&mut isa, legal, basis)),
+                Err(e) => reject(&mut log, i, c, "completeness", &e.to_string()),
+            }
+        }
+        assert!(!log.is_empty());
+        assert!(log.iter().all(|r| r["policy"]["exclude"].is_array()));
+        Ok(())
+    }
+    #[test]
+    fn verification_reports_the_supplied_completeness_result() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tailor-basis-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        for basis in [true, false] {
+            verification(&dir, true, true, true, basis)?;
+            let saved: Value = serde_json::from_slice(&fs::read(dir.join("verification.json"))?)?;
+            assert_eq!(saved["basis_certified"], basis);
+            assert_eq!(saved["complete"], true);
+        }
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
     #[test]
