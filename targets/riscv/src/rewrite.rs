@@ -1,5 +1,7 @@
 //! Address-stable lowering of RV32 arithmetic and direct conditions.
 //! Stubs save scratch state and retain the original control destinations.
+//! A scratch register that is dead after the original instruction (see
+//! `crate::liveness`) is neither saved nor restored.
 use crate::{
     isa::{self, Op, imm_b, imm_i, rd, rs1, rs2},
     program::{EXTRA, NOP, Program},
@@ -63,6 +65,8 @@ struct Code<'a> {
     // Inputs that must be read from their entry values after an earlier
     // operand copy could have overwritten them.
     reloads: u32,
+    // First local branch that could not be encoded. Reported by `stub`.
+    fault: Option<anyhow::Error>,
 }
 
 impl Additive for Code<'_> {
@@ -241,10 +245,16 @@ impl Code<'_> {
     }
     fn patch(&mut self, at: usize, to: usize) {
         if self.words[at] == 0x6f {
-            self.words[at] = jump(at as u32 * 4, to as u32 * 4).expect("local snippet JAL range");
+            match jump(at as u32 * 4, to as u32 * 4) {
+                Ok(word) => self.words[at] = word,
+                Err(e) => _ = self.fault.get_or_insert(e),
+            }
         } else {
             let b = ((to as i32 - at as i32) * 4) as u32;
-            debug_assert!((-4096..4096).contains(&(b as i32)));
+            if !(-4096..4096).contains(&(b as i32)) {
+                self.fault
+                    .get_or_insert_with(|| anyhow::anyhow!("stub branch {b:#x} out of range"));
+            }
             self.words[at] |= ((b >> 12) & 1) << 31
                 | ((b >> 5) & 63) << 25
                 | ((b >> 1) & 15) << 8
@@ -369,11 +379,22 @@ impl Code<'_> {
     }
 }
 
-fn stub(word: u32, op: Op, pc: u32, base: u32, legal: &dyn Fn(u32) -> bool) -> Result<Vec<u32>> {
+/// Lower `word` at `pc` into a stub placed at `base`. `dead` holds the
+/// registers (bit n = xn) that are dead after `pc` on every path; those are
+/// clobbered without a restore. Pass 0 to preserve every scratch register.
+fn stub(
+    word: u32,
+    op: Op,
+    pc: u32,
+    base: u32,
+    dead: u32,
+    legal: &dyn Fn(u32) -> bool,
+) -> Result<Vec<u32>> {
     let mut c = Code {
         words: vec![],
         legal,
         reloads: 0,
+        fault: None,
     };
     let dest = rd(word);
     if matches!(op, Op::Lui | Op::Auipc) {
@@ -427,12 +448,15 @@ fn stub(word: u32, op: Op, pc: u32, base: u32, legal: &dyn Fn(u32) -> bool) -> R
     // Infer spills from the generated instructions. The prologue saves
     // entry operands and clobbered scratch, and writes to the guest
     // destination remain visible. Each scratch register has a fixed slot.
+    // Registers dead after `pc` need no save or restore. Both exits of a
+    // branch stub are successors of `pc`, so one mask covers both. An operand
+    // reloaded from its slot is still stored, since reloads read entry values.
     let clobbered = c
         .words
         .iter()
         .filter(|w| matches!(*w & 0x7f, 0x03 | 0x13 | 0x33))
         .fold(0_u32, |mask, &w| mask | 1 << rd(w));
-    let preserve = out_reg.map_or(clobbered, |d| clobbered & !(1 << d));
+    let preserve = out_reg.map_or(clobbered, |d| clobbered & !(1 << d)) & !dead;
     let mut head = vec![];
     let mut restore = vec![];
     for (slot, reg) in SCRATCH.into_iter().chain(EXTRA_SCRATCH).enumerate() {
@@ -463,14 +487,18 @@ fn stub(word: u32, op: Op, pc: u32, base: u32, legal: &dyn Fn(u32) -> bool) -> R
             pc.wrapping_add(imm_b(word)),
         )?);
     }
+    if let Some(fault) = c.fault {
+        return Err(fault);
+    }
     head.extend(c.words);
     Ok(head)
 }
 
-/// Estimate static expansion using the same emitter. Runtime for variable
-/// shifts and M loops is still estimated from their instruction family.
-pub fn expansion(word: u32, op: Op, bdd: &Bdd, legal: Id) -> Option<usize> {
-    stub(word, op, crate::program::ENTRY, EXTRA, &|w| {
+/// Estimate static expansion using the same emitter and the same dead mask
+/// as `emit`, so the word count is exact. Runtime for variable shifts and M
+/// loops is still estimated from their instruction family.
+pub fn expansion(word: u32, op: Op, dead: u32, bdd: &Bdd, legal: Id) -> Option<usize> {
+    stub(word, op, crate::program::ENTRY, EXTRA, dead, &|w| {
         bdd.test(legal, w)
     })
     .ok()
@@ -533,6 +561,7 @@ pub fn emit(
     let mut stubs = vec![];
     let mut direct = Replacements::new();
     let mut unsuccessful = std::collections::BTreeSet::new();
+    let dead = crate::liveness::dead_after(&program.code)?;
     for (&pc, &word) in &program.code {
         if bdd.test(legal, word) {
             continue;
@@ -567,13 +596,14 @@ pub fn emit(
         } else {
             ensure!(
                 has_fallback(word, op) && pc < EXTRA,
-                "no RV lowering for {op:?} at {pc:#x}"
+                "no RV lowering for {op:?} ({word:08x}) at {pc:#x}"
             );
             let base = EXTRA + 4 * stubs.len() as u32;
-            let code = stub(word, op, pc, base, &|w| bdd.test(legal, w))?;
+            let code = stub(word, op, pc, base, dead[&pc], &|w| bdd.test(legal, w))
+                .with_context(|| format!("cannot lower {op:?} ({word:08x}) at {pc:#x}"))?;
             ensure!(
                 code.iter().all(|&w| bdd.test(legal, w)),
-                "RV software basis is absent"
+                "RV software basis is absent for {op:?} ({word:08x}) at {pc:#x}"
             );
             stubs.extend(code);
             jump(pc, base)?
@@ -613,7 +643,7 @@ mod tests {
             ] {
                 let word = r(f, 1, dest, a, b);
                 let op = isa::decode(word).unwrap();
-                let code = stub(word, op, ENTRY, EXTRA, &|w| isa::in_basis(w))?;
+                let code = stub(word, op, ENTRY, EXTRA, 0, &|w| isa::in_basis(w))?;
                 assert!(code.iter().all(|&w| isa::in_basis(w)));
                 let mut image =
                     BTreeMap::from([(ENTRY, jump(ENTRY, EXTRA)?), (ENTRY + 4, 0x0041a223)]);
@@ -667,7 +697,7 @@ mod tests {
             let fall = 0x0041a223; // sw x4,4(x3)
             let taken = 0x0121a223; // sw x18,4(x3)
             let original = BTreeMap::from([(ENTRY, word), (ENTRY + 4, fall), (ENTRY + 8, taken)]);
-            let code = stub(word, op, ENTRY, EXTRA, &isa::in_basis)?;
+            let code = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
             assert!(code.iter().all(|&w| isa::in_basis(w)));
             let mut rewritten = original.clone();
             rewritten.insert(ENTRY, jump(ENTRY, EXTRA)?);
@@ -689,6 +719,44 @@ mod tests {
                     assert!(old.same(&new), "{op:?} {a:08x} {b:08x}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A DIVU stub after which most scratch registers are overwritten. Only
+    /// LO (x28) survives, so it must still be saved and restored.
+    #[test]
+    fn dead_scratch_is_not_spilled_and_live_scratch_is() -> Result<()> {
+        let word = r(5, 1, 8, 9, 13); // divu x8,x9,x13
+        let op = isa::decode(word).unwrap();
+        let mut original = BTreeMap::from([(ENTRY, word)]);
+        let overwritten = [A, B, AH, SA, SB, X, P, Q, R, T, HI, TMP, N];
+        for (k, &reg) in overwritten.iter().enumerate() {
+            original.insert(ENTRY + 4 * (k as u32 + 1), i(0x13, 0, reg, 0, 0));
+        }
+        let tail = ENTRY + 4 * (overwritten.len() as u32 + 1);
+        original.insert(tail, r(0, 0, LO, LO, 8)); // add x28,x28,x8
+        original.insert(tail + 4, 0x01c1a223); // sw x28,4(x3): exit status
+        let dead = crate::liveness::dead_after(&original)?[&ENTRY];
+        let lean = stub(word, op, ENTRY, EXTRA, dead, &isa::in_basis)?;
+        let full = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
+        assert!(lean.len() < full.len(), "{} vs {}", lean.len(), full.len());
+        // LO is slot 3. A (slot 0) is clobbered but dead.
+        assert!(lean.contains(&store(LO, 12)) && lean.contains(&i(3, 2, LO, SP, 12)));
+        assert!(!lean.contains(&store(A, 0)) && full.contains(&store(A, 0)));
+
+        let mut rewritten = original.clone();
+        rewritten.insert(ENTRY, jump(ENTRY, EXTRA)?);
+        rewritten.extend((0..).map(|k| EXTRA + 4 * k).zip(lean));
+        let end = Instant::now() + Duration::from_secs(15);
+        for (x, y) in [(7, 2), (0x80000000, 3), (5, 0), (u32::MAX, u32::MAX)] {
+            let mut regs = std::array::from_fn(|n| n as u32 * 97);
+            (regs[9], regs[13], regs[3], regs[SP]) = (x, y, UART, 0x1ff000);
+            let old = machine::run_image(&original, vec![0; RAM], regs, 8000, end)?;
+            let new = machine::run_image(&rewritten, vec![0; RAM], regs, 8000, end)?;
+            // Every dead register is overwritten before the exit, so the
+            // final states agree in full.
+            assert!(old.same(&new) && old.regs == new.regs, "{x:08x} {y:08x}");
         }
         Ok(())
     }

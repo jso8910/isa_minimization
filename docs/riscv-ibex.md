@@ -109,7 +109,25 @@ which remain legal only where the program contains them. A policy without
 `sw rs2, imm(x2)` is rejected. `cargo test -p tailor-riscv lowering_rules`
 checks that, and `cargo test -p tailor-riscv every_fallback` checks that
 every stub lowers using only the rule encodings. The rules do not model
-register pressure; stubs spill every scratch register they touch.
+register pressure; stubs spill the scratch registers they touch, except
+those dead after the original instruction.
+
+Spill elision uses `tailor_core::liveness` over the original image
+(`targets/riscv/src/liveness.rs`). Register reads and writes come from the
+RV32IM definitions via `effect_analysis`; control comes from the encoding.
+x0 is untracked. JAL with a link is a call analyzed through its callee,
+JALR with a link is an indirect call, and other JALRs (returns), ECALL,
+EBREAK, undecodable words and edges leaving the text make every register
+live. No ABI is assumed. A scratch register dead on every successor of the
+site is neither saved nor restored. An operand reloaded from its slot is
+still stored. This is sound because each stub only clobbers registers that
+the original program overwrites before reading, so other stubs see the same
+liveness. With no dead scratch the stub is unchanged. The search estimate
+prices each (word, dead set) pair with the same emitter, so static stub
+sizes in the estimate match the rewrite. Tests: `cargo test -p
+tailor-riscv liveness` (lifting against hand-written effects) and
+`dead_scratch` (shorter stub, live scratch kept, interpreter equivalence).
+Unsupported sites fail with the operation, word and address.
 `--legacy-search` restores the old fixed-preset `search::run`, which keeps
 the whole `basis_mask` basis legal, for comparison. `search.json` names
 the search used and lists rejected and infeasible counts.

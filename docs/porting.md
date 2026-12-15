@@ -77,6 +77,10 @@ Blocks reflect static edges only. Indirect jumps can still enter at any
 address the program takes, so a rewrite that spans several instructions must
 handle those entries. Test a new lifting with `cargo test -p tailor-core
 liveness` as a template. Its RV32-like example covers JAL, JALR and ECALL.
+The RISC-V port lifts its program this way in
+`targets/riscv/src/liveness.rs`, taking register effects from its
+definitions through `effect_analysis`; its fallback stubs skip spills of
+scratch registers dead after the site.
 
 ## New core, same ISA
 

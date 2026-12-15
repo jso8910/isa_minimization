@@ -3,6 +3,7 @@
 mod board;
 pub mod definitions;
 mod isa;
+mod liveness;
 mod machine;
 mod program;
 mod rewrite;
@@ -644,7 +645,7 @@ impl Job<'_> {
         if anchor != isa.base || !self.config.has_m() {
             model.propose(&mut isa.b, anchor, &hw.lib, self.discovery_deadline())?;
         }
-        let mut feedback = Profile::new(&original.code, &before);
+        let mut feedback = Profile::new(&original.code, &before)?;
         // The search compares absolute estimated instruction counts.
         let instruction_cap = cap * before.instructions as f64;
         let selected = if legacy_search {
@@ -887,26 +888,29 @@ struct Uses {
     visits: u64,
 }
 
-/// Lowering cost depends only on the word, so each distinct word is priced once.
+/// Lowering cost depends only on the word and on the registers dead after
+/// the site, which `rewrite::emit` uses to drop spills. Each distinct pair
+/// is priced once.
 struct Profile {
     instructions: u64,
     words: usize,
-    uses: BTreeMap<u32, Uses>,
+    uses: BTreeMap<(u32, u32), Uses>,
 }
 
 impl Profile {
-    fn new(code: &BTreeMap<u32, u32>, run: &machine::Run) -> Self {
+    fn new(code: &BTreeMap<u32, u32>, run: &machine::Run) -> Result<Self> {
+        let dead = liveness::dead_after(code)?;
         let mut uses = BTreeMap::<_, Uses>::new();
         for (pc, &word) in code {
-            let entry = uses.entry(word).or_default();
+            let entry = uses.entry((word, dead[pc])).or_default();
             entry.sites += 1;
             entry.visits += run.visits.get(pc).copied().unwrap_or(0);
         }
-        Self {
+        Ok(Self {
             instructions: run.instructions,
             words: code.len(),
             uses,
-        }
+        })
     }
 }
 
@@ -914,7 +918,7 @@ impl Feedback for Profile {
     fn estimate(&self, b: &Bdd, legal: Id) -> (u64, usize) {
         let mut instructions = self.instructions;
         let mut words = self.words;
-        for (&word, uses) in &self.uses {
+        for (&(word, dead), uses) in &self.uses {
             if b.test(legal, word) {
                 continue;
             }
@@ -924,7 +928,7 @@ impl Feedback for Profile {
             let Some(op) = isa::decode(word).filter(|op| rewrite::has_fallback(word, *op)) else {
                 return (u64::MAX, usize::MAX);
             };
-            let Some(static_words) = rewrite::expansion(word, op, b, legal) else {
+            let Some(static_words) = rewrite::expansion(word, op, dead, b, legal) else {
                 return (u64::MAX, usize::MAX);
             };
             let dynamic = match op {
@@ -1035,7 +1039,7 @@ mod tests {
                 continue;
             }
             assert!(
-                rewrite::expansion(word, op, &isa.b, floor).is_some(),
+                rewrite::expansion(word, op, 0, &isa.b, floor).is_some(),
                 "{op:?} {word:08x} needs a word outside the rules"
             );
             checked += 1;
@@ -1060,13 +1064,13 @@ mod tests {
             data: vec![],
             regs: [0; 32],
         };
-        let profile = Profile::new(&code, &run);
+        let profile = Profile::new(&code, &run)?;
         assert_eq!(profile.estimate(&isa.b, isa.base), (1000, 5));
         let policy =
             serde_json::from_value(json!({"exclude": [{"form": "mul"}, {"form": "div"}]}))?;
         let legal = isa.restrict(&policy)?;
         let size =
-            |word| rewrite::expansion(word, isa::decode(word).unwrap(), &isa.b, legal).unwrap();
+            |word| rewrite::expansion(word, isa::decode(word).unwrap(), 0, &isa.b, legal).unwrap();
         let (m, d) = (size(mul), size(lone));
         assert_eq!(
             profile.estimate(&isa.b, legal),
