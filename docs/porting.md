@@ -46,7 +46,9 @@ predicate decision trees. The target still owns flag, register and memory
 effects. See [fallback bases](fallback-basis.md).
 
 `tailor_core::capability` can check for alternative lowering paths in place of
-one fixed basis. No target uses it yet. Read its
+one fixed basis. RISC-V `optimize` uses it with `search::explore`
+(`isa::lowering_rules`, required words for unreplaceable program words, fixed
+register fields). Read its
 [soundness conditions](fallback-basis.md#checking-for-alternatives) before
 writing rules.
 

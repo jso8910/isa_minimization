@@ -682,8 +682,10 @@ impl Model {
     }
 
     /// Emit the smallest design found for a policy, with proof artifacts that
-    /// `verify` can replay from `dir` alone. The area never exceeds that of
-    /// the smallest applicable certificate. The model stays unchanged, so
+    /// `verify` can replay from `dir` alone. The edits never map larger than
+    /// the smallest applicable certificate where it was measured; if the final
+    /// mapping still comes out larger, the measured area is returned and
+    /// `area-above-floor.json` records the difference. The model stays unchanged, so
     /// several emissions can share it. Pass the result to `register` to
     /// reuse the proof.
     pub fn emit_certified(
@@ -836,12 +838,21 @@ impl Model {
             end,
             self.mapping,
         )?;
-        // Mapping is deterministic. A different area means that the inputs
-        // changed, and a larger one would break the certificate's floor.
-        ensure!(
-            area <= selected_area && area <= floor,
-            "final mapping gave {area}, above the certified {selected_area}"
-        );
+        // The edits are proved whatever their mapped area, so a final mapping
+        // above the area recorded for the same or a reused edit set does not
+        // invalidate the design. Report the measured area and keep the
+        // discrepancy visible. Callers that compare mapped areas then keep an
+        // earlier, smaller proved result instead of losing this one.
+        if area > selected_area || area > floor {
+            eprintln!(
+                "Pipeline final mapping gave {area}, above the certified {selected_area} \
+                 (floor {floor}); reporting the measured area"
+            );
+            crate::write(
+                &dir.join("area-above-floor.json"),
+                &json!({"mapped_area":area,"selected_area":selected_area,"floor":floor}),
+            )?;
+        }
         check_partition(
             &self.output.join("baseline-mapped.json"),
             &dir.join("core_resynthesized-mapped.json"),

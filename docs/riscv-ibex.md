@@ -89,13 +89,52 @@ stack frame. The integer division sequence handles signed overflow and
 division by zero. `rewrite-witnesses.json` records the STOKE replacements
 so verification can check the exact output independent of search timing.
 
-The GA preserves the base integer lowering basis and uses profiled visit
-counts and approximate expansion costs. The slowdown cap bounds the
-estimated instruction count during search. Infeasible designs are dropped.
+`optimize` searches with `search::explore` over per-field patterns, form
+toggles and presets (see [design](design.md)). The program's words seed the
+program minimum. Required words stay legal in every candidate: the NOP and
+every program word the rewriter has no stub for (loads, stores, JAL, JALR,
+ADDI, system and fence words, and any word placed in the snippet region).
+In-place and STOKE replacements are not relied on. Register fields `rd`,
+`rs1` and `rs2` get no pattern genes, because stubs use guest registers
+natively; presets may still restrict them.
+
+A candidate is viable when `isa::lowering_rules` (solved by
+`capability.rs`) derives every capability the stubs use. The stub emitter
+has one fallback per operation, so the rules state exactly the fixed
+primitives it can emit: ADDI, ADD, AND, SRL with any operands, `xori rd,
+rs1, -1`, BEQ, JAL with `rd = x0`, and LW/SW based on x2 (spill slots).
+This is the old fixed basis minus encodings only the guest program uses
+(JALR, linking JAL, byte/half and non-SP memory access, ECALL, EBREAK),
+which remain legal only where the program contains them. A policy without
+`sw rs2, imm(x2)` is rejected. `cargo test -p tailor-riscv lowering_rules`
+checks that, and `cargo test -p tailor-riscv every_fallback` checks that
+every stub lowers using only the rule encodings. The rules do not model
+register pressure; stubs spill every scratch register they touch.
+`--legacy-search` restores the old fixed-preset `search::run`, which keeps
+the whole `basis_mask` basis legal, for comparison. `search.json` names
+the search used and lists rejected and infeasible counts.
+
+Measured on Embench `statemate` (RV32IM, `--budget 1200
+--resource-proof-seconds 310 --pipeline-mapping fast --max-slowdown 1.2`):
+the search evaluated 2,015 genomes (1,221 nonviable) and converged. All
+three finalists were proved by taint and passed software and gate checks.
+The selected design maps to 25,343.15 (legal baseline 31,715.712), with
+11,657,038 gate cycles before and after. `verify` replayed the proof and
+gate simulation. Before this search the same run fell back to the legal
+baseline.
+
+The search uses profiled visit counts and approximate expansion costs. The
+slowdown cap bounds the estimated instruction count during search.
+Infeasible designs are dropped.
 Measured trials start with the smallest whole-form policy under the cap,
 then follow estimated area, with estimates over the cap last. Up to three
 designs reach proof and mapping. Finalists are rewritten before
-mapping. A rewrite is rejected early if it executes more instructions than
+mapping. Each proved finalist is registered with the pipeline model
+(`Model::register`), so a later, stricter finalist starts from its
+certificate and only rechecks what the subset relation strengthens. If a
+stricter policy's final mapping comes out larger than the reused
+certificate, the measured area is reported, `area-above-floor.json`
+records the difference, and the smaller earlier result stays selected. A rewrite is rejected early if it executes more instructions than
 the cap allows in original gate cycles. This is sound because the board
 grants at most one 32-bit instruction fetch per cycle. With `--no-rtl`, the
 cap applies to instruction counts. Each rejected design keeps its reason in
@@ -104,9 +143,9 @@ ordering. The selected image and the original must agree on output, exit
 status and data/heap memory. Wider application-specific policies can pass
 hardware specialization even when the software translator cannot lower a
 site. The smaller fallback covers M, arithmetic and logic, direct predicates,
-and PC-relative constants. It preserves native memory widths and trap
-encodings. Removing an encoding outside these fallbacks can make
-rewriting fail. See [fallback bases and measurements](fallback-basis.md).
+and PC-relative constants. Removing an encoding outside these fallbacks
+that the program uses can make rewriting fail, which the required words
+prevent during search. See [fallback bases and measurements](fallback-basis.md).
 
 ## Hardware
 

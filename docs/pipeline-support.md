@@ -193,8 +193,11 @@ edits. If it fails, the emission fails. The log is saved in
 
 Emission starts from the smallest certificate that covers the policy and then
 tries further edits under the exact policy. If those fail, it emits the
-certificate's edits. The mapped area therefore never exceeds that of the
-certificate, and a larger final map is an error.
+certificate's edits. Further edits are kept only if they map smaller, so
+the final map should not exceed the certificate. If it does anyway, the
+edits are still proved: emission reports the measured area, records it with
+the certificate and selected areas in `area-above-floor.json`, and warns.
+A caller that compares mapped areas then keeps a smaller earlier result.
 
 `pipeline-proof.json` records `"taint"`, `"miter"`, `"input_constants"`, or a
 reused proof:
