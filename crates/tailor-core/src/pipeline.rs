@@ -1,5 +1,6 @@
 //! Sequential specialization of an elaborated, word-level Yosys design.
 mod audit;
+mod certificate;
 mod fields;
 mod miter;
 mod netlist;
@@ -8,16 +9,18 @@ mod trace;
 use crate::bdd::Node;
 use crate::{bdd::Bdd, bdd::Id, remaining};
 use anyhow::{Context, Result, ensure};
+use certificate::{Certificate, Credit, Registry};
+pub use certificate::{Certified, SavedPolicy, SubsetProof};
 pub use netlist::{Design, Edit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -295,18 +298,22 @@ fn formal_aig(dir: &Path, files: &str, top: &str, end: Instant) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+/// How an edit set was proved, as saved in `pipeline-proof.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofMethod {
     #[default]
     Taint,
     Miter,
     InputConstants,
+    /// Reuse a sequential proof of a larger policy. This carries that policy,
+    /// so replay needs only the output directory.
+    Subset(Box<SubsetProof>),
 }
 
 impl ProofMethod {
     pub fn certify(
-        self,
+        &self,
         design: &netlist::Design,
         binding: &Binding,
         edits: &[Edit],
@@ -332,42 +339,57 @@ impl ProofMethod {
                 )?;
                 return Ok(());
             }
+            Self::Subset(proof) => {
+                return proof.certify(design, binding, edits, bdd, legal, dir, end);
+            }
         };
         prove(design, binding, edits, bdd, legal, dir, end)
     }
 }
 
-/// Each edit replaces a group of structural resources. A certificate for a
-/// policy also applies to every subset of that policy.
-struct Certificate {
-    excluded: Id,
-    legal: Id,
-    edits: Vec<Edit>,
-    area: f64,
-    proof: PathBuf,
-}
-
+/// The smallest proved edit set of an emission so far.
 struct Selection {
     edits: Vec<Edit>,
     area: f64,
+    /// The directory holds the artifacts of the method.
     proof: Option<(PathBuf, ProofMethod)>,
+    traced: usize,
+    precision: usize,
 }
 
 impl Selection {
-    fn accept(&mut self, edits: Vec<Edit>, area: f64, dir: PathBuf, method: ProofMethod) {
-        *self = Self {
-            edits,
-            area,
-            proof: Some((dir, method)),
-        };
+    fn accept(&mut self, edits: Vec<Edit>, trial: Trial) {
+        self.edits = edits;
+        self.area = trial.area;
+        self.proof = Some((trial.proof, trial.method));
     }
+
+    /// Whether an edit already fixes this input or removes its cell.
+    fn occupied(&self, tie: &netlist::Tie) -> bool {
+        self.edits.iter().any(|edit| match edit {
+            Edit::Remove(name) => name == &tie.cell,
+            Edit::Tie(prior) => {
+                prior.cell == tie.cell && prior.pin == tie.pin && prior.index == tie.index
+            }
+        })
+    }
+}
+
+/// A proposal that was proved and mapped.
+struct Trial {
+    area: f64,
+    method: ProofMethod,
+    proof: PathBuf,
 }
 
 pub struct Model {
     design: netlist::Design,
     pub binding: Binding,
     pub baseline: f64,
-    certificates: Vec<Certificate>,
+    certificates: Registry,
+    credit: Credit,
+    labels: BTreeSet<String>,
+    identity: Arc<()>,
     fields: fields::Fields,
     base: Id,
     trace: OnceLock<Option<trace::Discovery>>,
@@ -393,7 +415,10 @@ impl Model {
             design,
             binding,
             baseline,
-            certificates: vec![],
+            certificates: Registry::default(),
+            credit: Credit::default(),
+            labels: BTreeSet::new(),
+            identity: Arc::new(()),
             fields,
             base,
             trace: OnceLock::new(),
@@ -402,14 +427,58 @@ impl Model {
         })
     }
 
-    fn applicable(&self, bdd: &Bdd, legal: Id) -> Option<&Certificate> {
-        self.certificates
-            .iter()
-            .filter(|c| !bdd.intersects(legal, c.excluded))
-            .min_by(|a, b| a.area.total_cmp(&b.area))
+    /// Prove and map removal of expensive resources under an anchor policy.
+    /// Stop at the first edit set that reduces the area. Later calls keep
+    /// the earlier certificates.
+    pub fn propose(&mut self, bdd: &mut Bdd, legal: Id, lib: &Path, end: Instant) -> Result<()> {
+        let mut label = "discovery".to_string();
+        let mut call = 1;
+        while !self.labels.insert(label.clone()) {
+            call += 1;
+            label = format!("discovery-call{call}");
+        }
+        self.discover(bdd, &label, legal, lib, end, true)?;
+        Ok(())
     }
 
-    pub fn propose(&mut self, bdd: &mut Bdd, legal: Id, lib: &Path, end: Instant) -> Result<()> {
+    /// Like `propose`, for one of several anchors. This tries every resource
+    /// group within the time limit and keeps each useful certificate. The
+    /// label names the proof directories, so each label is usable once.
+    /// Return the number of certificates that were added.
+    pub fn propose_anchor(
+        &mut self,
+        bdd: &mut Bdd,
+        label: &str,
+        legal: Id,
+        lib: &Path,
+        end: Instant,
+    ) -> Result<usize> {
+        ensure!(
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "an anchor label needs letters, digits, - or _"
+        );
+        // The dot keeps these names apart from `propose` directories.
+        let label = format!("anchor.{label}");
+        ensure!(
+            self.labels.insert(label.clone()),
+            "anchor label {label} is already in use"
+        );
+        self.discover(bdd, &label, legal, lib, end, false)
+    }
+
+    fn discover(
+        &mut self,
+        bdd: &mut Bdd,
+        label: &str,
+        legal: Id,
+        lib: &Path,
+        end: Instant,
+        first: bool,
+    ) -> Result<usize> {
+        let mut added = 0;
         let mut groups = self.design.proposals()?;
         if self.binding.handshake.is_some() {
             // Give a small resource-only edit a chance before cutting its
@@ -425,11 +494,19 @@ impl Model {
                 end
             };
             let dir = self.output.join(if attempt == 0 {
-                "discovery".into()
+                label.to_string()
+            } else if first {
+                format!("{label}-{attempt}")
             } else {
-                format!("discovery-{attempt}")
+                format!("{label}.{attempt}")
             });
             let edits = cells.into_iter().map(Edit::Remove).collect::<Vec<_>>();
+            if self.certificates.covers(bdd, legal, &edits) {
+                if first {
+                    break;
+                }
+                continue;
+            }
             let candidate = (|| {
                 taint::certify(
                     &self.design,
@@ -451,14 +528,21 @@ impl Model {
             })();
             match candidate {
                 Ok(area) if area < self.baseline => {
-                    self.certificates.push(Certificate {
+                    let certificate = Certificate {
                         excluded: bdd.not(legal),
                         legal,
                         edits,
                         area,
+                        method: ProofMethod::Taint,
                         proof: dir,
-                    });
-                    break;
+                        ties: 0,
+                        traced: 0,
+                        precision: 0,
+                    };
+                    added += usize::from(self.certificates.insert(bdd, certificate));
+                    if first {
+                        break;
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -468,18 +552,23 @@ impl Model {
                 }
             }
         }
-        Ok(())
+        Ok(added)
     }
 
+    /// Predict the mapped area for search. The certificate area is measured.
+    /// The credit for untried field ties is an estimate.
     pub fn estimate(&self, bdd: &Bdd, legal: Id) -> f64 {
-        let area = self
+        let (area, known) = self
+            .certificates
             .applicable(bdd, legal)
-            .map_or(self.baseline, |cert| cert.area);
-        // Each pin can remove part of a mux or data cone. Cap this tentative
-        // area credit until the finalist's actual edit is proved and mapped.
-        area - (self.fields.count(bdd, legal) as f64 * 0.75).min(area * 0.05)
+            .map_or((self.baseline, 0), |c| (c.area, c.ties));
+        area - self
+            .credit
+            .reduction(self.fields.untried(bdd, legal, known), area)
     }
 
+    /// Emit a certified design. See `emit_certified`, which also returns what
+    /// `register` needs.
     pub fn emit(
         &self,
         dir: &Path,
@@ -488,21 +577,142 @@ impl Model {
         lib: &Path,
         end: Instant,
     ) -> Result<(f64, Vec<Edit>, usize, usize)> {
-        let certificate = self.applicable(bdd, legal);
-        let mut selected = Selection {
-            edits: certificate.map_or_else(Vec::new, |c| c.edits.clone()),
-            area: certificate.map_or(self.baseline, |c| c.area),
-            proof: certificate
-                .filter(|c| c.legal == legal)
-                .map(|c| (c.proof.clone(), ProofMethod::Taint)),
+        let c = self.emit_certified(dir, bdd, legal, lib, end)?;
+        Ok((c.area, c.edits, c.traced, c.precision))
+    }
+
+    /// Offer an emitted edit set to every policy that is a subset of its own.
+    /// Call this between trials. `bdd` must be the diagram whose node numbers
+    /// later calls to `estimate` and `emit` use. The emission directory must
+    /// be unchanged since `emit_certified` returned. This copies the proof
+    /// artifacts to `certificates/`, so the directory can change afterward.
+    /// Return whether the set adds a certificate. The measured area improves
+    /// the estimate in either case.
+    pub fn register(&mut self, bdd: &mut Bdd, result: &Certified) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &result.owner),
+            "the certified edits belong to another pipeline model"
+        );
+        let legal = result.legal.load(bdd)?;
+        self.credit.record(legal, result.sample);
+        // A reused set is still held by its original certificate, which
+        // applies to more policies.
+        if result.edits.is_empty()
+            || result.area >= self.baseline
+            || matches!(result.method, ProofMethod::Subset(_))
+        {
+            return Ok(false);
+        }
+        let mut serial = self.certificates.len();
+        let proof = loop {
+            let name = format!("certificates/{serial}");
+            if self.labels.insert(name.clone()) {
+                break self.output.join(name);
+            }
+            serial += 1;
         };
+        result.method.copy_artifacts(&result.dir, &proof)?;
+        crate::write(
+            &proof.join("certificate.json"),
+            &json!({"method":result.method,"legal":result.legal,
+                "mapped_area":result.area,"edits":result.edits}),
+        )?;
+        let certificate = Certificate {
+            excluded: bdd.not(legal),
+            legal,
+            edits: result.edits.clone(),
+            area: result.area,
+            method: result.method.clone(),
+            proof,
+            ties: result.ties,
+            traced: result.traced,
+            precision: result.precision,
+        };
+        Ok(self.certificates.insert(bdd, certificate))
+    }
+
+    /// Start from the smallest certificate that covers the policy. Only the
+    /// subset relation and the obligations that a subset strengthens need a
+    /// check here. Replay repeats the whole proof.
+    fn reuse(&self, dir: &Path, bdd: &Bdd, legal: Id, end: Instant) -> Result<Selection> {
+        let Some(c) = self.certificates.applicable(bdd, legal) else {
+            return Ok(Selection {
+                edits: vec![],
+                area: self.baseline,
+                proof: None,
+                traced: 0,
+                precision: 0,
+            });
+        };
+        let proof = if c.legal == legal {
+            (c.proof.clone(), c.method.clone())
+        } else if c.method == ProofMethod::InputConstants {
+            // This check is immediate, so repeat it for the exact policy.
+            let trial = dir.join("reused-constants");
+            c.method.certify(
+                &self.design,
+                &self.binding,
+                &c.edits,
+                bdd,
+                legal,
+                &trial,
+                end,
+            )?;
+            (trial, c.method.clone())
+        } else {
+            if certificate::decode_legality(&self.design, &self.binding, bdd, legal, dir, end)? {
+                fs::copy(
+                    dir.join(certificate::DECODE).join("proof.log"),
+                    dir.join(format!("{}.log", certificate::DECODE)),
+                )?;
+            }
+            let proof = SubsetProof {
+                method: c.method.clone(),
+                legal: SavedPolicy::save(bdd, c.legal),
+            };
+            (c.proof.clone(), ProofMethod::Subset(Box::new(proof)))
+        };
+        Ok(Selection {
+            edits: c.edits.clone(),
+            area: c.area,
+            proof: Some(proof),
+            traced: c.traced,
+            precision: c.precision,
+        })
+    }
+
+    /// Emit the smallest design found for a policy, with proof artifacts that
+    /// `verify` can replay from `dir` alone. The area never exceeds that of
+    /// the smallest applicable certificate. The model stays unchanged, so
+    /// several emissions can share it. Pass the result to `register` to
+    /// reuse the proof.
+    pub fn emit_certified(
+        &self,
+        dir: &Path,
+        bdd: &Bdd,
+        legal: Id,
+        lib: &Path,
+        end: Instant,
+    ) -> Result<Certified> {
+        ensure!(legal != 0, "cannot specialize for an empty policy");
         fs::create_dir_all(dir)?;
+        let mut selected = self.reuse(dir, bdd, legal, end)?;
+        let floor = selected.area;
+        let known = self
+            .certificates
+            .applicable(bdd, legal)
+            .map_or(0, |c| c.ties);
         // Legal bus constants have a separate, exact implication proof.
         // Mapping the ties first retains the reduction if induction on a
         // larger batch later runs out of time.
-        if selected.edits.is_empty() {
+        let only_constants = selected
+            .proof
+            .as_ref()
+            .is_none_or(|(_, method)| *method == ProofMethod::InputConstants);
+        if only_constants {
+            // A stricter policy can fix more bits than a reused certificate.
             let constants = self.design.input_constants(&self.binding, bdd, legal)?;
-            if !constants.is_empty() {
+            if !constants.iter().all(|edit| selected.edits.contains(edit)) {
                 let trial = dir.join("bus-constants");
                 let method = ProofMethod::InputConstants;
                 method.certify(
@@ -524,7 +734,15 @@ impl Model {
                     self.mapping,
                 )?;
                 if area < selected.area {
-                    selected.accept(constants, area, trial, method);
+                    let proof = trial;
+                    selected.accept(
+                        constants,
+                        Trial {
+                            area,
+                            method,
+                            proof,
+                        },
+                    );
                 }
             }
         }
@@ -532,26 +750,19 @@ impl Model {
         let mut proposed = selected.edits.clone();
         proposed.extend(
             fields
-                .clone()
-                .into_iter()
-                .filter(|t| {
-                    !selected.edits.iter().any(|r| match r {
-                        Edit::Remove(name) => name == &t.cell,
-                        Edit::Tie(prior) => {
-                            prior.cell == t.cell && prior.pin == t.pin && prior.index == t.index
-                        }
-                    })
-                })
+                .iter()
+                .filter(|tie| !selected.occupied(tie))
+                .cloned()
                 .map(Edit::Tie),
         );
         if proposed.len() > selected.edits.len() {
             crate::write(&dir.join("field-proposals.json"), &proposed)?;
             let trial = dir.join("field-attempt");
             let until = Instant::now() + Duration::from_secs((remaining(end)? / 3).max(1));
-            if let Some((area, method)) =
+            if let Some(trial) =
                 self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, until)
             {
-                selected.accept(proposed, area, trial, method);
+                selected.accept(proposed, trial);
             } else if self.binding.handshake.is_some() && remaining(end)? >= 50 {
                 // Idle payload can invalidate one tie without invalidating
                 // other decoder reductions. Retry largest drivers separately.
@@ -563,7 +774,7 @@ impl Model {
                         .get(&tie.cell)
                         .and_then(|c| c.pin(&tie.pin).get(tie.index))
                     {
-                        groups.entry(*bit).or_default().push(Edit::Tie(tie));
+                        groups.entry(*bit).or_default().push(tie);
                     }
                 }
                 let mut groups = groups.into_values().collect::<Vec<_>>();
@@ -574,17 +785,21 @@ impl Model {
                         break;
                     }
                     let mut edits = selected.edits.clone();
-                    for edit in group {
-                        if !edits.contains(&edit) {
-                            edits.push(edit);
-                        }
+                    edits.extend(
+                        group
+                            .into_iter()
+                            .filter(|tie| !selected.occupied(tie))
+                            .map(Edit::Tie),
+                    );
+                    if edits.len() == selected.edits.len() {
+                        continue;
                     }
                     let trial = dir.join(format!("field-group-{i}"));
                     let until = Instant::now() + Duration::from_secs((time / 5).min(25));
-                    if let Some((area, method)) =
+                    if let Some(trial) =
                         self.try_edits(&trial, bdd, legal, lib, &edits, selected.area, until)
                     {
-                        selected.accept(edits, area, trial, method);
+                        selected.accept(edits, trial);
                     }
                 }
             }
@@ -594,16 +809,23 @@ impl Model {
             let until = Instant::now() + Duration::from_secs((remaining(end)? / 4).min(42));
             self.try_precision(dir, bdd, legal, lib, &mut selected, until);
         }
-        let precision = selected.edits.len() - before_precision;
-        let before_trace = selected.edits.len(); // Keep enough time to map or certify the last successful proposal.
+        selected.precision += selected.edits.len() - before_precision;
+        let before_trace = selected.edits.len();
+        // Keep enough time to map or certify the last successful proposal.
         if legal != self.base && self.binding.handshake.is_none() && remaining(end)? >= 20 {
             let until = Instant::now() + Duration::from_secs(remaining(end)? / 2);
             if let Err(e) = self.try_trace(dir, bdd, legal, lib, &mut selected, until) {
                 eprintln!("Pipeline trace proposals stopped: {e}");
             }
         }
-        let Selection { edits, proof, .. } = selected;
-        let traced = edits.len() - before_trace;
+        selected.traced += selected.edits.len() - before_trace;
+        let Selection {
+            edits,
+            proof,
+            traced,
+            precision,
+            area: selected_area,
+        } = selected;
         crate::write(&dir.join("pipeline-edits.json"), &edits)?;
         let area = map(
             &self.design,
@@ -614,6 +836,12 @@ impl Model {
             end,
             self.mapping,
         )?;
+        // Mapping is deterministic. A different area means that the inputs
+        // changed, and a larger one would break the certificate's floor.
+        ensure!(
+            area <= selected_area && area <= floor,
+            "final mapping gave {area}, above the certified {selected_area}"
+        );
         check_partition(
             &self.output.join("baseline-mapped.json"),
             &dir.join("core_resynthesized-mapped.json"),
@@ -627,27 +855,26 @@ impl Model {
         source(dir, &edits, &dir.join("core_specialized.v"), end)?;
         let method = if let Some((trial, method)) = proof {
             // Mapping does not change the already certified elaborated witness.
-            let (trial, artifacts): (_, &[_]) = match method {
-                ProofMethod::Taint => (
-                    trial,
-                    &["induction-model.json", "induction.sv", "proof.log"],
-                ),
-                ProofMethod::Miter => (
-                    trial.join("miter-attempt"),
-                    &["miter.json", "miter.sv", "proof.log"],
-                ),
-                ProofMethod::InputConstants => (trial, &["proof.log"]),
-            };
-            for artifact in artifacts {
-                fs::copy(trial.join(artifact), dir.join(artifact))?;
-            }
+            method.copy_artifacts(&trial, dir)?;
             method
         } else {
             taint::certify(&self.design, &self.binding, &edits, bdd, legal, dir, end)?;
             ProofMethod::Taint
         };
         crate::write(&dir.join("pipeline-proof.json"), &method)?;
-        Ok((area, edits, traced, precision))
+        let ties = self.fields.count(bdd, legal);
+        Ok(Certified {
+            area,
+            edits,
+            traced,
+            precision,
+            method,
+            legal: SavedPolicy::save(bdd, legal),
+            dir: dir.into(),
+            ties,
+            sample: (ties.saturating_sub(known), floor - area),
+            owner: self.identity.clone(),
+        })
     }
 
     fn try_precision(
@@ -675,10 +902,10 @@ impl Model {
             proposed.extend(group.into_iter().map(Edit::Tie));
             let trial = dir.join(format!("precision-attempt-{attempt}"));
             let stop = Instant::now() + Duration::from_secs(time.min(42));
-            if let Some((area, method)) =
+            if let Some(trial) =
                 self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, stop)
             {
-                selected.accept(proposed, area, trial, method);
+                selected.accept(proposed, trial);
                 break;
             }
         }
@@ -759,10 +986,10 @@ impl Model {
             proposed.extend(groups[lo..hi].iter().flatten().cloned().map(Edit::Tie));
             let trial = dir.join(format!("trace-attempt-{attempt}"));
             let stop = Instant::now() + Duration::from_secs((time / 2).max(5));
-            if let Some((area, method)) =
+            if let Some(trial) =
                 self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, stop)
             {
-                selected.accept(proposed, area, trial, method);
+                selected.accept(proposed, trial);
                 continue;
             }
             if hi - lo > 1 {
@@ -783,7 +1010,7 @@ impl Model {
         edits: &[Edit],
         area_limit: f64,
         end: Instant,
-    ) -> Option<(f64, ProofMethod)> {
+    ) -> Option<Trial> {
         let measured = (|| {
             let time = remaining(end)?;
             let taint_end = if time >= 35 {
@@ -791,7 +1018,7 @@ impl Model {
             } else {
                 end
             };
-            let method = match taint::certify(
+            let (method, proof) = match taint::certify(
                 &self.design,
                 &self.binding,
                 edits,
@@ -800,22 +1027,15 @@ impl Model {
                 dir,
                 taint_end,
             ) {
-                Ok(()) => ProofMethod::Taint,
+                Ok(()) => (ProofMethod::Taint, dir.to_path_buf()),
                 Err(err) => {
                     if time < 35 || remaining(end)? < 10 {
                         return Err(err);
                     }
-                    miter::certify(
-                        &self.design,
-                        &self.binding,
-                        edits,
-                        bdd,
-                        legal,
-                        &dir.join("miter-attempt"),
-                        end,
-                    )
-                    .with_context(|| format!("taint proof was inconclusive ({err})"))?;
-                    ProofMethod::Miter
+                    let proof = dir.join("miter-attempt");
+                    miter::certify(&self.design, &self.binding, edits, bdd, legal, &proof, end)
+                        .with_context(|| format!("taint proof was inconclusive ({err})"))?;
+                    (ProofMethod::Miter, proof)
                 }
             };
             let area = map(&self.design, edits, dir, "trial", lib, end, self.mapping)?;
@@ -826,10 +1046,14 @@ impl Model {
                 self.design.protected_count() != 0,
             )?;
             crate::write(&dir.join("trial-area.json"), &area)?;
-            Ok::<_, anyhow::Error>((area, method))
+            Ok::<_, anyhow::Error>(Trial {
+                area,
+                method,
+                proof,
+            })
         })();
         match measured {
-            Ok((area, method)) => (area < area_limit).then_some((area, method)),
+            Ok(trial) => (trial.area < area_limit).then_some(trial),
             Err(e) => {
                 eprintln!("Rejected pipeline edit batch in {}: {e}", dir.display());
                 None

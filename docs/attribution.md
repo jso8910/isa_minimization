@@ -30,6 +30,11 @@
   as external tools, with the notices listed below. ABC's PDR engine certifies
   the absence of a reachable observable difference. The branch uses its
   engine directly through a generated AIGER model.
+- Claude Code wrote proof reuse for policy subsets, the certificate registry,
+  and the fitted area credit in
+  `crates/tailor-core/src/pipeline/certificate.rs`. The credit uses ordinary
+  least squares. It uses TAILOR's existing BDD and proof engines. No external
+  code was imported and no dependency was added.
 - Codex implemented post-decode trace proposals in
   `src/bin/tailor/pipeline/trace.rs`. It reuses TAILOR's BDD to generate legal
   input streams and uses Verilator, credited below, to sample the elaborated

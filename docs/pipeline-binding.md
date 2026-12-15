@@ -24,7 +24,7 @@ The model asks whether a tag can reach an observation under the selected policy.
 
 For a multiply example, the inputs to the multiplier-result selection can be tagged for several stages. Those tags can cross registers even on cycles where an ADD occupies a slot. The relevant proof obligation is that no allowed execution transfers such a tag through to an observation. The proof uses the mux connectivity and the legal-fetch transition model. It does not require a designer to name the multiply selector or declare the partial products dead. After proof, replacing the candidate outputs with zero is one of the arbitrary choices already covered. The mapping pass can remove the unused hardware. Mapping and gate execution are separate checks.
 
-For fast area estimates, the draft can reuse the area of a mapped edit set when a candidate policy allows only words admitted by the policy that proved those edits safe. The subset check is a BDD intersection with the complement of the certified policy. The selected design still goes through its policy-specific proof.
+For fast area estimates, the draft can reuse the area of a mapped edit set when a candidate policy allows only words admitted by the policy that proved those edits safe. The subset check is a BDD intersection with the complement of the certified policy. The selected design records either a proof under its own policy or the larger policy's proof with a checked subset relation. See [certificate reuse](pipeline-support.md#certificate-reuse).
 
 ## What the binding contributes
 

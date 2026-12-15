@@ -187,6 +187,12 @@ effects, run both on the same states with the
 registers and memory, and choose a `PcConvention`. Expressions include unsigned
 division and helpers for the RISC-V signed forms.
 
+A target that emits several policies should call `Model::emit_certified` and
+`Model::register` between trials, which lets a stricter policy start from
+proved edits. `pipeline-proof.json` then carries any larger policy that replay
+needs. Pass the parsed `ProofMethod` to `certify` unchanged. See
+[certificate reuse](pipeline-support.md#certificate-reuse).
+
 See [ARM ISA coverage](isa.md),
 [pipeline specialization](pipeline-support.md) and
 [the RISC-V guide](riscv-ibex.md) for each runtime contract.

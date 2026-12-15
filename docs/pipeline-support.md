@@ -91,7 +91,8 @@ TAILOR traces Boolean functions of the decode word through supported
 elaborated cells. It proposes tying a consumer input when the policy
 excludes every word that could make that input differ while its mux arm
 is selected. The wire's other consumers keep their original value.
-Proposed field ties earn a capped estimate during search. For finalists
+Proposed field ties earn a capped estimate during search, described under
+[area estimates](#area-estimates). For finalists
 and direct specialization, deterministic legal fetch streams and varied data
 responses also exercise the original RTL. TAILOR samples every editable
 consumer's driving wire, including signals after pipeline registers and
@@ -129,8 +130,9 @@ also proposes downstream adds and subtracts. It follows register feedback
 and terminates at protected control logic. A failed expanded proposal
 can retry with just the original resource cells.
 The search proves an anchor policy once and reuses that certificate only
-for subsets of its legal instruction words. A finalist is checked under
-its own policy. The tool can still accept arbitrary restriction predicates.
+for subsets of its legal instruction words. See
+[certificate reuse](#certificate-reuse) below. The tool can still accept
+arbitrary restriction predicates.
 Resource discovery is conservative at the current operator granularity.
 
 The fast certificate models expensive resource results as arbitrary bits that
@@ -174,6 +176,71 @@ logic can still be redundant under a particular policy, and no global
 minimum-area claim follows from this audit. The proof covers the elaborated specialization.
 Gate simulation checks the mapped result on the supplied ELF. Remapping
 trusts the synthesis tool and replay compares the mapped output.
+
+## Certificate reuse
+
+A **certificate** is an edit set, the policy it was proved under, the proof
+method, and the measured mapped area. A policy enters the proof only as an
+assumption on legal words. Every execution allowed by a subset is therefore
+allowed by the larger policy, and the edits stay equivalent to the original
+core. Nothing carries over to a policy that adds words.
+
+One obligation is stronger for a subset. Unless the binding sets
+`legal_at_decode`, the proof also checks that each valid decode word obeys
+the policy. TAILOR proves that property again for the smaller policy with no
+edits. If it fails, the emission fails. The log is saved in
+`decode-legality.log`.
+
+Emission starts from the smallest certificate that covers the policy and then
+tries further edits under the exact policy. If those fail, it emits the
+certificate's edits. The mapped area therefore never exceeds that of the
+certificate, and a larger final map is an error.
+
+`pipeline-proof.json` records `"taint"`, `"miter"`, `"input_constants"`, or a
+reused proof:
+
+```json
+{"subset": {"method": "miter", "legal": {"root": 2, "nodes": [[0, 1, 0]]}}}
+```
+
+`legal` is the larger policy as a decision diagram. Entry `i` defines node
+`i + 2` as `[instruction bit, low child, high child]`, with 0 false and 1
+true. `verify` needs only this directory. It checks the subset relation,
+repeats the sequential proof under the larger policy, and repeats the decode
+check under the saved policy of the run. It does not trust a saved log.
+Directories from earlier versions remain readable. Bus constants are proved
+directly under the exact policy because that check is immediate.
+
+Targets use this API in `tailor_core::pipeline::Model`:
+
+| Method | Purpose |
+|---|---|
+| `propose` | Try resource groups under one anchor and stop at the first improvement. It can be called again for another policy. |
+| `propose_anchor` | The same for a labelled anchor, but keep every useful certificate within the time limit. Proofs are saved in `anchor.<label>*`. |
+| `emit` | Emit a design and return its area, edits, trace ties and precision ties. |
+| `emit_certified` | The same, returning a `Certified` value for `register`. |
+| `register` | Offer the result to later policies, and use its measured area in the estimate. Call it between trials with the diagram that later calls use. Proof artifacts are copied to `certificates/`. |
+| `estimate` | Predict area without changing the model. Parallel search can call it. |
+
+Emit looser policies first so that stricter ones can start from their edits.
+The command-line flows currently register only the anchor. They do not call
+`emit_certified` and `register` yet, so edits found for one finalist are not
+yet offered to the next.
+
+### Area estimates
+
+The estimate is the measured area of the smallest applicable certificate, or
+of the baseline, minus a credit for field ties that were not yet tried. With
+no measurements the credit is 0.75 area units per tie. After `register`, it is
+a least-squares fit through the origin of measured area reduction against
+tie count, less one standard error. It cannot exceed the largest measured
+reduction, and it is always capped at 5% of the area. The reduction can include
+precision and trace edits found for the same policy. This is an estimate for
+ranking candidates and is never reported as a mapped area.
+
+Run `cargo test -p tailor-core certificate` to check reuse, rejection of
+supersets and altered artifacts, decode checking, the area floor, and the
+credit. It needs Yosys, ABC and Verilator.
 
 ## Running and interpreting results
 
