@@ -18,10 +18,311 @@ pub struct ISA {
 
 impl ISA {
     /// Forms are tried in definition order, which preserves alias priority.
+    /// This scan defines the decoding rules and is the test oracle for
+    /// [`DecodeIndex`], so the two matchers stay separate.
     pub fn decode(&self, bits: &[Bit]) -> Option<DecodedInstruction> {
         self.instructions
             .iter()
             .find_map(|instruction| instruction.find_match(bits))
+    }
+
+    /// Build a reusable decoder which returns the same result as [`ISA::decode`].
+    /// Prefer it when decoding more than a few words.
+    pub fn decode_index(&self) -> DecodeIndex<'_> {
+        DecodeIndex::new(self)
+    }
+}
+
+/// Identifies one form by position, so that the index holds no copies of forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormId {
+    instruction: usize,
+    form: usize,
+}
+
+/// Binary decision tree over encoding bits. Candidates in a leaf stay in
+/// definition order. A form which leaves a tested bit free is in both children.
+#[derive(Debug, Clone)]
+enum DecodeNode {
+    Branch {
+        bit: usize,
+        low: Box<DecodeNode>,
+        high: Box<DecodeNode>,
+    },
+    Leaf(Vec<FormId>),
+}
+
+/// Limits the copies made of forms with free bits. Reaching the limit only
+/// makes a leaf longer, because each candidate is still checked in full.
+const MAX_DECODE_DEPTH: usize = 12;
+
+impl DecodeNode {
+    fn build(candidates: &[(FormId, Vec<Bit>)], depth: usize) -> Self {
+        let split = |bit: usize| {
+            let count = |other| candidates.iter().filter(|(_, b)| b[bit] != other).count();
+            (count(Bit::High), count(Bit::Low))
+        };
+        let width = candidates.first().map_or(0, |(_, bits)| bits.len());
+        let best = (0..width)
+            .filter_map(|bit| {
+                let (low, high) = split(bit);
+                // Both children must shrink, or the bit separates no forms.
+                (low.max(high) < candidates.len()).then_some((low * low + high * high, bit))
+            })
+            .min();
+        match best {
+            Some((_, bit)) if depth < MAX_DECODE_DEPTH => {
+                let child = |other| {
+                    let kept: Vec<_> = candidates
+                        .iter()
+                        .filter(|(_, bits)| bits[bit] != other)
+                        .cloned()
+                        .collect();
+                    Box::new(Self::build(&kept, depth + 1))
+                };
+                Self::Branch {
+                    bit,
+                    low: child(Bit::High),
+                    high: child(Bit::Low),
+                }
+            }
+            _ => Self::Leaf(candidates.iter().map(|(id, _)| *id).collect()),
+        }
+    }
+
+    fn candidates(&self, bits: &[Bit]) -> &[FormId] {
+        match self {
+            Self::Leaf(candidates) => candidates,
+            Self::Branch { bit, low, high } => {
+                if bits[*bit] == Bit::High { high } else { low }.candidates(bits)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WidthIndex {
+    /// Every form of this width, used when the query has variable bits.
+    all: Vec<FormId>,
+    root: DecodeNode,
+}
+
+/// Reusable decoder returning the same result as [`ISA::decode`].
+///
+/// Build it once with [`ISA::decode_index`]. It borrows the ISA, so the
+/// definitions cannot change while the index exists. Fixed pattern bits and the
+/// bits required by each form's predicate narrow the candidates. Each remaining
+/// candidate then gets the full pattern and predicate check.
+///
+/// As in the linear scan, the first instruction with exactly one matching form
+/// wins. An instruction with several matching forms is ambiguous and is skipped.
+#[derive(Debug, Clone)]
+pub struct DecodeIndex<'a> {
+    isa: &'a ISA,
+    widths: HashMap<usize, WidthIndex>,
+}
+
+/// Borrowed instruction and form selected by a [`DecodeIndex`].
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeMatch<'a> {
+    pub instruction: &'a Instruction,
+    pub form: &'a InstructionForm,
+}
+
+impl<'a> DecodeIndex<'a> {
+    fn new(isa: &'a ISA) -> Self {
+        let mut forms: HashMap<usize, Vec<FormId>> = HashMap::new();
+        for (instruction, definition) in isa.instructions.iter().enumerate() {
+            for (form, shape) in definition.forms.iter().enumerate() {
+                forms
+                    .entry(shape.width())
+                    .or_default()
+                    .push(FormId { instruction, form });
+            }
+        }
+        let widths = forms
+            .into_iter()
+            .map(|(width, all)| {
+                let constrained: Vec<_> = all
+                    .iter()
+                    .filter_map(|&id| {
+                        let form = &isa.instructions[id.instruction].forms[id.form];
+                        Some((id, form.required_bits()?))
+                    })
+                    .collect();
+                let root = DecodeNode::build(&constrained, 0);
+                (width, WidthIndex { all, root })
+            })
+            .collect();
+        Self { isa, widths }
+    }
+
+    /// Find the decoded form without cloning any definition. `bits` is ordered
+    /// from most to least significant, as in [`ISA::decode`].
+    pub fn find(&self, bits: &[Bit]) -> Option<DecodeMatch<'a>> {
+        let width = self.widths.get(&bits.len())?;
+        // A variable query bit fails a fixed pattern bit but passes a free one.
+        // Tree branches assume a concrete bit, so check every form instead.
+        let candidates = if bits.iter().all(Bit::is_concrete) {
+            width.root.candidates(bits)
+        } else {
+            &width.all
+        };
+        candidates
+            .chunk_by(|a, b| a.instruction == b.instruction)
+            .find_map(|forms| {
+                let instruction = &self.isa.instructions[forms[0].instruction];
+                let mut matching = forms
+                    .iter()
+                    .map(|id| &instruction.forms[id.form])
+                    .filter(|form| form.matches(bits));
+                let form = matching.next()?;
+                matching
+                    .next()
+                    .is_none()
+                    .then_some(DecodeMatch { instruction, form })
+            })
+    }
+
+    /// Indexed equivalent of [`ISA::decode`]. Only the selected form is cloned.
+    pub fn decode(&self, bits: &[Bit]) -> Option<DecodedInstruction> {
+        Some(self.find(bits)?.decode(bits))
+    }
+}
+
+impl DecodeMatch<'_> {
+    /// Copy the match into an owned decoded instruction. `bits` must be the
+    /// query which produced this match.
+    pub fn decode(&self, bits: &[Bit]) -> DecodedInstruction {
+        assert_eq!(bits.len(), self.form.width(), "query width must match form");
+        let mut rest = bits;
+        let fields = self
+            .form
+            .fields
+            .iter()
+            .map(|field| {
+                let (value, tail) = rest.split_at(field.width());
+                rest = tail;
+                DecodedField {
+                    name: field.name.clone(),
+                    value: BitPattern::new(value.to_vec()),
+                    merge_mode: field.merge_mode,
+                    is_immediate: field.is_immediate,
+                    is_register_read: field.is_register_read,
+                    is_register_write: field.is_register_write,
+                }
+            })
+            .collect();
+        DecodedInstruction {
+            name: self.instruction.name.clone(),
+            form: self.form.clone(),
+            bits: bits.to_vec(),
+            fields,
+        }
+    }
+}
+
+impl InstructionForm {
+    /// Check the pattern and predicate in place, without decoding fields.
+    fn matches(&self, bits: &[Bit]) -> bool {
+        if self.width() != bits.len() {
+            return false;
+        }
+        let mut rest = bits;
+        self.fields.iter().all(|field| {
+            let (value, tail) = rest.split_at(field.width());
+            rest = tail;
+            field.pattern.matches_bits(value)
+        }) && self.predicate_matches(&self.when, bits)
+    }
+
+    /// Location of the first field with this name, which is also the one
+    /// returned by `DecodedInstruction::field_value`.
+    fn field_range(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        let mut start = 0;
+        for field in &self.fields {
+            let end = start + field.width();
+            if field.name.as_deref() == Some(name) {
+                return Some(start..end);
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// `Predicate::check` for an encoding that has not been decoded yet.
+    fn predicate_matches(&self, predicate: &Predicate, bits: &[Bit]) -> bool {
+        let field = |name: &str| self.field_range(name).map(|range| &bits[range]);
+        match predicate {
+            Predicate::Always => true,
+            Predicate::Never => false,
+            Predicate::And(inner) => inner.iter().all(|p| self.predicate_matches(p, bits)),
+            Predicate::BitEq { index, value } => bits[*index] == *value,
+            Predicate::FieldEq { field_name, value } => {
+                field(field_name) == Some(value.bits.as_slice())
+            }
+            Predicate::FieldIn { field_name, values } => {
+                field(field_name).is_some_and(|f| values.iter().any(|v| v.matches_bits(f)))
+            }
+        }
+    }
+
+    /// Bits that every matching concrete encoding must have, with the others
+    /// left variable. Returns `None` if no concrete encoding can match.
+    fn required_bits(&self) -> Option<Vec<Bit>> {
+        let mut required: Vec<_> = self
+            .fields
+            .iter()
+            .flat_map(|field| &field.pattern.bits)
+            // A pattern's `Test` bit matches any value, like `Var`.
+            .map(|bit| if bit.is_concrete() { *bit } else { Bit::Var })
+            .collect();
+        self.require(&self.when, &mut required).then_some(required)
+    }
+
+    /// Add the bits implied by a predicate. Returns false on a contradiction.
+    fn require(&self, predicate: &Predicate, required: &mut [Bit]) -> bool {
+        fn fix(slot: &mut Bit, value: Bit) -> bool {
+            if *slot == Bit::Var {
+                *slot = value;
+            }
+            *slot == value
+        }
+        match predicate {
+            Predicate::Always => true,
+            Predicate::Never => false,
+            Predicate::And(inner) => inner.iter().all(|p| self.require(p, required)),
+            Predicate::BitEq { index, value } => {
+                value.is_concrete()
+                    // Leave an invalid index for the full check to report.
+                    && required.get_mut(*index).is_none_or(|slot| fix(slot, *value))
+            }
+            Predicate::FieldEq { field_name, value } => {
+                self.field_range(field_name).is_some_and(|range| {
+                    range.len() == value.len()
+                        && required[range].iter_mut().zip(&value.bits).all(
+                            // FieldEq compares bits exactly, so a variable bit
+                            // never equals a concrete one.
+                            |(slot, bit)| bit.is_concrete() && fix(slot, *bit),
+                        )
+                })
+            }
+            Predicate::FieldIn { field_name, values } => {
+                let Some(range) = self.field_range(field_name) else {
+                    return false;
+                };
+                // Values of another length never match. Only a bit on which all
+                // the remaining alternatives agree is required.
+                let values: Vec<_> = values.iter().filter(|v| v.len() == range.len()).collect();
+                let Some((first, others)) = values.split_first() else {
+                    return false;
+                };
+                required[range].iter_mut().enumerate().all(|(i, slot)| {
+                    let bit = first.bits[i];
+                    !bit.is_concrete() || others.iter().any(|v| v.bits[i] != bit) || fix(slot, bit)
+                })
+            }
+        }
     }
 }
 
@@ -879,6 +1180,132 @@ mod tests {
                 .find_match(&BitPattern::parse("11").bits)
                 .is_none()
         );
+    }
+
+    fn test_isa(instructions: Vec<Instruction>) -> ISA {
+        let register = ArchitecturalRegister {
+            identifier: 0,
+            identifier_width: 1,
+            width: 8,
+        };
+        ISA {
+            registers: vec![register],
+            instructions,
+            sp: StackPointer {
+                register,
+                stack_size: 0,
+                direction: StackDirection::Downwards,
+            },
+            pc: register,
+        }
+    }
+
+    /// Enumerate every query of a width, including variable and test bits.
+    fn all_queries(width: usize) -> Vec<Vec<Bit>> {
+        (0..4usize.pow(width as u32))
+            .map(|n| {
+                (0..width)
+                    .map(|i| [Bit::Low, Bit::High, Bit::Var, Bit::Test][n >> (2 * i) & 3])
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decode_index_matches_linear_scan() {
+        let free = |name: &str| {
+            InstructionForm::new(name).fields([
+                InstructionField::variable("a", 2),
+                InstructionField::variable("b", 2),
+            ])
+        };
+        let isa = test_isa(vec![
+            // These two forms overlap at 01xx, which must fall through to a
+            // later instruction rather than choosing either form.
+            Instruction::new("ambiguous", 4)
+                .form(free("set").when(field_in("a", ["01", "x0", "111"])))
+                .form(free("exact").when(and([field_eq("a", "01"), Predicate::Always]))),
+            Instruction::new("constant", 4).form(InstructionForm::new("prefix").fields([
+                c("0"),
+                c("11"),
+                c("x"),
+            ])),
+            // Contradictory, impossible and missing-field predicates.
+            Instruction::new("never", 4)
+                .form(free("never").when(Predicate::Never))
+                .form(
+                    InstructionForm::new("conflict")
+                        .fields([c("1"), InstructionField::variable("rest", 3)])
+                        .when(bit_eq(0, Bit::Low)),
+                )
+                .form(free("length").when(field_eq("a", "0")))
+                .form(free("variable").when(field_eq("a", "1x")))
+                .form(free("missing").when(field_eq("c", "1")))
+                .form(free("empty").when(field_in("a", Vec::<String>::new()))),
+            // The first of two fields with one name decides the predicate.
+            Instruction::new("duplicate", 4).form(
+                InstructionForm::new("base")
+                    .fields([
+                        InstructionField::variable("d", 2),
+                        InstructionField::variable("d", 2),
+                    ])
+                    .when(and([field_in("d", ["11"]), bit_eq(3, Bit::High)])),
+            ),
+            Instruction::new("alias", 4).form(free("high").when(bit_eq(0, Bit::High))),
+            Instruction::new("fallback", 4).form(free("any").when(field_in("b", ["0x", "x1"]))),
+            Instruction::new("short", 2).form(InstructionForm::new("base").field(c("0x"))),
+        ]);
+        let index = isa.decode_index();
+        for width in 0..=5 {
+            for bits in all_queries(width) {
+                assert_eq!(index.decode(&bits), isa.decode(&bits), "{bits:?}");
+            }
+        }
+        let name = |bits| index.decode(&BitPattern::parse(bits).bits).unwrap().name;
+        assert_eq!(name("0000"), "ambiguous");
+        assert_eq!(name("0110"), "constant");
+        assert_eq!(name("0100"), "fallback");
+        assert_eq!(name("1111"), "duplicate");
+    }
+
+    #[test]
+    fn decode_index_matches_linear_scan_on_generated_forms() {
+        // A small fixed linear congruential generator keeps failures repeatable.
+        let mut seed = 1u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for _ in 0..300 {
+            let mut pattern = |width: usize| -> String {
+                (0..width)
+                    .map(|_| ['0', '1', 'x'][next(3) as usize])
+                    .collect()
+            };
+            let mut instructions = Vec::new();
+            for i in 0..6 {
+                let mut instruction = Instruction::new(format!("i{i}"), 5);
+                for f in 0..3 {
+                    instruction = instruction.form(
+                        InstructionForm::new(format!("f{f}"))
+                            .fields([
+                                InstructionField::named("a", BitPattern::parse(&pattern(2))),
+                                InstructionField::variable("b", 3),
+                            ])
+                            .when(and([
+                                field_in("b", [pattern(3), pattern(3)]),
+                                field_in("a", [pattern(2), pattern(2)]),
+                            ])),
+                    );
+                }
+                instructions.push(instruction);
+            }
+            let isa = test_isa(instructions);
+            let index = isa.decode_index();
+            for bits in all_queries(5) {
+                assert_eq!(index.decode(&bits), isa.decode(&bits), "{bits:?}");
+            }
+        }
     }
 
     fn decoded_with_form(form: InstructionForm, fields: Vec<DecodedField>) -> DecodedInstruction {

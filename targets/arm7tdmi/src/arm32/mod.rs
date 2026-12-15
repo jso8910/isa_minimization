@@ -7,6 +7,9 @@ pub mod stoke_arm;
 
 pub mod definitions;
 
+#[cfg(test)]
+mod derived_effects_tests;
+
 /// Sign-extend the ARM branch's 24-bit word displacement and use the
 /// architectural PC value, which is eight bytes past the instruction.
 fn branch_target(pc: u32, word: u32) -> u32 {
