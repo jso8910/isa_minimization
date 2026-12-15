@@ -55,8 +55,16 @@ impl Book {
         }
     }
 }
+/// Version of the cost model behind `Attempt::before` and `after`. Version 2
+/// added block merging (docs/block-rewriting.md). Records without the field
+/// deserialize as 0 and no longer inform scheduling. Recipes need no version:
+/// every reuse rechecks the policy and live set, and replay re-proves them.
+pub const COST_MODEL: u32 = 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt {
+    #[serde(default)]
+    model: u32,
     word: u32,
     live: u32,
     signature: u64,
@@ -190,7 +198,9 @@ impl Database {
             .chain(&self.recent)
             .rev()
             .take(2048)
-            .filter(|a| a.budget == self.steps && a.word >> 21 == r.w >> 21)
+            .filter(|a| {
+                a.model == COST_MODEL && a.budget == self.steps && a.word >> 21 == r.w >> 21
+            })
             .collect();
         near.sort_by_key(|a| {
             (a.signature ^ r.signature).count_ones() * 4
@@ -308,6 +318,7 @@ impl Database {
                 }
             }
             self.recent.push(Attempt {
+                model: COST_MODEL,
                 word: j.w,
                 live: j.live,
                 signature: j.signature,
@@ -377,6 +388,7 @@ mod tests {
         db.prioritize(&mut r);
         let prior = r.priority;
         db.history.push(Attempt {
+            model: COST_MODEL,
             word: r.w,
             live: r.live,
             signature: r.signature,

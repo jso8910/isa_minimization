@@ -12,6 +12,7 @@ mod proof;
 mod rewrite;
 mod rtl;
 mod superopt;
+mod window;
 use anyhow::{Context, Result, bail, ensure};
 use bdd::Id;
 use clap::{Parser, Subcommand};
@@ -52,6 +53,10 @@ struct Cli {
     /// Use the independent Yosys SAT miter even if the paired BDD proof succeeds.
     #[arg(long, global = true)]
     sat: bool,
+    /// Give each illegal instruction its own trampoline. By default nearby
+    /// trampolines in one basic block share a merged body.
+    #[arg(long, global = true)]
+    no_merge: bool,
     #[command(subcommand)]
     command: Action,
     #[arg(short, long, default_value = "results", global = true)]
@@ -362,8 +367,14 @@ impl Job<'_> {
         baseline: &arm::Run,
         book: &Book,
     ) -> Result<Value> {
-        let plan = rewrite::rewrite(p, &isa.b, l, book)?;
+        let merge = !self.cfg.no_merge;
+        let plan = rewrite::rewrite(p, &isa.b, l, book, merge)?;
         write(&out.join("selected-rewrites.json"), &plan.learned)?;
+        // Replay needs the translation mode to rebuild the identical plan.
+        write(
+            &out.join("rewrite-options.json"),
+            &json!({"merge_windows": merge}),
+        )?;
         let q = plan.save(p, out)?;
         rewrite::validate(&q, &isa.b, l)?;
         plan.audit(p, &q, out, remaining(self.deadline)?.min(20))?;
@@ -374,14 +385,14 @@ impl Job<'_> {
         );
         fs::write(out.join("stdout.bin"), &result.stdout)?;
         Ok(
-            json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code().len(),"words":q.code().len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len()}),
+            json!({"original_cycles":baseline.cycles,"cycles":result.cycles,"original_words":p.code().len(),"words":q.code().len()+q.extra.len(),"status":result.status,"virtualized":plan.virtualized,"patched":plan.patches.len(),"enumerated_pairs":plan.pair_count(),"stoke_sites":plan.learned.len(),"merged_windows":plan.windows,"merged_slots":plan.window_slots}),
         )
     }
     fn rewrite_application(&self, input: &Path, isa: &Isa, legal: Id) -> Result<(arm::Run, Value)> {
         let (p, baseline) = self.compile(input, isa)?;
         let mut db = Database::open(self.cfg)?;
         db.improve(
-            &rewrite::profile(&p, &baseline),
+            &rewrite::profile(&p, &baseline, false).groups,
             &isa.b,
             &[legal],
             self.cfg.searches,
@@ -536,7 +547,7 @@ impl Job<'_> {
             None
         };
         let until = self.started + Duration::from_secs(self.cfg.budget * 2 / 3);
-        let profile = rewrite::profile(&p, &baseline);
+        let profile = rewrite::profile(&p, &baseline, !self.cfg.no_merge);
         let mut db = Database::open(self.cfg)?;
         let search_started = Instant::now();
         let estimate_area = |bdd: &bdd::Bdd, legal| {
@@ -850,6 +861,7 @@ impl Job<'_> {
             }
             for f in [
                 "selected-rewrites.json",
+                "rewrite-options.json",
                 "application_rewritten.elf",
                 "stdout.bin",
                 "rewrites.smt2",
@@ -1130,7 +1142,13 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             for r in &selected {
                 book.put(r.clone());
             }
-            let plan = rewrite::rewrite(&p, &isa.b, l, &book)?;
+            // Outputs without the options file predate block merging.
+            let options = directory.join("rewrite-options.json");
+            let merge = options.exists() && {
+                let v: Value = serde_json::from_slice(&fs::read(&options)?)?;
+                v["merge_windows"].as_bool() == Some(true)
+            };
+            let plan = rewrite::rewrite(&p, &isa.b, l, &book, merge)?;
             ensure!(plan.learned == selected, "STOKE audit records differ");
             plan.audit(&p, &q, directory, remaining(job.deadline)?.min(20))?;
             let original = arm::run(&p, cfg.limit, job.deadline)?;
@@ -1534,7 +1552,7 @@ fn load_isa(path: &Path) -> Result<Isa> {
     Isa::with_implicit_fields(definition, "arm7tdmi-arm", &["cond"], lower::basis)
 }
 
-struct ArmFeedback<'a>(&'a [rewrite::Group], &'a mut Database);
+struct ArmFeedback<'a>(&'a rewrite::Profile, &'a mut Database);
 
 impl search::Feedback for ArmFeedback<'_> {
     fn estimate(&self, b: &bdd::Bdd, legal: Id) -> (u64, usize) {
@@ -1542,7 +1560,7 @@ impl search::Feedback for ArmFeedback<'_> {
     }
 
     fn improve(&mut self, b: &bdd::Bdd, legal: &[Id], until: Instant) -> bool {
-        self.1.improve(self.0, b, legal, 4, until)
+        self.1.improve(&self.0.groups, b, legal, 4, until)
     }
 }
 
