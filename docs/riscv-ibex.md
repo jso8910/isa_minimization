@@ -90,8 +90,17 @@ division by zero. `rewrite-witnesses.json` records the STOKE replacements
 so verification can check the exact output independent of search timing.
 
 The GA preserves the base integer lowering basis and uses profiled visit
-counts and approximate expansion costs. Finalists are rewritten before
-mapping. The selected image and the original must agree on output, exit
+counts and approximate expansion costs. The slowdown cap bounds the
+estimated instruction count during search. Infeasible designs are dropped.
+Measured trials start with the smallest whole-form policy under the cap,
+then follow estimated area, with estimates over the cap last. Up to three
+designs reach proof and mapping. Finalists are rewritten before
+mapping. A rewrite is rejected early if it executes more instructions than
+the cap allows in original gate cycles. This is sound because the board
+grants at most one 32-bit instruction fetch per cycle. With `--no-rtl`, the
+cap applies to instruction counts. Each rejected design keeps its reason in
+`candidate-N/rejected.txt`. `cargo test -p tailor-riscv trial` checks the
+ordering. The selected image and the original must agree on output, exit
 status and data/heap memory. Wider application-specific policies can pass
 hardware specialization even when the software translator cannot lower a
 site. The smaller fallback covers M, arithmetic and logic, direct predicates,
