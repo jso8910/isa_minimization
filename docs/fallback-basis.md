@@ -33,10 +33,11 @@ per-instruction rewrite recipes. See [porting](porting.md).
 
 ## Checking for alternatives
 
-The production commands still require the fixed sets above.
-`crates/tailor-core/src/capability.rs` contains a more flexible check that
-no command uses yet. It asks whether the legal encodings provide at least
-one way to do each thing the lowering needs.
+`specialize`, `rewrite`, `verify` and the legacy searches still require the
+fixed sets above. `crates/tailor-core/src/capability.rs` contains a more
+flexible check, used by `optimize` on both targets with `search::explore`.
+It asks whether the legal encodings provide at least one way to do each
+thing the lowering needs.
 
 A target supplies required capabilities and rules. A rule describes one
 emitter path. It yields one capability, lists the other capabilities it
@@ -70,6 +71,21 @@ separate capabilities for each width.
 Run `cargo test -p tailor-core capability` for the solver tests. They use
 small ARM-like and RISC-V-like rule sets and compare random rule sets with an
 independent fixpoint. They do not test either target's emitter.
+
+ARM's rules (`lower::rules`) describe whole-image virtualization, the
+fallback that always applies. Its emitter tries a native word at each step
+and otherwise uses one fixed sequence of basis words; it never picks between
+alternative primitive sets. The rules therefore partition the basis, one
+rule per family (B EQ/CS/MI/VS/AL, unshifted AND/ADD/ADC/SBC/SUBS/MOV/MVN,
+the five one-bit shifts, LDR/STR/LDRB/STRB `[rn,#0]`, the r12 register bank
+and `MOV pc,rN`), plus derived constant, subtract, OR and XOR rules. ARM
+viability is thus the same as the fixed basis check; the rules add named
+diagnostics. `cargo test -p tailor-arm7tdmi lowering_rules` checks that the
+rule encodings equal the basis and that a policy whose only store is
+`STR rd,[pc,#imm]` lacks `StoreComputed(Word)`.
+`every_fallback_lowers_within_the_rule_encodings` virtualizes over a
+thousand data, memory, multiply, block, swap and branch words with only the
+rule encodings legal.
 
 ## Measured results
 
