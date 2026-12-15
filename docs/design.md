@@ -16,6 +16,19 @@ The ARM effect definitions, candidate import, and sequential Z3 verifier come fr
 
 The [STOKE implementation](../crates/tailor-core/src/stoke.rs) changes an opcode, changes an operand, swaps slots or replaces a slot. Two slots can be inactive. Legal mutation buckets give symmetric proposals. The walk accepts improvements and probabilistically accepts regressions. First minimize live-output bit errors over edge cases and seeded probes, with credit for a value in the wrong register. Validate exact test matches symbolically, add counterexamples, then optimize fetch cost while keeping the best proved body. Unknown is a miss.
 
+`stoke::search_with` also accepts a starting body, as STOKE's optimization phase does. The default workflow does not use it yet.
+
+- The starting body is proved before anything else. If that succeeds, the walk minimizes cost at once. If it is refuted or unknown, the walk still starts there but never returns it. `Outcome::initial` records the verdict.
+- A starting word outside the vocabulary needs mutation masks from `Problem::masks`, which also asserts that the word is legal. Otherwise the call returns `SeedError::Unsupported`. Added words join the pool before the mutation buckets are built, so proposals stay symmetric.
+- A starting body longer than `slots` raises the slot count to its own length. It is never truncated.
+- `cost_bound` returns only strictly cheaper bodies. Costs of one or less count as minimal, and empty bodies are never proposed.
+- `restart` returns to the cheapest proved body, else the starting body, else a random body, after that many proposals without a new proof.
+- `proof_limit` caps each proof. The engine checks the deadline before every proposal and proof but cannot interrupt an adapter, so `validate` must honor the `until` it receives.
+
+The unit tests use a 9-bit machine state that is checked exhaustively. They pin the results and evaluation order of the original `search`.
+
+Measured with the ignored test `measure_seeded_against_unseeded`, 200 seeds each, slots equal to the source length. For a 6-word source with a 3-word optimum, 20,000 steps with restart every 4,000 found the optimum in 94 of 200 seeded runs and 12 of 200 unseeded runs. At 100,000 steps the counts were 96 and 45. For a 5-word source with a 2-word optimum, 5,000 steps with restart 1,000 found it in 136 and 100 runs. At 100,000 steps both found it in all 200. Without restarts the seeded walk drifts from its start: 41 against 37 for the 6-word source at 100,000 steps.
+
 The ARM vocabulary covers unconditional flag-independent register arithmetic, logic, selected shifts, constants and multiplies. Memory, control flow, PC, SP, carry-dependent operations and flag writes stay outside stochastic search. These limits apply to search, not to the deterministic translator. The default workflow searches one original instruction at a time.
 
 `.tailor/rewrites.json` keeps several bodies per concrete word and search observations. Reuse requires a subset of the proved live outputs and legal replacement words. Replay reconstructs the plan from `selected-rewrites.json`, checks ELF bytes and re-proves selected STOKE bodies in context. The persistent store is unnecessary for replay.
