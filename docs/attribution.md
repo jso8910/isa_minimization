@@ -317,6 +317,12 @@ general hardware edit and liveness proofs retain the existing ABC basis.
   code. The existing STOKE path remains available under its prior
   attribution. The measurements in `docs/fallback-basis.md` use the
   previously credited Embench revision and synthesis/simulation tools.
+- Jason proposed requiring at least one way to do each kind of operation in
+  place of a fixed encoding list. Claude Code wrote the solver in
+  `crates/tailor-core/src/capability.rs`. No implementation was imported.
+- Donald E. Knuth, [A Generalization of Dijkstra's Algorithm](https://doi.org/10.1016/0020-0190(77)90002-3),
+  Information Processing Letters 6(1), 1977, pp. 1–5. Background for choosing
+  the cheapest acyclic derivation.
 
 For the longer Ibex evaluation, TAILOR uses the abstraction-refinement
 mode of the same ABC 1.01 PDR engine (`pdr -t`, as described in its

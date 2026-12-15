@@ -31,6 +31,46 @@ control-flow relocation, and memory effects in the target adapter. The shared
 logic search, arithmetic identities and decision tree require no new
 per-instruction rewrite recipes. See [porting](porting.md).
 
+## Checking for alternatives
+
+The production commands still require the fixed sets above.
+`crates/tailor-core/src/capability.rs` contains a more flexible check that
+no command uses yet. It asks whether the legal encodings provide at least
+one way to do each thing the lowering needs.
+
+A target supplies required capabilities and rules. A rule describes one
+emitter path. It yields one capability, lists the other capabilities it
+uses, and lists every encoding it may emit itself. The solver enables a rule
+when all of those encodings are legal and its prerequisites are already
+derived. It settles capabilities in increasing total cost and uses
+declaration order for ties. This gives three properties:
+
+- Two rules that need each other cannot justify each other.
+- A larger legal set never loses a capability.
+- The same inputs always give the same derivation, ordered so that each
+  step depends only on earlier steps.
+
+A rejected policy gets the missing capabilities, the rules that were tried,
+and the lowest forbidden word for each blocked encoding set. The check only
+reads the BDD, so candidates can share one BDD across threads.
+
+**The solver does not know what instructions do.** A result is sound only if
+each rule matches a real emitter path, its encoding sets cover every register
+and immediate that path can emit, and the emitter follows the chosen rule.
+Rules must also leave enough scratch registers for their callers. When adding
+real rules, test that every word the emitter produces for a chosen rule is in
+the sets declared by that rule or its prerequisites. Keep the static legality
+check on the final program.
+
+Memory access needs care. `StoreComputed` means a store to an address held in
+a register. A PC-relative store such as `STR rd,[pc,#imm]` provides only
+`StoreFixed`, because it cannot follow a pointer. Loads and stores have
+separate capabilities for each width.
+
+Run `cargo test -p tailor-core capability` for the solver tests. They use
+small ARM-like and RISC-V-like rule sets and compare random rule sets with an
+independent fixpoint. They do not test either target's emitter.
+
 ## Measured results
 
 | Target | Previous basis encodings | Smaller basis encodings | Reduction |
