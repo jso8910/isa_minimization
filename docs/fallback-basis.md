@@ -21,6 +21,30 @@ can retain additional encodings to avoid expansions on hot paths.
   operations. It builds LUI and AUIPC constants at the original PC without
   spilling, which also works before SP is initialized. Other snippets infer
   which registers need saving from their emitted words.
+- RV32 chooses between recipes per site. It takes the first legal
+  single-word identity, else the shortest legal recipe: inverse branch over
+  a JAL, then SLT/SLTU and a branch on zero; LUI+ADDI, ADDI+SLLI digits
+  (each SLLI by the trailing zero count of the rest, at most three digits)
+  or 11-bit ADDI digits joined by additions; `sub x0`-based complement when
+  `xori -1` is illegal. MULH, MULHSU and MULHU use four MUL partial products
+  when the MUL words are legal (Hacker's Delight 8-2: with a = a1·2¹⁶ + a0,
+  t = a1·b0 + (a0·b0 ≫ 16) and w1 = (t & 0xffff) + a0·b1 cannot overflow,
+  and the high word is a1·b1 + (t ≫ 16) + (w1 ≫ 16), with arithmetic
+  shifts for signed halves). Otherwise the shift-and-add loop runs over the
+  unsigned smaller operand when BGEU is legal (all but MULHSU are symmetric).
+  After emission, each live scratch register is renamed to a dead register
+  the stub does not name, if every renamed word stays legal, and only the
+  remaining live scratch registers are spilled. A taken branch exit without
+  a frame jumps straight to the guest target.
+- Tests (`cargo test -p tailor-riscv rewrite`): `every_recipe_agrees_with_the_interpreter`
+  runs each stub under legal sets that select each recipe, with and
+  without dead registers, on edge and random operands against the
+  interpreter, and checks every emitted word is legal;
+  `identities_agree_with_the_interpreter` does the same for each
+  single-word identity; `cheaper_recipes_are_chosen_when_legal` checks the
+  selection. `alternative_rules_replace_their_basis_rule` and
+  `estimated_words_equal_the_emitted_stubs` in `lib.rs` check the rules and
+  the estimate.
 - Both targets keep their existing proved STOKE replacement path and prefer
   legal native encodings. Memory widths stay native because wider emulation
   can change MMIO traffic. The RV32 fallback still relies on a native logical

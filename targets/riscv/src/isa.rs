@@ -276,7 +276,7 @@ fn basis_mask(op: Op) -> Option<(u32, u32)> {
 }
 
 /// Mask and match bits of one form.
-fn encoding(op: Op) -> (u32, u32) {
+pub(crate) fn encoding(op: Op) -> (u32, u32) {
     let e = TABLE
         .iter()
         .find(|e| e.op == op)
@@ -290,28 +290,39 @@ const SP: u32 = 2;
 
 /// Capability rules for the lowering in `rewrite.rs`.
 ///
-/// The stub emitter has one path per capability. It tries the native word
-/// first and otherwise falls back to one fixed set of primitives; it never
-/// chooses between alternative primitive sets. Each rule therefore lists
-/// exactly the words its path can emit:
+/// The stub emitter tries the native word first. Otherwise it uses the
+/// cheapest recipe whose words are all legal, so a capability can have
+/// several rules, one per recipe. Each rule lists exactly the words its
+/// recipe can emit:
 ///
 /// - `addi`: moves, increments, SP adjustment, 12-bit and 11-bit digit
 ///   constants, and immediate operands. Any registers and immediate.
 /// - `add`, `and`, `srl`: the remaining word primitives. `sub`, `or`,
 ///   `xor`, `sll`, `sra`, `slt*` and the M loops are lowered to these.
-/// - `xori-not`: complement, `xori rd, rs, -1` only.
-/// - `beq`: every conditional branch lowers to BEQ (and a JAL for BNE).
+/// - `xori-not`: complement as `xori rd, rs1, -1`. `sub-not`: complement as
+///   `sub rd, x0, rs1; addi rd, rd, -1`.
+/// - `beq`: conditional branches as BEQ, with BNE as BEQ over a JAL.
+///   `bne-jump`: BEQ as BNE over a JAL when BEQ is illegal. Ordered
+///   conditions use their inverse over a JAL when that is legal, else SLT or
+///   SLTU (lowered as needed) and a branch on zero.
 /// - `jal-x0`: local jumps and stub returns. Stubs never link.
 /// - `lw-sp`, `sw-sp`: scratch spills, always based on x2.
-/// - Constants need `addi` and `add` (for the 11-bit shifts) and take no
-///   encodings of their own; LUI is used only when that exact word is legal.
+/// - Constants: `addi-digits` (11-bit ADDI digits joined by additions),
+///   `lui-constant` (LUI and ADDI), `slli-constant` (ADDI digits joined by
+///   SLLI). The emitter takes the shortest candidate whose words are legal.
 ///
-/// Hence the rules describe the fixed basis of `basis_mask` minus the
-/// encodings that only the guest program, never the emitter, produces: JALR,
-/// JAL with a link register, byte and half loads and stores, loads and stores
-/// not based on SP, ECALL and EBREAK. Those must stay legal only where the
-/// program itself uses them, which the caller enforces as required words.
-/// Register pressure is not modelled: stubs spill every scratch they use.
+/// Recipes without a rule are used only where every word they emit is
+/// legal, and never as the only path: MULH, MULHSU and MULHU from four MUL
+/// partial products, the operand swap before the multiply loop (BGEU),
+/// single-word identities, and renaming a live scratch register to a dead
+/// one. The final legality check covers them like every other word.
+///
+/// The rules exclude encodings that only the guest program, never the
+/// emitter, produces: JALR, JAL with a link register, byte and half loads
+/// and stores, loads and stores not based on SP, ECALL and EBREAK. Those must
+/// stay legal only where the program itself uses them, which the caller
+/// enforces as required words. Register pressure is not modelled: a stub
+/// spills each live scratch register it cannot rename to a dead one.
 pub fn lowering_rules(b: &mut Bdd) -> RuleSet {
     use Capability as C;
     let mut cube = |op, mask: u32, bits: u32| {
@@ -327,12 +338,24 @@ pub fn lowering_rules(b: &mut Bdd) -> RuleSet {
         Rule::new("xori-not", C::Not, 1)
             .emits("xori rd, rs1, -1", cube(Op::Xori, 0xfff0_0000, 0xfff0_0000)),
         Rule::new("beq", C::BranchIfZero, 1).emits("beq", cube(Op::Beq, 0, 0)),
+        Rule::new("bne-jump", C::BranchIfZero, 1)
+            .emits("bne", cube(Op::Bne, 0, 0))
+            .needs([C::Jump]),
+        Rule::new("sub-not", C::Not, 1)
+            .emits("sub", cube(Op::Sub, 0, 0))
+            .needs([addi]),
         Rule::new("jal-x0", C::Jump, 1).emits("jal x0", cube(Op::Jal, 0xf80, 0)),
         Rule::new("lw-sp", C::LoadComputed(Width::Word), 1)
             .emits("lw rd, imm(x2)", cube(Op::Lw, 0xf8000, SP << 15)),
         Rule::new("sw-sp", C::StoreComputed(Width::Word), 1)
             .emits("sw rs2, imm(x2)", cube(Op::Sw, 0xf8000, SP << 15)),
         Rule::new("addi-digits", C::Constant, 1).needs([addi, C::Add]),
+        Rule::new("lui-constant", C::Constant, 1)
+            .emits("lui", cube(Op::Lui, 0, 0))
+            .needs([addi]),
+        Rule::new("slli-constant", C::Constant, 1)
+            .emits("slli", cube(Op::Slli, 0, 0))
+            .needs([addi]),
     ];
     let required = [
         addi,

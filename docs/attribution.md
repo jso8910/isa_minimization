@@ -330,6 +330,16 @@ general hardware edit and liveness proofs retain the existing ABC basis.
 - Jason proposed requiring at least one way to do each kind of operation in
   place of a fixed encoding list. Claude Code wrote the solver in
   `crates/tailor-core/src/capability.rs`. No implementation was imported.
+- Henry S. Warren, Jr., *Hacker's Delight*, 2nd ed., Addison-Wesley, 2012,
+  section 8-2 (multiply high signed and unsigned from 16-bit halves). Direct
+  use of the published algorithm for the RISC-V MULH/MULHSU/MULHU recipe in
+  `targets/riscv/src/rewrite.rs` (`partial_products`). The Rust code, the
+  MULHSU shift choice and the register plan are local; no code was copied.
+- Background only: LLVM's RISC-V constant materialization
+  (`llvm/lib/Target/RISCV/MCTargetDesc/RISCVMatInt.cpp`, Apache-2.0 with
+  LLVM exceptions) also builds constants from ADDI and SLLI by the trailing
+  zero count. `shifted_constant` in `rewrite.rs` is a local implementation
+  of the same idea; no LLVM code was copied.
 - Donald E. Knuth, [A Generalization of Dijkstra's Algorithm](https://doi.org/10.1016/0020-0190(77)90002-3),
   Information Processing Letters 6(1), 1977, pp. 1–5. Background for choosing
   the cheapest acyclic derivation.

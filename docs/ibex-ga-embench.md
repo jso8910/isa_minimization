@@ -184,3 +184,35 @@ run's log and were not used. The table above is superseded.
 The caveats above still apply. Our absolute SKY130 areas average 1.30
 times æSIP's, which reflects the different baselines and flows. ud keeps
 `mul`, `div` and `rem` under the 1.2× cap. tarfind keeps most of the ISA.
+
+### Alternative RISC-V lowerings
+
+This pass reran five programs after the per-site recipe choice in
+`targets/riscv/src/rewrite.rs` (see [fallback bases](fallback-basis.md)):
+same command, budget 1200, 4 concurrent, `RAYON_NUM_THREADS=4`. All five
+passed `optimize` and `verify` (software, hardware equivalence, gate
+replay). Rejected proof batches, recorded in each log and not used: ud 1,
+matmult-int 3, tarfind 5, aha-mont64 4, md5sum 0.
+
+First, `tailor rewrite` measured the interpreter instruction ratio of
+excluding one form at a time, before and after the change. Selected
+ratios: aha-mont64 MULHU 2.18 → 1.12 (MUL partial products), slli 1.42 →
+1.07, bltu 1.34 → 1.13; tarfind BNE 3.04 → 1.08, LUI 1.68 → 1.15, MULH
+5.87 → 1.48; ud MUL 2.97 → 2.16, BNE 1.99 → 1.56; BEQ became excludable
+(ud 1.19, others ≤ 1.01). MUL in matmult-int (10.2), tarfind (4.0) and ud
+(2.2) and DIV in ud (6.0) stay far above the 1.2× cap, so these programs
+keep the multiplier.
+
+| Workload | Nangate area (Final suite) | SKY130 µm² (Final suite) | Cycles ratio (Final suite) | M kept |
+|---|---:|---:|---:|---|
+| aha-mont64 | 28,889 (29,156) | 141,847 (142,362) | 1.110 (1.004) | mul (was mul, mulhu) |
+| ud | 31,605 (31,628) | 155,930 (155,880) | 1.000 (1.031) | mul, div, divu |
+| matmult-int | 29,021 (28,999) | 142,442 (142,492) | 1.010 (1.117) | mul |
+| tarfind | 30,356 (30,356) | 149,301 (149,301) | 1.000 (1.000) | mul, mulh |
+| md5sum | 25,300 (25,300) | 121,986 (121,986) | 1.003 (1.009) | none |
+
+aha-mont64 now drops MULHU (−0.9% Nangate, −0.4% SKY130). The other
+changes are within ±0.1% and in both directions (matmult-int Nangate
++0.08%, ud SKY130 +0.03%); the md5sum control is unchanged. tarfind would
+need MULH under about 1.2×, but the partial-product recipe still costs
+1.48× there.
