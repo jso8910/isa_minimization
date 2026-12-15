@@ -35,7 +35,7 @@ pub enum Expr {
         same: String,
     },
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub exclude: Vec<Expr>,
@@ -173,6 +173,23 @@ impl Isa {
         }
         ensure!(bits.len() <= 32);
         Ok(bits)
+    }
+    /// Fields that constrain one form: its declared operands, then fields that
+    /// apply to every form, such as ARM `cond`. The `word` pseudo-field names
+    /// the whole encoding and is omitted.
+    pub fn form_fields(&self, form: usize) -> Vec<&str> {
+        let mut fields: Vec<&str> = vec![];
+        for field in self.def.forms[form]
+            .3
+            .split_whitespace()
+            .chain(self.def.global_fields.iter().map(String::as_str))
+            .chain(self.implicit_fields.iter().map(String::as_str))
+        {
+            if field != "word" && !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+        fields
     }
     fn field_set(&mut self, f: &str) -> Result<Id> {
         if f == "word"

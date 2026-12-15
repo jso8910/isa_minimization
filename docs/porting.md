@@ -34,7 +34,10 @@ Implement `ExecutionBackend` for static legality and reference execution.
 Supply an `Isa::from_definition` encoding table and a constructive basis,
 then implement `search::Feedback` for software costs and optional recipe
 discovery. Return `(u64::MAX, usize::MAX)` when a policy leaves the program
-with no translation, and drop such candidates before measuring finalists. Implement `stoke::Problem` for target vocabulary, probes, and
+with no translation, and drop such candidates before measuring finalists.
+`search::explore` searches field patterns from the definition itself. It
+needs a viability closure instead of a basis and, optionally, the register
+fields to hold fixed. Implement `stoke::Problem` for target vocabulary, probes, and
 equivalence. To start `stoke::search_with` from existing code, also implement
 `Problem::masks` for legal words that the vocabulary omits. Wrapping an architecture-specific toolchain or emulator belongs
 in the target crate. The engine's current instruction width is 32 bits. Reuse
