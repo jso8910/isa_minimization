@@ -176,6 +176,10 @@ the ARM optimizer.
 | Does not read or write the PC for B and BL | Control flow is tracked separately |
 | Kills the flags for an arithmetic S form that writes the PC | The definitions do not model CPSR restoration, and keep the flags |
 
+### Libraries for floating-point programs
+
+The RISC-V target config names one `libc` archive or linker script. Programs that call floating-point helpers or `<math.h>` also need libm and a soft-float libgcc for the selected ABI (rv32im/ilp32). A linker script with `GROUP(libc.a libm.a libgcc.a)` can be given as `libc`. [Ibex results](ibex-ga-embench.md#ai-rewrite-results) describes the wikisort case.
+
 ## New ISA or extension
 
 The RV32 port is a small example. `definitions.rs` specifies encodings and
