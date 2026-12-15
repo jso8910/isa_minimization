@@ -1,6 +1,7 @@
 //! RISC-V target adapter. ISA extensions, ELF layout, and board conventions
 //! live here. The shared engine owns policy, synthesis, equivalence, and GA.
 mod board;
+pub mod definitions;
 mod isa;
 mod machine;
 mod program;

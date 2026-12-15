@@ -194,6 +194,35 @@ effects, run both on the same states with the
 registers and memory, and choose a `PcConvention`. Expressions include unsigned
 division and helpers for the RISC-V signed forms.
 
+### RV32IM specification
+
+`targets/riscv/src/definitions.rs` describes every RV32I and M form of the
+`isa.rs` table as an `ISA`. No CLI path uses it yet. Its conventions:
+
+| Rule | Choice |
+|---|---|
+| Registers | `x0`..`x31` with 5-bit identifiers. `x0` reads select zero and writes are guarded by `rd != 0` |
+| PC | Identifier 32 with a 6-bit identifier, outside the GPR space. Reads give the instruction's own address (`PcConvention::RV32`) |
+| Control transfers | Taken branches, JAL and JALR write the PC. JALR clears bit 0 |
+| Division | `UnsignedDivide`, `UnsignedRemainder` and the RISC-V signed helpers |
+| FENCE, FENCE.TSO | No effects, since one hart has no ordering to observe |
+| ECALL, EBREAK | Listed in `UNSUPPORTED_BY_SPEC` and absent from the `ISA`, so they do not decode |
+| Alignment | Not modelled for data or jump targets |
+
+`cargo test -p tailor-riscv definitions` checks that the specification decodes
+each word to the same table row on random words, random words of each form and
+one-bit near misses. It runs the evaluator and `machine::step` on edge and
+random operands for every supported form, including `x0` operands, PCs near
+wrapping, and loads and stores in a shared memory window. It also checks a few
+`effect_analysis` access sets.
+
+| Known difference from `machine.rs` | Cause |
+|---|---|
+| A jump or taken branch to a target that is not 4-byte aligned is an interpreter error | The board allows no compressed code. The specification has no alignment rule |
+| ECALL and EBREAK go to `TEXT` in the interpreter | Board trap convention, not specified |
+| A load or store outside RAM goes to `TEXT` in the interpreter, and a store to read-only memory, `UART` or `EXIT` is special | Board memory map. The evaluator leaves this to the `State` adapter |
+| A load into `x0` reads memory in the interpreter | The specification disables the effect, so no read is made or reported |
+
 A target that emits several policies should call `Model::emit_certified` and
 `Model::register` between trials, which lets a stricter policy start from
 proved edits. `pipeline-proof.json` then carries any larger policy that replay
