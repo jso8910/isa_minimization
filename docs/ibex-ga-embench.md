@@ -48,3 +48,64 @@ estimated at no slowdown, was third and was never measured. An earlier
 [no-M map](ibex-long-proofs.md) ran `statemate` with unchanged cycles at
 25,369.218. For the other four workloads, every estimated low-area policy
 exceeded 1.6 times the original instructions.
+
+## ai-rewrite results
+
+These runs use the `ai-rewrite` branch: the open genome, the
+capability check, proof reuse and the corrected finalist order. Each
+program ran `optimize` with `--budget 1200 --resource-proof-seconds 310
+--pipeline-mapping fast --max-slowdown 1.2`, then a separate `verify`.
+Four programs ran concurrently, each with `RAYON_NUM_THREADS=4`.
+
+An earlier pass that ran eight programs at once is not reported here.
+ABC proof jobs hit their wall-clock timeout 7 to 15 times per program,
+so several programs fell back to the legal baseline. Concurrency affects
+results through proof timeouts.
+
+Every row passed `verify`: software, hardware equivalence and mapped gate
+replay. Areas are mapped areas. Cycles come from simulating the mapped
+Nangate netlist. SKY130 areas remap the selected edits with the æSIP
+artifact's SKY130 Liberty. The unrestricted SKY130 baseline is
+156,672.76 µm². The Nangate baseline is 31,779.286.
+
+| Workload | Nangate area | SKY130 µm² | Cycles ratio | æSIP 1.2×, SKY130 µm² (Δ vs PDAG) |
+|---|---:|---:|---:|---:|
+| nsichneu | 25,161 (−20.8%) | 121,308 (−22.6%) | 1.000 | 89,834 (−3.3%) |
+| huffbench | 25,277 (−20.5%) | 122,061 (−22.1%) | 1.009 | 90,410 (−0.1%) |
+| slre | 25,277 (−20.5%) | 122,061 (−22.1%) | 1.000 | 90,772 (−2.5%) |
+| md5sum | 25,300 (−20.4%) | 121,986 (−22.1%) | 1.009 | 93,032 (−0.5%) |
+| statemate | 25,343 (−20.3%) | 122,454 (−21.8%) | 1.000 | 90,695 (−3.0%) |
+| matmult-int | 28,999 (−8.8%) | 142,492 (−9.1%) | 1.117 | 111,630 (−8.5%) |
+| aha-mont64 | 29,156 (−8.3%) | 142,362 (−9.1%) | 1.004 | 112,000 (0.0%) |
+| tarfind | 30,466 (−4.1%) | 149,732 (−4.4%) | 1.000 | 112,520 (−3.0%) |
+| edn | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 112,632 (−1.2%) |
+| picojpeg | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 114,425 (−0.5%) |
+| ud | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 126,873 (−0.1%) |
+| wikisort | 31,716 (−0.2%) | 156,419 (−0.2%) | 1.000 | 111,800 (−14.0%) |
+| primecount | failed | | | 112,520 (−3.5%) |
+| geomean, 12 | −10.8% | −11.7% | | (−3.1%) |
+
+The æSIP column is computed from its Table III as PDAG area × (1 + Δ).
+Its reductions are relative to PDAG, which is already ISA-pruned. Ours
+are relative to the full RV32IM Ibex. The æSIP latency is a table latency
+times block counts, not a gate simulation. The two SKY130 flows also
+differ. Our absolute SKY130 areas average 1.33 times the æSIP areas. Most
+of that gap is in the baselines: our full Ibex maps to 156,673 µm², and
+their PDAG baselines range from 90,500 to 130,000 µm². This comparison
+cannot attribute the gap without synthesizing their netlists with our
+flow.
+
+Limitations seen in these runs:
+
+- edn, picojpeg, ud and wikisort keep multiply at the 1.2× cap. Each had
+  15 ABC timeouts on field and precision proofs, so no edit beyond the
+  legal baseline was certified.
+- primecount is missing from the Embench copy used here. The æSIP copy
+  includes its own board support through a placeholder path and uses
+  `CPU_MHZ`. After removing those includes and renaming the scale factor,
+  TAILOR rejected the image with `invalid RV load range`.
+- wikisort needs libm and a soft-float libgcc. The stock target config
+  links neither. It ran with a local linker script that groups newlib
+  `libc.a`, newlib `libm.a`, and the rv32im/ilp32 `libgcc.a` from a GCC
+  16.1.0 riscv-tools install. The script is not committed because it
+  names local paths.

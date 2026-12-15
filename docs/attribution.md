@@ -338,3 +338,11 @@ mode of the same ABC 1.01 PDR engine (`pdr -t`, as described in its
 local command help). This is an external solver option in
 `crates/tailor-core/src/pipeline/taint.rs`. The invariant still certifies
 the original sequential witness. See the existing ABC notice above.
+
+The `ai-rewrite` Ibex results use Embench `primecount` from the æSIP
+artifact's Embench copy. Its board-support includes were removed and
+`CPU_MHZ` was renamed to `GLOBAL_SCALE_FACTOR` locally. The run failed,
+and no file from that copy is committed. wikisort linked against newlib
+libm and GCC 16.1.0's soft-float rv32im/ilp32 libgcc through a local
+linker script. Neither is committed. See the existing newlib and GCC
+notices.
