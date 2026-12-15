@@ -1,7 +1,10 @@
 //! Address-stable lowering of RV32 arithmetic and direct conditions.
 //! Stubs save scratch state and retain the original control destinations.
 //! A scratch register that is dead after the original instruction (see
-//! `crate::liveness`) is neither saved nor restored.
+//! `crate::liveness`) is neither saved nor restored, and a live scratch
+//! register is renamed to an unused dead one when that keeps every word
+//! legal. Where several recipes exist the emitter picks the shortest one
+//! whose words are all legal; see docs/fallback-basis.md.
 use crate::{
     isa::{self, Op, imm_b, imm_i, rd, rs1, rs2},
     program::{EXTRA, NOP, Program},
@@ -18,7 +21,7 @@ use tailor_core::{
 /// options, so `verify` can report saved runs from older rewriters as stale
 /// instead of as an unexplained replay mismatch. Runs saved before this
 /// field existed have no `rewrite-provenance.json` and count as stale.
-pub const REWRITER_VERSION: u32 = 1;
+pub const REWRITER_VERSION: u32 = 2;
 
 const SP: usize = 2;
 const A: usize = 5;
@@ -66,8 +69,95 @@ fn jump(pc: u32, dest: u32) -> Result<u32> {
         | 0x6f)
 }
 
+/// Loop shape of a recipe, for the dynamic cost estimate. Straight-line
+/// recipes cost their static size; loops use per-family estimates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Loop {
+    None,
+    Shift,
+    Multiply,
+    WideMultiply,
+    Divide,
+}
+
+/// Size and estimated executed instructions of one lowered site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cost {
+    pub words: usize,
+    pub instructions: u64,
+}
+
+impl Loop {
+    /// Estimated instructions per visit. Straight-line and branch stubs
+    /// count every word, so both exits are charged; loop figures are the
+    /// calibrated per-family estimates and are not exact.
+    fn instructions(self, words: usize) -> u64 {
+        let w = words as u64;
+        match self {
+            Loop::None => w,
+            Loop::Shift => w + 60,
+            Loop::Multiply => 100.max(w * 2),
+            Loop::WideMultiply => 190.max(w * 3),
+            Loop::Divide => 325.max(w * 6),
+        }
+    }
+}
+
+/// `value` as ADDI digits joined by SLLI, built in `d` alone: the low
+/// signed 12 bits are added after the rest is built and shifted by its
+/// trailing zero count. None if a SLLI word is illegal. At most three
+/// digits, since each shift is at least 12.
+fn shifted_constant(d: usize, value: u32, legal: &dyn Fn(u32) -> bool) -> Option<Vec<u32>> {
+    let lo = isa::sign(value & 4095, 12) as i32;
+    if value == lo as u32 {
+        return Some(vec![i(0x13, 0, d, 0, lo)]);
+    }
+    let rest = value.wrapping_sub(lo as u32);
+    let shift = rest.trailing_zeros();
+    let mut words = shifted_constant(d, ((rest as i32) >> shift) as u32, legal)?;
+    let slli = i(0x13, 1, d, d, shift as i32);
+    legal(slli).then_some(())?;
+    words.push(slli);
+    if lo != 0 {
+        words.push(i(0x13, 0, d, d, lo));
+    }
+    Some(words)
+}
+
+/// Register fields (rd, rs1, rs2) present in the formats stubs emit.
+fn fields(word: u32) -> [bool; 3] {
+    match word & 0x7f {
+        0x13 | 0x03 | 0x67 => [true, true, false],
+        0x33 => [true, true, true],
+        0x63 | 0x23 => [false, true, true],
+        0x37 | 0x17 | 0x6f => [true, false, false],
+        _ => [false; 3],
+    }
+}
+
+const SHIFTS: [u32; 3] = [7, 15, 20];
+
+/// Registers a word names (bit n = xn).
+fn registers(word: u32) -> u32 {
+    (0..3)
+        .filter(|&k| fields(word)[k])
+        .fold(0, |m, k| m | 1 << ((word >> SHIFTS[k]) & 31))
+}
+
+/// `word` with every field naming `from` changed to `to`.
+fn rename(word: u32, from: usize, to: usize) -> u32 {
+    (0..3).fold(word, |w, k| {
+        if fields(word)[k] && (w >> SHIFTS[k]) & 31 == from as u32 {
+            w & !(31 << SHIFTS[k]) | (to as u32) << SHIFTS[k]
+        } else {
+            w
+        }
+    })
+}
+
 struct Code<'a> {
     words: Vec<u32>,
+    shape: Loop,
     legal: &'a dyn Fn(u32) -> bool,
     // Inputs that must be read from their entry values after an earlier
     // operand copy could have overwritten them.
@@ -78,8 +168,17 @@ struct Code<'a> {
 
 impl Additive for Code<'_> {
     type Reg = usize;
+    /// `xori d, src, -1`, else `sub d, x0, src; addi d, d, -1` (rule
+    /// `sub-not`), since -src - 1 = !src.
     fn complement(&mut self, d: usize, src: usize) {
-        self.words.push(i(0x13, 4, d, src, -1));
+        let word = i(0x13, 4, d, src, -1);
+        let negate = r(0, 0x20, d, 0, src);
+        if !(self.legal)(word) && (self.legal)(negate) {
+            self.words.push(negate);
+            self.words.push(i(0x13, 0, d, d, -1));
+        } else {
+            self.words.push(word);
+        }
     }
     fn add(&mut self, d: usize, a: usize, b: usize) {
         self.words.push(r(0, 0, d, a, b));
@@ -120,6 +219,7 @@ impl Code<'_> {
                 self.mov(d, regs[plan.result]);
             }
             Some(Op::Sll) => {
+                self.shape = Loop::Shift;
                 self.words.push(i(0x13, 0, T, 0, 31));
                 self.words.push(r(7, 0, T, b, T));
                 self.mov(d, a);
@@ -194,22 +294,36 @@ impl Code<'_> {
             self.words.push(i(0x13, 0, d, a, 0));
         }
     }
+    /// Build `value` in `d`, touching no other register. Candidates: one
+    /// ADDI; LUI and ADDI (rule `lui-constant`); ADDI digits joined by SLLI
+    /// (rule `slli-constant`); 11-bit ADDI digits joined by additions (rule
+    /// `addi-digits`). The shortest candidate whose words are all legal wins.
     fn constant(&mut self, d: usize, value: u32) {
         let lo = isa::sign(value & 4095, 12) as i32;
         if value == lo as u32 {
             self.words.push(i(0x13, 0, d, 0, lo));
             return;
         }
+        let mut best: Option<Vec<u32>> = None;
+        let mut offer = |words: Vec<u32>| {
+            if best.as_ref().is_none_or(|b| words.len() < b.len()) {
+                best = Some(words);
+            }
+        };
         let lui = value.wrapping_sub(lo as u32) | (d as u32) << 7 | 0x37;
         if (self.legal)(lui) {
-            self.words.push(lui);
-            if lo != 0 {
-                self.words.push(i(0x13, 0, d, d, lo));
-            }
-            return;
+            offer(if lo != 0 {
+                vec![lui, i(0x13, 0, d, d, lo)]
+            } else {
+                vec![lui]
+            });
+        }
+        if let Some(words) = shifted_constant(d, value, self.legal) {
+            offer(words);
         }
         // Positive 11-bit digits fit ADDI, even when the sign bit of the
         // resulting word is set. Only the destination is live here.
+        let start = self.words.len();
         let mut source = 0;
         for shift in [22, 11, 0] {
             let digit = (value >> shift) & 2047;
@@ -221,6 +335,10 @@ impl Code<'_> {
                 source = d;
             }
         }
+        let digits = self.words.split_off(start);
+        offer(digits);
+        self.words
+            .extend(best.expect("the digit recipe always exists"));
     }
     fn here(&self) -> usize {
         self.words.len()
@@ -236,16 +354,24 @@ impl Code<'_> {
         self.words.push(0x6f);
         at
     }
+    /// Branch on `f` and return the word to patch with the taken target.
+    /// Recipes, in order: the native branch; the inverse branch over a JAL
+    /// (rule `bne-jump` for BEQ); for the ordered conditions, SLT or SLTU
+    /// into R and a branch on R. An illegal BEQ or BNE with no legal inverse
+    /// is emitted as is and rejected by the final legality check.
     fn branch(&mut self, f: u32, a: usize, b: usize) -> usize {
-        let base = (b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x63;
-        if (self.legal)(base) || f == 0 {
+        let word = |f: u32| (b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x63;
+        if (self.legal)(word(f)) {
             return self.raw_branch(f, a, b);
         }
-        if f == 1 {
-            let skip = self.raw_branch(0, a, b);
+        if (self.legal)(word(f ^ 1)) || f == 1 {
+            let skip = self.raw_branch(f ^ 1, a, b);
             let target = self.local_jump();
             self.patch(skip, self.here());
             return target;
+        }
+        if f == 0 {
+            return self.raw_branch(f, a, b);
         }
         self.binary(if f < 6 { 2 } else { 3 }, 0, R, a, b);
         self.branch(if f & 1 == 0 { 1 } else { 0 }, R, 0)
@@ -279,8 +405,73 @@ impl Code<'_> {
         }
     }
 
+    /// High word of a 32x32 product from four 16x16 MUL partial products
+    /// (Hacker's Delight, section 8-2). With a = a1*2^16 + a0 and
+    /// b = b1*2^16 + b0, where a1 and b1 are signed for signed operands:
+    /// t = a1*b0 + (a0*b0 >>u 16), w1 = (t & 0xffff) + a0*b1, and
+    /// high = a1*b1 + (t >> 16) + (w1 >> 16). Neither t nor w1 overflows,
+    /// so each shift is arithmetic exactly when its operand is signed.
+    /// None, emitting nothing, unless the four MUL words are legal.
+    fn partial_products(&mut self, op: Op) -> Option<usize> {
+        let mul = |d, a, b| r(0, 1, d, a, b);
+        let products = [
+            mul(LO, A, B),
+            mul(HI, SA, B),
+            mul(TMP, A, SB),
+            mul(TMP, SA, SB),
+        ];
+        if !products.iter().all(|&w| (self.legal)(w)) {
+            return None;
+        }
+        let signed_a = matches!(op, Op::Mulh | Op::Mulhsu);
+        let signed_b = op == Op::Mulh;
+        let high = |signed: bool| if signed { 0x400 | 16 } else { 16 };
+        self.imm(5, SA, A, high(signed_a));
+        self.imm(5, SB, B, high(signed_b));
+        // Low halves through AND with 0xffff in N; AND and SRL are basis
+        // words, unlike a SLLI/SRLI pair.
+        self.imm(0, N, 0, -1);
+        self.imm(5, N, N, 16);
+        self.op(7, A, A, N);
+        self.op(7, B, B, N);
+        self.words.push(products[0]);
+        self.imm(5, LO, LO, 16);
+        self.words.push(products[1]);
+        self.add(HI, HI, LO);
+        self.op(7, LO, HI, N);
+        self.imm(5, HI, HI, high(signed_a));
+        self.words.push(products[2]);
+        self.add(LO, LO, TMP);
+        self.imm(5, LO, LO, high(signed_b));
+        self.words.push(products[3]);
+        self.add(HI, HI, TMP);
+        self.add(HI, HI, LO);
+        Some(HI)
+    }
+
     fn multiply(&mut self, op: Op) -> usize {
+        if op != Op::Mul
+            && let Some(result) = self.partial_products(op)
+        {
+            return result;
+        }
         let wide = op != Op::Mul;
+        self.shape = if wide {
+            Loop::WideMultiply
+        } else {
+            Loop::Multiply
+        };
+        // The loop runs once per bit of B up to its highest set bit, so
+        // put the unsigned smaller operand there when BGEU is legal. Only
+        // MULHSU is not symmetric in its operands.
+        let order = (B as u32) << 20 | (A as u32) << 15 | 7 << 12 | 0x63;
+        if op != Op::Mulhsu && (self.legal)(order) {
+            let keep = self.raw_branch(7, A, B);
+            self.mov(TMP, A);
+            self.mov(A, B);
+            self.mov(B, TMP);
+            self.patch(keep, self.here());
+        }
         let signed_a = matches!(op, Op::Mulh | Op::Mulhsu);
         let signed_b = op == Op::Mulh;
         if signed_a {
@@ -339,6 +530,7 @@ impl Code<'_> {
         } else {
             HI
         };
+        self.shape = Loop::Divide;
         self.imm(0, LO, 0, -1);
         self.mov(HI, A);
         let zero_divisor = self.branch(0, B, 0);
@@ -396,9 +588,10 @@ fn stub(
     base: u32,
     dead: u32,
     legal: &dyn Fn(u32) -> bool,
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, Loop)> {
     let mut c = Code {
         words: vec![],
+        shape: Loop::None,
         legal,
         reloads: 0,
         fault: None,
@@ -408,7 +601,7 @@ fn stub(
         let origin = if op == Op::Auipc { pc } else { 0 };
         c.constant(dest, origin.wrapping_add(word & 0xfffff000));
         c.words.push(jump(base + 4 * c.here() as u32, pc + 4)?);
-        return Ok(c.words);
+        return Ok((c.words, Loop::None));
     }
     let f = (word >> 12) & 7;
     let branch = word & 0x7f == 0x63;
@@ -452,17 +645,40 @@ fn stub(
             c.mov(dest, result);
         }
     }
+    // Rename each live scratch register the body writes to a dead register
+    // the body does not name, so it needs no spill. Guest operands, the
+    // destination, x0 and SP keep their numbers: the body reads them as guest
+    // state. A rename is kept only if every renamed word stays legal.
+    let guest = 1 | 1 << SP | 1 << input_a | 1 << input_b | out_reg.map_or(0, |d| 1 << d);
+    let written = |words: &[u32]| {
+        words
+            .iter()
+            .filter(|w| matches!(*w & 0x7f, 0x03 | 0x13 | 0x33))
+            .fold(0_u32, |mask, &w| mask | 1 << rd(w))
+    };
+    let mut named = c.words.iter().fold(0, |m, &w| m | registers(w));
+    for reg in 1..32 {
+        let bit = 1 << reg;
+        if written(&c.words) & bit == 0 || (dead | guest) & bit != 0 {
+            continue;
+        }
+        let free = (1..32).filter(|&f| (dead & !guest & !named) & (1 << f) != 0);
+        for f in free {
+            let renamed: Vec<u32> = c.words.iter().map(|&w| rename(w, reg, f)).collect();
+            if renamed.iter().all(|&w| legal(w)) {
+                c.words = renamed;
+                named = named & !bit | 1 << f;
+                break;
+            }
+        }
+    }
     // Infer spills from the generated instructions. The prologue saves
     // entry operands and clobbered scratch, and writes to the guest
     // destination remain visible. Each scratch register has a fixed slot.
     // Registers dead after `pc` need no save or restore. Both exits of a
     // branch stub are successors of `pc`, so one mask covers both. An operand
     // reloaded from its slot is still stored, since reloads read entry values.
-    let clobbered = c
-        .words
-        .iter()
-        .filter(|w| matches!(*w & 0x7f, 0x03 | 0x13 | 0x33))
-        .fold(0_u32, |mask, &w| mask | 1 << rd(w));
+    let clobbered = written(&c.words);
     let preserve = out_reg.map_or(clobbered, |d| clobbered & !(1 << d)) & !dead;
     let mut head = vec![];
     let mut restore = vec![];
@@ -483,6 +699,15 @@ fn stub(
             i(0x13, 0, SP, SP, FRAME)
         });
     }
+    // Without a frame, a taken edge that leaves through a local JAL jumps
+    // straight to the guest target instead of through an exit block.
+    if let Some(at) = taken
+        && restore.is_empty()
+        && c.words[at] == 0x6f
+    {
+        c.words[at] = jump(base + 4 * at as u32, pc.wrapping_add(imm_b(word)))?;
+        taken = None;
+    }
     c.words.extend_from_slice(&restore);
     c.words
         .push(jump(base + 4 * (head.len() + c.here()) as u32, pc + 4)?);
@@ -498,19 +723,24 @@ fn stub(
         return Err(fault);
     }
     head.extend(c.words);
-    Ok(head)
+    Ok((head, c.shape))
 }
 
-/// Estimate static expansion using the same emitter and the same dead mask
-/// as `emit`, so the word count is exact. Runtime for variable shifts and M
-/// loops is still estimated from their instruction family.
-pub fn expansion(word: u32, op: Op, dead: u32, bdd: &Bdd, legal: Id) -> Option<usize> {
+/// Cost of a stub from the same emitter and the same dead mask as `emit`,
+/// so the word count is exact. The recipe is chosen from legality alone,
+/// so it does not depend on the stub address. Executed instructions are
+/// exact for straight-line stubs up to the untaken exit (both exits are
+/// charged) and estimated per family for loops (see `Loop`).
+pub fn expansion(word: u32, op: Op, dead: u32, bdd: &Bdd, legal: Id) -> Option<Cost> {
     stub(word, op, crate::program::ENTRY, EXTRA, dead, &|w| {
         bdd.test(legal, w)
     })
     .ok()
-    .filter(|s| s.iter().all(|&w| bdd.test(legal, w)))
-    .map(|s| s.len())
+    .filter(|(s, _)| s.iter().all(|&w| bdd.test(legal, w)))
+    .map(|(s, shape)| Cost {
+        words: s.len(),
+        instructions: shape.instructions(s.len()),
+    })
 }
 
 pub fn has_fallback(word: u32, op: Op) -> bool {
@@ -538,18 +768,63 @@ fn trivial(word: u32, op: Op) -> Option<u32> {
     Some(i(0x13, 0, dest, source, value))
 }
 
+/// Single words equal to `word` in every state, in preference order:
+/// operand swaps of symmetric operations, register and immediate
+/// identities (x0 operands, equal operands, zero shifts, `slli rd, a, 1`
+/// as `add rd, a, a`), and branch identities (BNE and BEQ against x0 as
+/// unsigned comparisons with x0 and back, branches that are never or
+/// always taken as NOP or JAL).
+fn identities(word: u32, op: Op) -> Vec<u32> {
+    use Op::*;
+    let (d, a, b) = (rd(word), rs1(word), rs2(word));
+    let imm = imm_i(word) as i32;
+    let mv = |src: usize| i(0x13, 0, d, src, 0);
+    let li = |v: i32| i(0x13, 0, d, 0, v);
+    let swapped = (word & !0x01ff8000) | (a as u32) << 20 | (b as u32) << 15;
+    // Same branch offset with another condition and operands.
+    let branch = |f: u32, x: usize, y: usize| {
+        word & !0x01fff000 | f << 12 | (x as u32) << 15 | (y as u32) << 20
+    };
+    // JAL x0 with the branch's offset; the anchor only fixes the difference.
+    let always = jump(0x4000_0000, 0x4000_0000_u32.wrapping_add(imm_b(word))).ok();
+    let mut out = vec![];
+    if matches!(op, Add | And | Or | Xor | Mul | Mulh | Mulhu | Beq | Bne) {
+        out.push(swapped);
+    }
+    match op {
+        Add | Or | Xor if b == 0 => out.push(mv(a)),
+        Add | Or | Xor if a == 0 => out.push(mv(b)),
+        Sub | Sll | Srl | Sra if b == 0 => out.push(mv(a)),
+        And if a == 0 || b == 0 => out.push(li(0)),
+        And | Or if a == b => out.push(mv(a)),
+        Xor | Sub | Slt | Sltu if a == b => out.push(li(0)),
+        Slli | Srli | Srai if imm & 31 == 0 => out.push(mv(a)),
+        Slli if imm == 1 => out.push(r(0, 0, d, a, a)),
+        Ori | Xori if imm == 0 => out.push(mv(a)),
+        Andi if imm == -1 => out.push(mv(a)),
+        Ori | Xori if a == 0 => out.push(li(imm)),
+        Andi if a == 0 || imm == 0 => out.push(li(0)),
+        Lui if word >> 12 == 0 => out.push(li(0)),
+        Beq | Bge | Bgeu if a == b => out.extend(always),
+        Bne | Blt | Bltu if a == b => out.push(NOP),
+        Bne if b == 0 => out.push(branch(6, 0, a)),
+        Bne if a == 0 => out.push(branch(6, 0, b)),
+        Beq if b == 0 => out.push(branch(7, 0, a)),
+        Beq if a == 0 => out.push(branch(7, 0, b)),
+        Bltu if b == 0 => out.push(NOP),
+        Bgeu if b == 0 => out.extend(always),
+        Bltu if a == 0 => out.push(branch(1, b, 0)),
+        Bgeu if a == 0 => out.push(branch(0, b, 0)),
+        _ => {}
+    }
+    out
+}
+
 pub fn in_place(word: u32, op: Op, bdd: &Bdd, legal: Id) -> Option<u32> {
-    if let Some(alternative) = trivial(word, op).filter(|w| bdd.test(legal, *w)) {
-        return Some(alternative);
-    }
-    if matches!(
-        op,
-        Op::Add | Op::And | Op::Or | Op::Xor | Op::Mul | Op::Mulh | Op::Mulhu
-    ) {
-        let swapped = (word & !0x01ff8000) | (rs1(word) as u32) << 20 | (rs2(word) as u32) << 15;
-        return bdd.test(legal, swapped).then_some(swapped);
-    }
-    None
+    trivial(word, op)
+        .into_iter()
+        .chain(identities(word, op))
+        .find(|&w| bdd.test(legal, w))
 }
 
 pub type Replacements = BTreeMap<u32, u32>;
@@ -565,12 +840,33 @@ pub fn emit(
     adapter: tailor_core::stoke_isa::Adapter,
     end: Instant,
 ) -> Result<Replacements> {
+    let plan = plan(&program.code, bdd, legal, replay, adapter, end)?;
+    program.save(&plan.patches, &plan.stubs, out)?;
+    Program::load(out)?.validate(bdd, legal)?;
+    Ok(plan.direct)
+}
+
+/// Text patches, the stub area at `EXTRA`, and the STOKE witnesses used.
+pub(crate) struct Plan {
+    pub patches: Vec<(u32, u32)>,
+    pub stubs: Vec<u32>,
+    pub direct: Replacements,
+}
+
+pub(crate) fn plan(
+    code: &BTreeMap<u32, u32>,
+    bdd: &Bdd,
+    legal: Id,
+    replay: Option<&Replacements>,
+    adapter: tailor_core::stoke_isa::Adapter,
+    end: Instant,
+) -> Result<Plan> {
     let mut patches = vec![];
     let mut stubs = vec![];
     let mut direct = Replacements::new();
     let mut unsuccessful = std::collections::BTreeSet::new();
-    let dead = crate::liveness::dead_after(&program.code)?;
-    for (&pc, &word) in &program.code {
+    let dead = crate::liveness::dead_after(code)?;
+    for (&pc, &word) in code {
         if bdd.test(legal, word) {
             continue;
         }
@@ -616,7 +912,7 @@ pub fn emit(
                 "no RV lowering for {op:?} ({word:08x}) at {pc:#x}"
             );
             let base = EXTRA + 4 * stubs.len() as u32;
-            let code = stub(word, op, pc, base, dead[&pc], &|w| bdd.test(legal, w))
+            let (code, _) = stub(word, op, pc, base, dead[&pc], &|w| bdd.test(legal, w))
                 .with_context(|| format!("cannot lower {op:?} ({word:08x}) at {pc:#x}"))?;
             ensure!(
                 code.iter().all(|&w| bdd.test(legal, w)),
@@ -631,9 +927,11 @@ pub fn emit(
         replay.is_none_or(|recorded| recorded == &direct),
         "unused recorded RV replacement"
     );
-    program.save(&patches, &stubs, out)?;
-    Program::load(out)?.validate(bdd, legal)?;
-    Ok(direct)
+    Ok(Plan {
+        patches,
+        stubs,
+        direct,
+    })
 }
 
 #[cfg(test)]
@@ -660,7 +958,7 @@ mod tests {
             ] {
                 let word = r(f, 1, dest, a, b);
                 let op = isa::decode(word).unwrap();
-                let code = stub(word, op, ENTRY, EXTRA, 0, &|w| isa::in_basis(w))?;
+                let (code, _) = stub(word, op, ENTRY, EXTRA, 0, &|w| isa::in_basis(w))?;
                 assert!(code.iter().all(|&w| isa::in_basis(w)));
                 let mut image =
                     BTreeMap::from([(ENTRY, jump(ENTRY, EXTRA)?), (ENTRY + 4, 0x0041a223)]);
@@ -714,7 +1012,7 @@ mod tests {
             let fall = 0x0041a223; // sw x4,4(x3)
             let taken = 0x0121a223; // sw x18,4(x3)
             let original = BTreeMap::from([(ENTRY, word), (ENTRY + 4, fall), (ENTRY + 8, taken)]);
-            let code = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
+            let (code, _) = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
             assert!(code.iter().all(|&w| isa::in_basis(w)));
             let mut rewritten = original.clone();
             rewritten.insert(ENTRY, jump(ENTRY, EXTRA)?);
@@ -755,11 +1053,16 @@ mod tests {
         original.insert(tail, r(0, 0, LO, LO, 8)); // add x28,x28,x8
         original.insert(tail + 4, 0x01c1a223); // sw x28,4(x3): exit status
         let dead = crate::liveness::dead_after(&original)?[&ENTRY];
-        let lean = stub(word, op, ENTRY, EXTRA, dead, &isa::in_basis)?;
-        let full = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
+        let (lean, _) = stub(word, op, ENTRY, EXTRA, dead, &isa::in_basis)?;
+        let (full, _) = stub(word, op, ENTRY, EXTRA, 0, &isa::in_basis)?;
         assert!(lean.len() < full.len(), "{} vs {}", lean.len(), full.len());
-        // LO is slot 3. A (slot 0) is clobbered but dead.
-        assert!(lean.contains(&store(LO, 12)) && lean.contains(&i(3, 2, LO, SP, 12)));
+        // LO (slot 3) is live: it is spilled or renamed to a free dead
+        // register (P, Q, R and T are dead and unused by DIVU). A (slot 0)
+        // is clobbered but dead.
+        let writes_lo = lean
+            .iter()
+            .any(|&w| matches!(w & 0x7f, 0x13 | 0x33) && rd(w) == LO);
+        assert!(!writes_lo || lean.contains(&store(LO, 12)) && lean.contains(&i(3, 2, LO, SP, 12)));
         assert!(!lean.contains(&store(A, 0)) && full.contains(&store(A, 0)));
 
         let mut rewritten = original.clone();
@@ -775,6 +1078,251 @@ mod tests {
             // final states agree in full.
             assert!(old.same(&new) && old.regs == new.regs, "{x:08x} {y:08x}");
         }
+        Ok(())
+    }
+
+    /// RAM up to the end of the data the runs compare and one stack page
+    /// above it, so the spill frame is writable and not compared.
+    const SMALL_RAM: usize = crate::program::HEAP_END as usize + 0x1000;
+    const STACK: u32 = SMALL_RAM as u32;
+    const FALL: u32 = 0x0041a223; // sw x4,4(x3): exit status x4
+    const TAKEN: u32 = 0x0121a223; // sw x18,4(x3): exit status x18
+
+    /// Operand pairs: every pair of edge values around the 16-bit halves
+    /// and the sign bit, then every pair of pseudo-random words.
+    fn pairs() -> Vec<(u32, u32)> {
+        let edge = [
+            0,
+            1,
+            3,
+            0x8000,
+            0xffff,
+            0x10000,
+            0x7fffffff,
+            0x80000000,
+            0x80000001,
+            u32::MAX,
+        ];
+        let mut x = 0x9e37_79b9_u32;
+        let random: Vec<u32> = (0..4)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            })
+            .collect();
+        let all = |v: &[u32]| {
+            v.iter()
+                .flat_map(|&x| v.iter().map(move |&y| (x, y)))
+                .collect::<Vec<_>>()
+        };
+        [all(&edge), all(&random)].concat()
+    }
+
+    /// Run `word` at ENTRY (branches jump 8 bytes ahead) and the image with
+    /// `replacement` at ENTRY plus `stub` at EXTRA, for every pair of input
+    /// values in rs1 and rs2. Registers in `dead` are not compared.
+    fn agrees(word: u32, replacement: u32, stub: &[u32], dead: u32) -> Result<()> {
+        let original = BTreeMap::from([(ENTRY, word), (ENTRY + 4, FALL), (ENTRY + 8, TAKEN)]);
+        let mut rewritten = original.clone();
+        rewritten.insert(ENTRY, replacement);
+        rewritten.extend((0..).map(|k| EXTRA + 4 * k).zip(stub.iter().copied()));
+        let end = Instant::now() + Duration::from_secs(60);
+        let (a, b) = (rs1(word), rs2(word));
+        for (x, y) in pairs() {
+            let mut regs = std::array::from_fn(|n| (n as u32).wrapping_mul(0x01010101) ^ 0x5a);
+            regs[0] = 0;
+            regs[a] = x;
+            regs[b] = y;
+            regs[0] = 0;
+            // An SP operand keeps the stack address; x3 addresses the exit.
+            regs[SP] = STACK;
+            regs[3] = UART;
+            let old = machine::run_image(&original, vec![0; SMALL_RAM], regs, 20000, end)?;
+            let new = machine::run_image(&rewritten, vec![0; SMALL_RAM], regs, 20000, end)?;
+            let mask = |r: [u32; 32]| {
+                let mut r = r;
+                (0..32)
+                    .filter(|n| dead & 1 << n != 0)
+                    .for_each(|n| r[n] = 0);
+                r
+            };
+            let text = format!("{word:08x} -> {replacement:08x} {x:08x} {y:08x}");
+            ensure!(
+                mask(old.regs) == mask(new.regs) && old.same(&new),
+                "{text}: {:08x?} vs {:08x?}",
+                old.regs,
+                new.regs
+            );
+        }
+        Ok(())
+    }
+
+    /// Guest words covering every lowered family, with operand registers
+    /// that collide with the stub scratch registers and with SP.
+    fn guest_words() -> Vec<u32> {
+        let mut words = vec![0x81234597, 0xf00ff637, 0x00050737, 0x41c657b7, 0x00001537];
+        for (d, a, b) in [(10, 11, 12), (A, B, A), (15, 14, 16), (8, SP, 9)] {
+            for f in 0..8 {
+                for high in [0, 1] {
+                    words.push(r(f, high, d, a, b));
+                }
+                if f == 0 || f == 5 {
+                    words.push(r(f, 0x20, d, a, b));
+                }
+                if ![2, 3].contains(&f) && a != SP && b != SP {
+                    // Offset 8: taken skips the fall-through exit.
+                    words.push((b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x400 | 0x63);
+                }
+            }
+            for (f, imm) in [(2, -5), (3, 7), (4, 0x2aa), (6, -256), (7, 0x7f0), (1, 13)] {
+                words.push(i(0x13, f, d, a, imm));
+            }
+            words.push(i(0x13, 5, d, a, 17));
+            words.push(i(0x13, 5, d, a, 0x400 | 9));
+        }
+        words
+    }
+
+    /// Every recipe agrees with the interpreter on edge and random values
+    /// under legal sets that select it, with and without dead registers to
+    /// rename into, and emits only legal words.
+    #[test]
+    fn every_recipe_agrees_with_the_interpreter() -> Result<()> {
+        fn cube(op: Op) -> impl Fn(u32) -> bool + Copy {
+            let (m, v) = isa::encoding(op);
+            move |w: u32| w & m == v
+        }
+        let xori_not = |w: u32| cube(Op::Xori)(w) && w >> 20 == 0xfff;
+        type Legal = Box<dyn Fn(u32) -> bool>;
+        let scenarios: Vec<(&str, Legal)> = vec![
+            ("basis", Box::new(isa::in_basis)),
+            (
+                "mul",
+                Box::new(move |w| isa::in_basis(w) || cube(Op::Mul)(w)),
+            ),
+            (
+                "bgeu",
+                Box::new(move |w| isa::in_basis(w) || cube(Op::Bgeu)(w)),
+            ),
+            (
+                "bne-jump",
+                Box::new(move |w| (isa::in_basis(w) && !cube(Op::Beq)(w)) || cube(Op::Bne)(w)),
+            ),
+            (
+                "sub-not",
+                Box::new(move |w| (isa::in_basis(w) && !xori_not(w)) || cube(Op::Sub)(w)),
+            ),
+            (
+                "slli",
+                Box::new(move |w| isa::in_basis(w) || cube(Op::Slli)(w)),
+            ),
+            (
+                "bge",
+                Box::new(move |w| isa::in_basis(w) || cube(Op::Bge)(w) || cube(Op::Bltu)(w)),
+            ),
+        ];
+        // Dead registers that are free for renaming at every test site. The
+        // exits read x3, x4 and x18, so those stay live.
+        let dead = (19..28).fold(0, |m, n| m | 1 << n);
+        let mut lowered = 0;
+        for (name, legal) in &scenarios {
+            for word in guest_words() {
+                let op = isa::decode(word).unwrap();
+                if legal(word) || !has_fallback(word, op) {
+                    continue;
+                }
+                // Renaming is checked where most recipes differ: the basis.
+                let free = dead & !(1 << rd(word) | 1 << rs1(word) | 1 << rs2(word));
+                let masks = if *name == "basis" {
+                    vec![0, free]
+                } else {
+                    vec![free]
+                };
+                for dead in masks {
+                    let (code, _) = stub(word, op, ENTRY, EXTRA, dead, legal.as_ref())?;
+                    assert!(code.iter().all(|&w| legal(w)), "{name} {word:08x}");
+                    agrees(word, jump(ENTRY, EXTRA)?, &code, dead)
+                        .with_context(|| format!("{name} {op:?} dead {dead:08x} {code:08x?}"))?;
+                    lowered += 1;
+                }
+            }
+        }
+        assert!(lowered > 300, "only {lowered} stubs checked");
+        Ok(())
+    }
+
+    /// The cheaper recipes are actually chosen when their words are legal.
+    #[test]
+    fn cheaper_recipes_are_chosen_when_legal() -> Result<()> {
+        let basis_and = |extra: u32, mask: u32| move |w: u32| isa::in_basis(w) || w & mask == extra;
+        let size = |word: u32, legal: &dyn Fn(u32) -> bool, dead: u32| {
+            let op = isa::decode(word).unwrap();
+            stub(word, op, ENTRY, EXTRA, dead, legal).unwrap().0.len()
+        };
+        let mulhu = r(3, 1, 10, 11, 12);
+        let mul = basis_and(0x0200_0033, 0xfe00_707f);
+        let cost = |legal: &dyn Fn(u32) -> bool| {
+            let (code, shape) = stub(mulhu, Op::Mulhu, ENTRY, EXTRA, 0, legal).unwrap();
+            shape.instructions(code.len())
+        };
+        assert!(cost(&mul) * 4 < cost(&isa::in_basis));
+        // lui a5, 0x50 is ADDI and SLLI when SLLI is legal.
+        let slli = basis_and(0x1013, 0xfc00_707f);
+        assert_eq!(size(0x000507b7, &slli, 0), 3);
+        // BNE with only BEQ: BEQ over a JAL, which leaves straight to the
+        // target, and the return. No exit block is needed.
+        assert_eq!(size(0x00941463, &isa::in_basis, 0), 3);
+        // With enough dead, unnamed registers, every live scratch register
+        // the DIVU loop writes is renamed and the frame disappears.
+        let dead = (18..28).fold(1 << 1 | 1 << 4, |m, n| m | 1 << n);
+        let divu = r(5, 1, 8, 9, 13);
+        let (code, _) = stub(divu, Op::Divu, ENTRY, EXTRA, dead, &isa::in_basis)?;
+        assert!(
+            !code.iter().any(|&w| w & 0x7f == 0x23),
+            "spill in {code:08x?}"
+        );
+        Ok(())
+    }
+
+    /// Each single-word identity equals the original instruction.
+    #[test]
+    fn identities_agree_with_the_interpreter() -> Result<()> {
+        let mut words = vec![0x00000537, 0x0012_1513 /* slli x10,x4,1 */];
+        for (a, b) in [(11, 0), (0, 11), (11, 11), (11, 12)] {
+            for f in 0..8 {
+                words.push(r(f, 0, 10, a, b));
+                if [0, 5].contains(&f) {
+                    words.push(r(f, 0x20, 10, a, b));
+                }
+                if ![2, 3].contains(&f) {
+                    words.push((b as u32) << 20 | (a as u32) << 15 | f << 12 | 0x400 | 0x63);
+                }
+            }
+            for (f, imm) in [
+                (1, 0),
+                (5, 0),
+                (5, 0x400),
+                (4, 0),
+                (6, 0),
+                (6, 9),
+                (4, 9),
+                (7, -1),
+                (7, 0),
+            ] {
+                words.push(i(0x13, f, 10, a, imm));
+            }
+        }
+        let mut checked = 0;
+        for word in words {
+            let op = isa::decode(word).unwrap();
+            for alternative in identities(word, op) {
+                agrees(word, alternative, &[], 0).with_context(|| format!("{op:?}"))?;
+                checked += 1;
+            }
+        }
+        assert!(checked > 40, "only {checked} identities checked");
         Ok(())
     }
 

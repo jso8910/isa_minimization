@@ -132,18 +132,32 @@ In-place and STOKE replacements are not relied on. Register fields `rd`,
 natively; presets may still restrict them.
 
 A candidate is viable when `isa::lowering_rules` (solved by
-`capability.rs`) derives every capability the stubs use. The stub emitter
-has one fallback per operation, so the rules state exactly the fixed
-primitives it can emit: ADDI, ADD, AND, SRL with any operands, `xori rd,
-rs1, -1`, BEQ, JAL with `rd = x0`, and LW/SW based on x2 (spill slots).
-This is the old fixed basis minus encodings only the guest program uses
-(JALR, linking JAL, byte/half and non-SP memory access, ECALL, EBREAK),
-which remain legal only where the program contains them. A policy without
-`sw rs2, imm(x2)` is rejected. `cargo test -p tailor-riscv lowering_rules`
-checks that, and `cargo test -p tailor-riscv every_fallback` checks that
-every stub lowers using only the rule encodings. The rules do not model
-register pressure; stubs spill the scratch registers they touch, except
-those dead after the original instruction.
+`capability.rs`) derives every capability the stubs use. The basis rules
+are ADDI, ADD, AND, SRL with any operands, `xori rd, rs1, -1`, BEQ, JAL
+with `rd = x0`, and LW/SW based on x2 (spill slots). This is the old fixed
+basis minus encodings only the guest program uses (JALR, linking JAL,
+byte/half and non-SP memory access, ECALL, EBREAK), which remain legal only
+where the program contains them. Alternative rules let a policy drop a
+basis word when another recipe covers it: `bne-jump` (BEQ as BNE over a
+JAL), `sub-not` (complement as `sub rd, x0, rs; addi rd, rd, -1`), and
+`lui-constant` / `slli-constant` for constants. A policy without `sw rs2,
+imm(x2)` is rejected. `cargo test -p tailor-riscv lowering_rules` checks
+that, `every_fallback` checks that every stub lowers using only the basis
+rule encodings, and `alternative_rules` that each alternative replaces its
+basis rule in the solver and in the emitter.
+
+The emitter picks, per site, the cheapest recipe whose words are all legal
+(`rewrite.rs`; details in [fallback bases](fallback-basis.md)): in-place
+single-word identities (operand swaps, x0 and equal-operand cases, `slli
+rd, a, 1` as ADD, BNE/BEQ against x0 as BLTU/BGEU with x0 and back);
+MULH/MULHSU/MULHU from four MUL partial products when MUL is legal; an
+operand swap that runs the multiply loop over the unsigned smaller operand
+when BGEU is legal; inverse branches over a JAL; the shortest of the
+constant recipes; and a taken branch exit that jumps straight to the guest
+target when the stub has no frame. The rules do not model register
+pressure: a stub renames each live scratch register it writes to a dead
+register it does not name (keeping every word legal) and spills only the
+rest.
 
 Spill elision uses `tailor_core::liveness` over the original image
 (`targets/riscv/src/liveness.rs`). Register reads and writes come from the
@@ -155,9 +169,15 @@ make every register live. No ABI is assumed. A scratch register dead on every su
 site is neither saved nor restored. An operand reloaded from its slot is
 still stored. This is sound because each stub only clobbers registers that
 the original program overwrites before reading, so other stubs see the same
-liveness. With no dead scratch the stub is unchanged. The search estimate
-prices each (word, dead set) pair with the same emitter, so static stub
-sizes in the estimate match the rewrite. Tests: `cargo test -p
+liveness. Renaming is sound for the same reason: the replacement register
+is dead after the site and unused by the stub, and guest operands, the
+destination, x0 and SP are never renamed. With no dead register the stub is
+unchanged. The search estimate prices each (word, dead set) pair with the
+same emitter, so static stub sizes in the estimate match the rewrite
+(`estimated_words_equal_the_emitted_stubs`). Executed instructions are the
+stub size for straight-line and branch stubs (both exits charged) and
+per-family loop estimates for the shift, multiply and divide loops; those
+are estimates, not measurements. Tests: `cargo test -p
 tailor-riscv liveness` (lifting against hand-written effects) and
 `dead_scratch` (shorter stub, live scratch kept, interpreter equivalence).
 Unsupported sites fail with the operation, word and address.

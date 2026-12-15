@@ -1027,22 +1027,14 @@ impl Feedback for Profile {
             let Some(op) = isa::decode(word).filter(|op| rewrite::has_fallback(word, *op)) else {
                 return (u64::MAX, usize::MAX);
             };
-            let Some(static_words) = rewrite::expansion(word, op, dead, b, legal) else {
+            // The stub's own recipe decides its cost, so a cheaper recipe
+            // (for example MULH from MUL partial products) is priced as such.
+            let Some(cost) = rewrite::expansion(word, op, dead, b, legal) else {
                 return (u64::MAX, usize::MAX);
             };
-            let dynamic = match op {
-                isa::Op::Mul => 100.max(static_words as u64 * 2),
-                isa::Op::Mulh | isa::Op::Mulhsu | isa::Op::Mulhu => {
-                    190.max(static_words as u64 * 3)
-                }
-                isa::Op::Div | isa::Op::Divu | isa::Op::Rem | isa::Op::Remu => {
-                    325.max(static_words as u64 * 6)
-                }
-                isa::Op::Sll => static_words as u64 + 60,
-                _ => static_words as u64,
-            };
-            instructions = instructions.saturating_add(uses.visits.saturating_mul(dynamic));
-            words += static_words * uses.sites;
+            instructions =
+                instructions.saturating_add(uses.visits.saturating_mul(cost.instructions));
+            words += cost.words * uses.sites;
         }
         (instructions, words)
     }
@@ -1071,16 +1063,29 @@ mod tests {
         assert_eq!(trial_order(&front[..1], Some(0), 120.), [0usize; 0]);
     }
 
-    /// Smallest legal set the lowering rules accept: the union of their
-    /// encodings.
-    fn rule_floor(isa: &mut Isa) -> (tailor_core::capability::RuleSet, Id) {
-        let rules = isa::lowering_rules(&mut isa.b);
+    /// Rules that replace a basis recipe. The floor leaves them out.
+    const ALTERNATIVES: [&str; 4] = ["bne-jump", "sub-not", "lui-constant", "slli-constant"];
+
+    /// Union of the encodings of the rules `keep` accepts.
+    fn rule_set(
+        isa: &mut Isa,
+        rules: &tailor_core::capability::RuleSet,
+        keep: impl Fn(&str) -> bool,
+    ) -> Id {
         let sets: Vec<Id> = rules
             .rules()
             .iter()
+            .filter(|r| keep(&r.name))
             .flat_map(|r| r.encodings.iter().map(|e| e.set))
             .collect();
-        let floor = sets.into_iter().fold(0, |acc, set| isa.b.or(acc, set));
+        sets.into_iter().fold(0, |acc, set| isa.b.or(acc, set))
+    }
+
+    /// Smallest legal set the basis rules accept: the union of their
+    /// encodings, without the alternative recipes.
+    fn rule_floor(isa: &mut Isa) -> (tailor_core::capability::RuleSet, Id) {
+        let rules = isa::lowering_rules(&mut isa.b);
+        let floor = rule_set(isa, &rules, |name| !ALTERNATIVES.contains(&name));
         (rules, floor)
     }
 
@@ -1115,6 +1120,36 @@ mod tests {
     fn every_fallback_lowers_within_the_rule_encodings() -> Result<()> {
         let mut isa = isa::build(&Config::default())?;
         let (_, floor) = rule_floor(&mut isa);
+        fallbacks_lower_within(&isa, floor);
+        Ok(())
+    }
+
+    /// Each alternative rule stands in for the basis rule it replaces: the
+    /// solver accepts the swapped set, and every fallback then lowers using
+    /// only its encodings. Without the alternative the set is rejected.
+    #[test]
+    fn alternative_rules_replace_their_basis_rule() -> Result<()> {
+        let mut isa = isa::build(&Config::default())?;
+        let rules = isa::lowering_rules(&mut isa.b);
+        for (dropped, added) in [
+            ("beq", "bne-jump"),
+            ("xori-not", "sub-not"),
+            ("", "lui-constant"),
+            ("", "slli-constant"),
+        ] {
+            let basis = |name: &str| !ALTERNATIVES.contains(&name) && name != dropped;
+            let without = rule_set(&mut isa, &rules, basis);
+            let with = rule_set(&mut isa, &rules, |name| basis(name) || name == added);
+            assert!(rules.solve(&isa.b, with).is_ok(), "{added}");
+            if !dropped.is_empty() {
+                assert!(rules.solve(&isa.b, without).is_err(), "{dropped}");
+            }
+            fallbacks_lower_within(&isa, with);
+        }
+        Ok(())
+    }
+
+    fn fallbacks_lower_within(isa: &Isa, floor: Id) {
         let regs = [(10, 11, 12), (2, 2, 14), (5, 31, 0), (0, 12, 10)];
         let mut words = vec![0x1234_5537, 0xfffff517, 0x8000_00b7];
         for (d, a, b) in regs {
@@ -1144,6 +1179,50 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 100, "only {checked} words checked");
+    }
+
+    /// The estimate's word count equals the stub area `emit` builds, for
+    /// policies that select the alternative recipes. STOKE is off (empty
+    /// replay), so every illegal word is in place or a stub.
+    #[test]
+    fn estimated_words_equal_the_emitted_stubs() -> Result<()> {
+        let mut isa = isa::build(&Config::default())?;
+        // mulhu, mulh, mul, bne, beq x0, lui, slli 1, sub, divu, srai;
+        // then the exit store.
+        let words = [
+            0x02c5b533, 0x02c59533, 0x02c58533, 0x00c59463, 0x00058463, 0x000507b7, 0x00159513,
+            0x40c58533, 0x02c5d533, 0x4035d513, 0x0041a223,
+        ];
+        let code: BTreeMap<u32, u32> = (0..).map(|k| program::ENTRY + 4 * k).zip(words).collect();
+        let run = machine::Run {
+            instructions: 11,
+            static_words: 11,
+            visits: code.keys().map(|&pc| (pc, 1)).collect(),
+            stdout: vec![],
+            status: 0,
+            data: vec![],
+            regs: [0; 32],
+        };
+        let profile = Profile::new(&code, &run)?;
+        let end = Instant::now() + Duration::from_secs(30);
+        for exclude in [
+            json!([{"form": "mulhu"}, {"form": "mulh"}, {"form": "lui"}, {"form": "bne"}]),
+            json!([{"form": "mul"}, {"form": "mulhu"}, {"form": "divu"}, {"form": "srai"}]),
+            json!([{"form": "beq"}, {"form": "slli"}, {"form": "sub"}, {"form": "lui"}]),
+        ] {
+            let policy = serde_json::from_value(json!({ "exclude": exclude }))?;
+            let legal = isa.restrict(&policy)?;
+            let (_, words) = profile.estimate(&isa.b, legal);
+            let plan = rewrite::plan(
+                &code,
+                &isa.b,
+                legal,
+                Some(&rewrite::Replacements::new()),
+                tailor_core::stoke_isa::Adapter::Native,
+                end,
+            )?;
+            assert_eq!(words, code.len() + plan.stubs.len(), "{exclude}");
+        }
         Ok(())
     }
 
@@ -1174,8 +1253,8 @@ mod tests {
         assert_eq!(
             profile.estimate(&isa.b, legal),
             (
-                1000 + 12 * 100.max(m as u64 * 2) + 3 * 325.max(d as u64 * 6),
-                5 + 3 * m + d
+                1000 + 12 * m.instructions + 3 * d.instructions,
+                5 + 3 * m.words + d.words
             )
         );
         Ok(())

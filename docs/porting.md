@@ -51,7 +51,11 @@ effects. See [fallback bases](fallback-basis.md).
 `tailor_core::capability` can check for alternative lowering paths in place of
 one fixed basis. RISC-V `optimize` uses it with `search::explore`
 (`isa::lowering_rules`, required words for unreplaceable program words, fixed
-register fields). ARM `optimize` does the same with `lower::rules`, which
+register fields); its rules include alternative recipes (BEQ as BNE over a
+JAL, complement through SUB, LUI or SLLI constants) that the emitter follows
+when the basis word is illegal. A port with several recipes per operation
+should let its emitter take the cheapest legal one and give each a rule
+listing exactly its words. ARM `optimize` does the same with `lower::rules`, which
 equal the fixed basis; its required words also include the pipeline board's
 reset branch and filler. Both keep `--legacy-search` for `search::run`. Read its
 [soundness conditions](fallback-basis.md#checking-for-alternatives) before
