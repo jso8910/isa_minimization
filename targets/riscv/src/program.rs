@@ -80,14 +80,34 @@ impl Program {
                 u32_at(x, i + 20) as usize,
                 u32_at(x, i + 24),
             );
+            // GNU ld emits a zero-size PT_LOAD at address 0 for a PHDRS entry
+            // whose sections are all empty (e.g. `data` when a program has no
+            // globals, as in primecount). It occupies no memory, so skip it.
+            if mem == 0 {
+                ensure!(
+                    disk == 0,
+                    "load segment {} has file bytes but no memory size",
+                    (i - ph) / 32
+                );
+                continue;
+            }
+            let seg = (i - ph) / 32;
+            let range = format!("{addr:#x}..{:#x}", addr + mem);
             ensure!(
-                addr == u32_at(x, i + 12) as usize
-                    && addr >= TEXT as usize
-                    && addr + mem <= RAM
-                    && off + disk <= x.len()
-                    && disk <= mem
-                    && loaded.iter().all(|&(a, b)| addr + mem <= a || addr >= b),
-                "invalid RV load range"
+                addr == u32_at(x, i + 12) as usize,
+                "load segment {seg} ({range}) has a physical address different from its virtual address"
+            );
+            ensure!(
+                addr >= TEXT as usize && addr + mem <= RAM,
+                "load segment {seg} ({range}) lies outside board RAM {TEXT:#x}..{RAM:#x}"
+            );
+            ensure!(
+                off + disk <= x.len() && disk <= mem,
+                "load segment {seg} ({range}) has invalid file extent"
+            );
+            ensure!(
+                loaded.iter().all(|&(a, b)| addr + mem <= a || addr >= b),
+                "load segment {seg} ({range}) overlaps another load segment"
             );
             loaded.push((addr, addr + mem));
             initial[addr..addr + disk].copy_from_slice(&x[off..off + disk]);
@@ -117,7 +137,7 @@ impl Program {
             } else {
                 ensure!(
                     addr >= DATA as usize && addr + mem <= HEAP_END as usize,
-                    "data overlaps reserved memory"
+                    "data load segment {seg} ({range}) exceeds the data/heap region {DATA:#x}..{HEAP_END:#x}"
                 );
             }
         }
@@ -235,20 +255,110 @@ pub fn compile(config: &Config, input: &Path, out: &Path, end: Instant) -> Resul
     let elf = out.join("application_original.elf");
     gcc.args(["-Xlinker", "-Map", "-Xlinker"])
         .arg(out.join("application.map"));
-    gcc.arg("-Wl,--start-group");
-    if let Some(lib) = &config.libc {
-        gcc.arg(lib);
-    } else {
-        gcc.arg("-lc");
+    // Check configured archives before invoking GCC so a typo names the
+    // field instead of surfacing as an opaque link error.
+    for (field, lib) in [
+        ("libc", &config.libc),
+        ("libm", &config.libm),
+        ("libgcc", &config.libgcc),
+    ] {
+        if let Some(path) = lib {
+            ensure!(
+                path.is_file(),
+                "RV target config `{field}` {} is not a file",
+                path.display()
+            );
+        }
     }
-    gcc.args(["-lgcc", "-Wl,--end-group", "-o"]).arg(&elf);
+    // One group so libc, libm and libgcc may reference each other in any order.
+    gcc.arg("-Wl,--start-group");
+    match &config.libc {
+        Some(lib) => gcc.arg(lib),
+        None => gcc.arg("-lc"),
+    };
+    if let Some(lib) = &config.libm {
+        gcc.arg(lib);
+    }
+    match &config.libgcc {
+        Some(lib) => gcc.arg(lib),
+        None => gcc.arg("-lgcc"),
+    };
+    gcc.args(["-Wl,--end-group", "-o"]).arg(&elf);
     let output = gcc.output()?;
     fs::write(out.join("compile.log"), &output.stderr)?;
     ensure!(
         output.status.success(),
-        "RV GCC failed; supply an RV32 {} ILP32 newlib archive if the installed sysroot uses compressed code or floating point; see {}/compile.log",
+        "RV GCC failed; supply RV32 {} ILP32 archives (`libc`, and `libm`/soft-float `libgcc` for floating-point or <math.h> programs) if the installed sysroot uses compressed code or floating point; see {}/compile.log",
         config.march(),
         out.display()
     );
     Program::load(&elf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal TAILOR ELF: one NOP at `TEXT`, one at `EXTRA`, and between
+    /// them the zero-size data PT_LOAD at address 0 that GNU ld emits when a
+    /// program (e.g. primecount) has no globals.
+    fn elf(empty_data: (u32, u32)) -> Vec<u8> {
+        let mut x = vec![0u8; 0x200];
+        x[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        let h16 =
+            |x: &mut Vec<u8>, at: usize, v: u16| x[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        h16(&mut x, 16, 2);
+        h16(&mut x, 18, 243);
+        put(&mut x, 24, ENTRY);
+        put(&mut x, 28, 52);
+        put(&mut x, 32, 0x100);
+        h16(&mut x, 42, 32);
+        h16(&mut x, 44, 3);
+        h16(&mut x, 46, 40);
+        h16(&mut x, 48, 1);
+        // (offset, address, file size, memory size, flags)
+        let segs = [
+            (0x180, TEXT, 4, 4, 5),
+            (0, 0, empty_data.0, empty_data.1, 6),
+            (0x184, EXTRA, 4, 4, 5),
+        ];
+        for (n, (off, addr, disk, mem, flags)) in segs.into_iter().enumerate() {
+            let at = 52 + 32 * n;
+            for (k, v) in [1, off, addr, addr, disk, mem, flags]
+                .into_iter()
+                .enumerate()
+            {
+                put(&mut x, at + 4 * k, v);
+            }
+        }
+        // Section header for `.tailor`, matching the snippet segment.
+        put(&mut x, 0x100 + 12, EXTRA);
+        put(&mut x, 0x100 + 16, 0x184);
+        put(&mut x, 0x100 + 20, 4);
+        put(&mut x, 0x180, NOP);
+        put(&mut x, 0x184, NOP);
+        x
+    }
+
+    #[test]
+    fn empty_load_segment_is_ignored_and_bad_ranges_are_named() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tailor-rv-load-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("a.elf");
+        fs::write(&path, elf((0, 0)))?;
+        let program = Program::load(&path)?;
+        assert_eq!(program.code.len(), 2);
+        // A non-empty segment at address 0 is still rejected, and the error
+        // names the segment and range.
+        fs::write(&path, elf((0, 4)))?;
+        let err = Program::load(&path)
+            .err()
+            .context("loaded a segment outside RAM")?;
+        assert!(
+            err.to_string()
+                .contains("load segment 1 (0x0..0x4) lies outside board RAM")
+        );
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

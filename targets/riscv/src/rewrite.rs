@@ -13,6 +13,13 @@ use tailor_core::{
     lowering::{self, Additive, Logic},
 };
 
+/// Identifies the rewriter's output format. Bump it whenever a change can
+/// alter `application_rewritten.elf` for the same input, witnesses and
+/// options, so `verify` can report saved runs from older rewriters as stale
+/// instead of as an unexplained replay mismatch. Runs saved before this
+/// field existed have no `rewrite-provenance.json` and count as stale.
+pub const REWRITER_VERSION: u32 = 1;
+
 const SP: usize = 2;
 const A: usize = 5;
 const B: usize = 6;
