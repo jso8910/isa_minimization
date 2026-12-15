@@ -13,6 +13,7 @@ use isa::Config;
 use program::Program;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -629,17 +630,16 @@ impl Job<'_> {
         if anchor != isa.base || !self.config.has_m() {
             model.propose(&mut isa.b, anchor, &hw.lib, self.discovery_deadline())?;
         }
-        let mut feedback = Profile {
-            program: &original,
-            run: &before,
-        };
+        let mut feedback = Profile::new(&original.code, &before);
         let until = self.end.min(Instant::now() + Duration::from_secs(5));
+        // The search compares absolute estimated instruction counts.
+        let instruction_cap = cap * before.instructions as f64;
         let selected = search::run(
             isa,
             isa.basis,
             |b, l| model.estimate(b, l),
             &mut feedback,
-            Some(cap),
+            Some(instruction_cap),
             true,
             seed,
             until,
@@ -650,11 +650,24 @@ impl Job<'_> {
             "generations":selected.generations,"front":selected.front,"form_probe":selected.form_probe}),
         )?;
         let mut candidates = selected.front;
-        candidates.sort_by(|a, b| {
-            a.estimated_area
-                .total_cmp(&b.estimated_area)
-                .then_with(|| a.estimated_cycles.cmp(&b.estimated_cycles))
-        });
+        candidates.retain(|c| c.legal != isa.base);
+        let probe = selected
+            .form_probe
+            .filter(|probe| probe.legal != isa.base)
+            .map(|probe| {
+                candidates
+                    .iter()
+                    .position(|c| c.legal == probe.legal)
+                    .unwrap_or_else(|| {
+                        candidates.push(probe);
+                        candidates.len() - 1
+                    })
+            });
+        let costs: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.estimated_area, c.estimated_cycles))
+            .collect();
+        let order = trial_order(&costs, probe, instruction_cap);
         let default_dir = out.join("legal-baseline");
         let mut default_metrics = self.finish(isa, isa.base, hw, &model, &default_dir)?;
         let default_area = default_metrics["mapped_area"]
@@ -679,13 +692,15 @@ impl Job<'_> {
                 self.end,
             )?)
         };
-        for (i, c) in candidates
-            .iter()
-            .filter(|c| c.legal != isa.base)
-            .take(3)
-            .enumerate()
-        {
-            if Instant::now() >= until {
+        // Without gate replay, the instruction count itself is measured.
+        let reference = baseline.unwrap_or(before.instructions);
+        // Each executed word needs its own fetch, and the board's bus grants
+        // at most one 32-bit fetch per cycle, so the instruction count bounds
+        // gate cycles from below. Stop any rewrite whose count exceeds the cap.
+        let bound = (reference as f64 * cap).floor() as u64;
+        let mut proofs = 0;
+        for (i, c) in order.into_iter().map(|i| &candidates[i]).enumerate() {
+            if proofs == FINALISTS || Instant::now() >= until {
                 break;
             }
             let trial = out.join(format!("candidate-{i}"));
@@ -695,7 +710,16 @@ impl Job<'_> {
                 ..*self
             };
             let result = (|| {
-                let after = job.rewrite(isa, c.legal, &original, &before, &trial, None)?;
+                let after = Job {
+                    limit: self.limit.min(bound),
+                    ..job
+                }
+                .rewrite(isa, c.legal, &original, &before, &trial, None)
+                .with_context(|| {
+                    format!("software check with at most {bound} instructions under the cap")
+                })?;
+                // Software rejections above are cheap and keep the slot free.
+                proofs += 1;
                 let mut metrics = job.finish(isa, c.legal, hw, &model, &trial)?;
                 let area = metrics["mapped_area"]
                     .as_f64()
@@ -704,7 +728,7 @@ impl Job<'_> {
                     area < default_area,
                     "candidate did not improve the mapped area of the legal baseline"
                 );
-                let (old, new) = if let Some(old) = baseline {
+                let new = if let Some(old) = baseline {
                     let new = board::measure(
                         &trial.join("gate-restricted"),
                         &trial.join("core_resynthesized.v"),
@@ -717,12 +741,12 @@ impl Job<'_> {
                         until,
                     )?;
                     metrics["gate_cycles"] = json!({"original":old,"restricted":new});
-                    (old, new)
+                    new
                 } else {
-                    (before.instructions, after.instructions)
+                    after.instructions
                 };
                 ensure!(
-                    new as f64 <= old as f64 * cap,
+                    new as f64 <= reference as f64 * cap,
                     "measured candidate slowdown exceeds cap"
                 );
                 metrics["software"] = software(&original, &before, &after);
@@ -776,23 +800,69 @@ impl Job<'_> {
     }
 }
 
-struct Profile<'a> {
-    program: &'a Program,
-    run: &'a machine::Run,
+/// Proof and mapping trials per optimization run.
+const FINALISTS: usize = 3;
+
+/// Order `(estimated area, estimated instructions)` designs for measured trials.
+/// Infeasible designs are dropped. Designs over the absolute cap come last,
+/// since estimates can be wrong. The probe is an under-cap whole-form policy
+/// and goes first because field-heavy policies have less certain estimates.
+fn trial_order(costs: &[(f64, u64)], probe: Option<usize>, cap: f64) -> Vec<usize> {
+    let over = |i: usize| costs[i].1 as f64 > cap;
+    let mut order: Vec<_> = (0..costs.len())
+        .filter(|&i| costs[i].1 != u64::MAX)
+        .collect();
+    order.sort_by(|&a, &b| {
+        (Some(a) != probe)
+            .cmp(&(Some(b) != probe))
+            .then(over(a).cmp(&over(b)))
+            .then(costs[a].0.total_cmp(&costs[b].0))
+            .then(costs[a].1.cmp(&costs[b].1))
+    });
+    order
 }
 
-impl Feedback for Profile<'_> {
+/// Uses of one instruction word across the program.
+#[derive(Default)]
+struct Uses {
+    sites: usize,
+    visits: u64,
+}
+
+/// Lowering cost depends only on the word, so each distinct word is priced once.
+struct Profile {
+    instructions: u64,
+    words: usize,
+    uses: BTreeMap<u32, Uses>,
+}
+
+impl Profile {
+    fn new(code: &BTreeMap<u32, u32>, run: &machine::Run) -> Self {
+        let mut uses = BTreeMap::<_, Uses>::new();
+        for (pc, &word) in code {
+            let entry = uses.entry(word).or_default();
+            entry.sites += 1;
+            entry.visits += run.visits.get(pc).copied().unwrap_or(0);
+        }
+        Self {
+            instructions: run.instructions,
+            words: code.len(),
+            uses,
+        }
+    }
+}
+
+impl Feedback for Profile {
     fn estimate(&self, b: &Bdd, legal: Id) -> (u64, usize) {
-        let mut instructions = self.run.instructions;
-        let mut words = self.program.code.len();
-        for (&pc, &word) in &self.program.code {
+        let mut instructions = self.instructions;
+        let mut words = self.words;
+        for (&word, uses) in &self.uses {
             if b.test(legal, word) {
                 continue;
             }
             if isa::decode(word).is_some_and(|op| rewrite::in_place(word, op, b, legal).is_some()) {
                 continue;
             }
-            let count = self.run.visits.get(&pc).copied().unwrap_or(0);
             let Some(op) = isa::decode(word).filter(|op| rewrite::has_fallback(word, *op)) else {
                 return (u64::MAX, usize::MAX);
             };
@@ -810,9 +880,67 @@ impl Feedback for Profile<'_> {
                 isa::Op::Sll => static_words as u64 + 60,
                 _ => static_words as u64,
             };
-            instructions = instructions.saturating_add(count.saturating_mul(dynamic));
-            words += static_words;
+            instructions = instructions.saturating_add(uses.visits.saturating_mul(dynamic));
+            words += static_words * uses.sites;
         }
         (instructions, words)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statemate_trials_start_under_the_cap() {
+        let front = [
+            (27385.416, 3380505),
+            (27384.666, 3460461),
+            (27383.916, 14056963),
+        ];
+        let cap = 1.2 * 3380505.;
+        assert_eq!(trial_order(&front, None, cap), [1, 0, 2]);
+        assert_eq!(trial_order(&front, Some(0), cap), [0, 1, 2]);
+    }
+
+    #[test]
+    fn infeasible_designs_are_dropped_and_ties_prefer_fewer_instructions() {
+        let front = [(1., u64::MAX), (3., 90), (3., 80), (2., 121), (4., 120)];
+        assert_eq!(trial_order(&front, None, 120.), [2, 1, 4, 3]);
+        assert_eq!(trial_order(&front[..1], Some(0), 120.), [0usize; 0]);
+    }
+
+    #[test]
+    fn grouped_estimate_prices_every_site_and_visit() -> Result<()> {
+        let mut isa = isa::build(&Config::default())?;
+        let (mul, add) = (0x02c58533, 0x00c58533); // mul/add x10,x11,x12
+        let lone = 0x02c5c533; // div x10,x11,x12
+        let code = BTreeMap::from([(0, mul), (4, add), (8, mul), (12, lone), (16, mul)]);
+        // The site at 16 is never executed but still needs a stub.
+        let run = machine::Run {
+            instructions: 1000,
+            static_words: 5,
+            visits: BTreeMap::from([(0, 7), (4, 900), (8, 5), (12, 3)]),
+            stdout: vec![],
+            status: 0,
+            data: vec![],
+            regs: [0; 32],
+        };
+        let profile = Profile::new(&code, &run);
+        assert_eq!(profile.estimate(&isa.b, isa.base), (1000, 5));
+        let policy =
+            serde_json::from_value(json!({"exclude": [{"form": "mul"}, {"form": "div"}]}))?;
+        let legal = isa.restrict(&policy)?;
+        let size =
+            |word| rewrite::expansion(word, isa::decode(word).unwrap(), &isa.b, legal).unwrap();
+        let (m, d) = (size(mul), size(lone));
+        assert_eq!(
+            profile.estimate(&isa.b, legal),
+            (
+                1000 + 12 * 100.max(m as u64 * 2) + 3 * 325.max(d as u64 * 6),
+                5 + 3 * m + d
+            )
+        );
+        Ok(())
     }
 }
