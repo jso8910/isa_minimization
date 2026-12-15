@@ -156,7 +156,18 @@ model of the edit. The proof assumes legal fetch inputs and a common
 initial state with the initial reset asserted. Later resets, legal fetched
 words, and data-memory response values are unconstrained. It independently checks
 that each valid decode word is legal. ABC PDR (property-directed reachability)
-proves that no observable taint state is reachable. If that model cannot
+proves that no observable taint state is reachable. Before PDR, ABC folds
+the assumption outputs into the property and reduces the model with
+`scorr; dc2; dretime -f; scorr` (`prove_sequential` in `pipeline.rs`).
+Signal correspondence merges only signals proved equal by induction from
+the initial state, `dc2` is combinational, and forward-only retiming
+computes the new initial state exactly, so the reduced model has the same
+reachable property violations. On Ibex the witness falls from about 1,380
+flops and 1,418 logic levels to about 1,000 flops and 130 levels. Without
+this step, every field and precision proof that kept the multiply path live
+timed out. Those `edn` and `ud` models now prove in tens of seconds
+(see [Ibex Embench](ibex-ga-embench.md)). The two-copy miter uses the same
+reduction. If that model cannot
 prove an edit batch and time remains, TAILOR can check a two-copy
 sequential miter on the concrete original and edited designs. This can
 prove edits with reconvergent differences or dependencies on the exact
