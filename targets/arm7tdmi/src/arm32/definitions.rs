@@ -748,6 +748,21 @@ fn transfer_writes_back(pre_field: &str, writeback_field: &str) -> Expr {
     or_expr(if_field(pre_field, 0), if_field(writeback_field, 1))
 }
 
+/// Manual 10.7: a load writes the base back in its second cycle and the
+/// loaded data in its third, so with Rd = Rn the loaded value wins.
+fn load_writeback_guard(mode: TransferMode, guard: Expr) -> Expr {
+    match mode {
+        TransferMode::Load => guard_and(
+            guard,
+            not_expr(equal(
+                immediate_field("rn_addr"),
+                immediate_field("rd_addr"),
+            )),
+        ),
+        TransferMode::Store => guard,
+    }
+}
+
 fn byte_or_word_load_value(address: Expr) -> Expr {
     select(
         if_field("is_byte_tfr", 1),
@@ -777,7 +792,10 @@ fn data_transfer_effects(mode: TransferMode) -> Vec<Effect> {
         TransferMode::Load => bool_const(false),
         TransferMode::Store => guard.clone(),
     };
-    let writeback_guard = guard_all([guard, transfer_writes_back("is_pre_idx", "do_writeback")]);
+    let writeback_guard = load_writeback_guard(
+        mode,
+        guard_all([guard, transfer_writes_back("is_pre_idx", "do_writeback")]),
+    );
 
     // Non-simplified ARM7TDMI word-load behavior for little-endian unaligned addresses:
     // let precise_word = rotate_right(
@@ -838,7 +856,10 @@ fn hwtfr_effects(mode: TransferMode) -> Vec<Effect> {
             field_is("sh_bits", HWTFR_SH_UNSIGNED_HALFWORD, 2),
         ]),
     };
-    let writeback_guard = guard_all([guard, transfer_writes_back("is_pre_idx", "do_writeback")]);
+    let writeback_guard = load_writeback_guard(
+        mode,
+        guard_all([guard, transfer_writes_back("is_pre_idx", "do_writeback")]),
+    );
 
     // Non-simplified ARM7TDMI halfword behavior depends on BIGEND and returns
     // unpredictable data when bit 0 of a halfword address is set. The simplified
@@ -916,11 +937,39 @@ fn block_register_address(register: u16) -> Expr {
     )
 }
 
+/// Whether the register list contains the base register.
+fn block_lists_base() -> Expr {
+    extract(
+        logical_shift_right(
+            immediate_field("block_reglist"),
+            zero_extend(immediate_field("rn_addr"), 16),
+        ),
+        0,
+        0,
+    )
+}
+
+/// Manual 4.11.6: the base is written back after the first store, so an STM
+/// with write-back stores the original base only when the base is the
+/// lowest listed register, and the written-back base otherwise.
 fn block_store_register_value(register: u8) -> Expr {
     if register == 15 {
         add(true_pc(), constant(4, 32))
-    } else {
+    } else if register == 0 {
         read_reg(register)
+    } else {
+        select(
+            guard_all([
+                if_field("do_writeback_block", 1),
+                field_is("rn_addr", register.into(), 4),
+                not_expr(is_zero(
+                    extract(immediate_field("block_reglist"), register as u16 - 1, 0),
+                    register as u16,
+                )),
+            ]),
+            derived("writeback_address"),
+            read_reg(register),
+        )
     }
 }
 
@@ -934,7 +983,15 @@ fn block_tfr_effects(mode: TransferMode) -> Vec<Effect> {
         TransferMode::Load => bool_const(false),
         TransferMode::Store => guard.clone(),
     };
-    let writeback_guard = guard_all([guard, if_field("do_writeback_block", 1)]);
+    // Manual 4.11.6: an LDM that loads the base keeps the loaded value.
+    let writeback_guard = match mode {
+        TransferMode::Load => guard_all([
+            guard,
+            if_field("do_writeback_block", 1),
+            not_expr(block_lists_base()),
+        ]),
+        TransferMode::Store => guard_all([guard, if_field("do_writeback_block", 1)]),
+    };
     let mut effects = vec![Effect::write_register_if(
         writeback_guard,
         register_field("rn_addr"),
@@ -1020,6 +1077,12 @@ fn swp_effects() -> Vec<Effect> {
 }
 
 fn arm_condition_holds() -> Expr {
+    condition_holds(immediate_field("cond"))
+}
+
+/// Whether the 4-bit condition `cond` passes on the current NZCV flags.
+/// Core-defined traps use it on bits 31:28 of the faulting word.
+pub(super) fn condition_holds(cond: Expr) -> Expr {
     let n = read_fixed_register(REG_N, VIRTUAL_REGISTER_IDENTIFIER_WIDTH, 1);
     let z = read_fixed_register(REG_Z, VIRTUAL_REGISTER_IDENTIFIER_WIDTH, 1);
     let c = read_fixed_register(REG_C, VIRTUAL_REGISTER_IDENTIFIER_WIDTH, 1);
@@ -1065,7 +1128,11 @@ fn arm_condition_holds() -> Expr {
         .into_iter()
         .rev()
         .fold(bool_const(false), |otherwise, (encoding, result)| {
-            select(field_is("cond", encoding, 4), result, otherwise)
+            select(
+                equal(cond.clone(), constant(encoding, 4)),
+                result,
+                otherwise,
+            )
         })
 }
 

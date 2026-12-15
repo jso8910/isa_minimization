@@ -1,17 +1,21 @@
 //! ARM-state reference interpreter for profiling and differential execution.
 //! Ordinary instructions cost one cycle, including failed predicates.
+use super::core_profile::{
+    CONTROL, MODE_SVC, MODE_UND, Supervisor, VECTOR_SWI, VECTOR_UNDEFINED, bank_of, spsr_of,
+    undefined_word,
+};
 use super::program::{EXTRA, Program, TEXT};
 use anyhow::{Result, bail, ensure};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
-struct Flags {
-    n: bool,
-    z: bool,
-    c: bool,
-    v: bool,
+pub(super) struct Flags {
+    pub(super) n: bool,
+    pub(super) z: bool,
+    pub(super) c: bool,
+    pub(super) v: bool,
 }
 impl Flags {
-    fn pass(self, cc: u32) -> bool {
+    pub(super) fn pass(self, cc: u32) -> bool {
         let ok = match cc >> 1 {
             0 => self.z,
             1 => self.c,
@@ -37,6 +41,30 @@ pub(super) fn condition_table(cc: u32) -> u16 {
             .pass(cc)
         })
         .fold(0, |table, x| table | 1 << x)
+}
+
+/// Encodings that mean something this interpreter does not implement, and
+/// which the decoder below would otherwise execute as a neighbouring
+/// instruction: MRS/MSR (TST..CMN without S), the architecturally undefined
+/// space, LDM/STM with the S bit, multiply/swap-space words that are not
+/// MUL, MULL or SWP (including SWP with nonzero SBZ bits), halfword stores
+/// with signed SH, coprocessor instructions and SWI. The core profile
+/// decides what SWI and undefined words do (`core_profile.rs`).
+pub(super) fn unsupported(w: u32) -> bool {
+    let class = w >> 25 & 7;
+    let multiply_space = class == 0 && w & 0x90 == 0x90;
+    let psr_transfer = class <= 1 && !multiply_space && w >> 23 & 3 == 2 && w >> 20 & 1 == 0;
+    let bx = w & 0x0ffffff0 == 0x012fff10;
+    let multiply_or_swap =
+        w & 0x0fc000f0 == 0x90 || w & 0x0f8000f0 == 0x00800090 || w & 0x0fb00ff0 == 0x01000090;
+    let sh = w >> 5 & 3;
+    let bad_halfword =
+        multiply_space && !multiply_or_swap && (sh == 0 || (w >> 20 & 1 == 0 && sh != 1));
+    (psr_transfer && !bx)
+        || (class == 3 && w & 0x10 != 0)
+        || (class == 4 && w >> 22 & 1 != 0)
+        || bad_halfword
+        || class >= 6
 }
 
 pub fn shift(x: u32, kind: u32, mut n: u32, reg: bool, c: bool) -> (u32, bool) {
@@ -86,20 +114,56 @@ impl Run {
         self.status == other.status && self.stdout == other.stdout && self.data == other.data
     }
 }
-struct Cpu {
-    r: [u32; 16],
-    f: Flags,
-    mem: Vec<u8>,
-    status: Option<u32>,
-    output: Vec<u8>,
+pub(super) struct Cpu {
+    pub(super) r: [u32; 16],
+    pub(super) f: Flags,
+    pub(super) mem: Vec<u8>,
+    pub(super) status: Option<u32>,
+    pub(super) output: Vec<u8>,
+    /// Modes, banks and SPSRs of the `Supervisor` core profile. `None` is
+    /// the `Testbench` profile used for every run.
+    pub(super) core: Option<Supervisor>,
 }
 impl Cpu {
+    /// Exception entry (manual 3.9.1). Returns the vector.
+    fn enter(&mut self, mode: u32, vector: u32, pc: u32) -> u32 {
+        let core = self.core.as_mut().expect("supervisor profile");
+        let f = self.f;
+        let cpsr = (f.n as u32) << 31
+            | (f.z as u32) << 30
+            | (f.c as u32) << 29
+            | (f.v as u32) << 28
+            | core.ctl[CONTROL];
+        core.ctl[spsr_of(bank_of(mode)).unwrap()] = cpsr;
+        core.switch_bank(&mut self.r, bank_of(mode));
+        core.ctl[CONTROL] = core.ctl[CONTROL] & 0x40 | 0x80 | mode;
+        self.r[14] = pc.wrapping_add(4);
+        vector
+    }
+    /// SPSR to CPSR for an S-form write to the PC, in a mode with an SPSR.
+    fn restore_spsr(&mut self) {
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
+        let Some(spsr) = spsr_of(core.bank()) else {
+            return;
+        };
+        let spsr = core.ctl[spsr];
+        core.switch_bank(&mut self.r, bank_of(spsr));
+        core.ctl[CONTROL] = spsr & 0xff;
+        self.f = Flags {
+            n: spsr >> 31 & 1 != 0,
+            z: spsr >> 30 & 1 != 0,
+            c: spsr >> 29 & 1 != 0,
+            v: spsr >> 28 & 1 != 0,
+        };
+    }
     fn load(&self, a: u32, n: usize) -> Result<u32> {
         let p = a as usize;
         ensure!(
             p >= 0x8000 && p + n <= self.mem.len(),
             "read {p:x} at {:x}",
-            self.r[15] - 8
+            self.r[15].wrapping_sub(8)
         );
         let mut buf = [0; 4];
         buf[..n].copy_from_slice(&self.mem[p..p + n]);
@@ -112,9 +176,9 @@ impl Cpu {
             _ => {
                 let p = a as usize;
                 ensure!(
-                    p >= 0x8000 && p + n <= EXTRA as usize,
+                    p >= 0x8000 && p + n <= self.mem.len().min(EXTRA as usize),
                     "write {p:x} at {:x}",
-                    self.r[15] - 8
+                    self.r[15].wrapping_sub(8)
                 );
                 self.mem[p..p + n].copy_from_slice(&v.to_le_bytes()[..n])
             }
@@ -128,12 +192,21 @@ impl Cpu {
             self.r[d] = x
         }
     }
-    fn step(&mut self, w: u32, pc: u32) -> Result<u32> {
-        let mut next = pc + 4;
-        self.r[15] = pc + 8;
+    pub(super) fn step(&mut self, w: u32, pc: u32) -> Result<u32> {
+        let mut next = pc.wrapping_add(4);
+        self.r[15] = pc.wrapping_add(8);
         if !self.f.pass(w >> 28) {
             return Ok(next);
         }
+        if self.core.is_some() {
+            if w >> 24 & 15 == 15 {
+                return Ok(self.enter(MODE_SVC, VECTOR_SWI, pc));
+            }
+            if undefined_word(w) {
+                return Ok(self.enter(MODE_UND, VECTOR_UNDEFINED, pc));
+            }
+        }
+        ensure!(!unsupported(w), "unsupported instruction {w:08x} at {pc:x}");
         let bit = |i: u32| w >> i & 1 != 0;
         let (rn, rd, rs, rm) = (
             (w >> 16 & 15) as usize,
@@ -154,7 +227,15 @@ impl Cpu {
                 let mut list = w & 65535;
                 let len = list.count_ones() * 4;
                 let base = if bit(23) { a } else { a.wrapping_sub(len) };
-                let mut addr = base + 4 * (bit(23) == bit(24)) as u32;
+                let written_back = if bit(23) { a.wrapping_add(len) } else { base };
+                let mut addr = base.wrapping_add(4 * (bit(23) == bit(24)) as u32);
+                // Manual 4.11.6: the base is written back after the first
+                // transfer. An LDM that loads the base keeps the loaded
+                // value, so write back first and let the load overwrite it.
+                if bit(21) && update {
+                    self.r[rn] = written_back
+                }
+                let mut first = true;
                 while list != 0 {
                     let i = list.trailing_zeros() as usize;
                     list &= list - 1;
@@ -162,12 +243,20 @@ impl Cpu {
                         let v = self.load(addr, 4)?;
                         self.set(i, v, &mut next)
                     } else {
-                        self.store(addr, 4, if i == 15 { pc + 12 } else { self.r[i] })?
+                        // An STM stores the original base only when the base
+                        // is the first register stored, else the new base.
+                        let v = match i {
+                            15 => pc.wrapping_add(12),
+                            _ if i == rn && bit(21) && !first => written_back,
+                            _ => self.r[i],
+                        };
+                        self.store(addr, 4, v)?
                     }
-                    addr += 4;
+                    first = false;
+                    addr = addr.wrapping_add(4);
                 }
-                if bit(21) {
-                    self.r[rn] = if bit(23) { a.wrapping_add(len) } else { base }
+                if bit(21) && !update {
+                    self.r[rn] = written_back
                 }
             }
             0 if w & 0x0ffffff0 == 0x012fff10 => {
@@ -244,10 +333,17 @@ impl Cpu {
                     }
                     self.set(rd, v, &mut next)
                 } else {
-                    self.store(addr, n, if rd == 15 { pc + 12 } else { d })?
+                    self.store(addr, n, if rd == 15 { pc.wrapping_add(12) } else { d })?
                 }
             }
             0 | 1 => {
+                // Manual 4.5.5: with a register-specified shift the PC
+                // operand (Rn or Rm) reads 12 bytes ahead, not 8.
+                let a = if !bit(25) && bit(4) && rn == 15 {
+                    pc.wrapping_add(12)
+                } else {
+                    a
+                };
                 let (b, carry) = if bit(25) {
                     let x = imm(w);
                     (
@@ -260,7 +356,11 @@ impl Cpu {
                     )
                 } else {
                     shift(
-                        if bit(4) && rm == 15 { pc + 12 } else { m },
+                        if bit(4) && rm == 15 {
+                            pc.wrapping_add(12)
+                        } else {
+                            m
+                        },
                         w >> 5 & 3,
                         if bit(4) { s & 255 } else { w >> 7 & 31 },
                         bit(4),
@@ -294,13 +394,21 @@ impl Cpu {
                         z
                     }
                 };
-                if update {
+                let writes_result = !(8..=11).contains(&op);
+                // Manual 4.5.4: an S-form write to the PC moves SPSR to
+                // CPSR instead of setting flags. The testbench profile has
+                // no SPSR, so NZCV stay unchanged (see core_profile.rs).
+                let restores = update && writes_result && rd == 15;
+                if update && !restores {
                     self.f.n = result >> 31 != 0;
                     self.f.z = result == 0;
                     (self.f.c, self.f.v) = arith.unwrap_or((carry, self.f.v));
                 }
-                if !(8..=11).contains(&op) {
+                if writes_result {
                     self.set(rd, result, &mut next)
+                }
+                if restores {
+                    self.restore_spsr()
                 }
             }
             _ => bail!("unsupported instruction {w:08x} at {pc:x}"),
@@ -316,6 +424,7 @@ pub fn alu(words: &[u32], input: [u32; 16]) -> [u32; 16] {
         mem: Vec::new(),
         status: None,
         output: Vec::new(),
+        core: None,
     };
     for &w in words {
         cpu.step(w, 0).expect("register-only search");
@@ -329,6 +438,7 @@ pub fn run(p: &Program, limit: u64, deadline: std::time::Instant) -> Result<Run>
         f: Flags::default(),
         status: None,
         output: vec![],
+        core: None,
     };
     let mut data_start = EXTRA as usize;
     for &(addr, off, len) in &p.segments {
@@ -422,6 +532,7 @@ mod tests {
             f: Flags::default(),
             output: vec![],
             status: None,
+            core: None,
         }
     }
     // Compare complete register and flag effects, including values not live in
