@@ -14,13 +14,24 @@
 //! - Memory is little-endian and the specification has no alignment rule.
 //!   Misaligned accesses and misaligned jump targets are not modelled.
 //! - FENCE and FENCE.TSO have no effects: one hart with no caches observes
-//!   no ordering. ECALL and EBREAK are [`UNSUPPORTED_BY_SPEC`] and absent from
-//!   [`isa`], so their words do not decode. Their behavior is a board
-//!   convention (redirect to `TEXT` in the interpreter), not an ISA effect.
+//!   no ordering.
+//! - ECALL, EBREAK, Zicsr, MRET and traps are implementation-defined and
+//!   come from the selected core profile (`core_profile.rs`). In the testbench
+//!   profile, [`isa`], ECALL and EBREAK are [`UNSUPPORTED_BY_SPEC`]: their
+//!   behavior is a board convention (redirect to `TEXT` in the
+//!   interpreter), not an ISA effect. [`core_isa`] layers the machine-mode
+//!   profile on [`isa`] through `tailor_core::core_definition`: CSRs are
+//!   fixed registers from identifier 64 and each CSR instruction has one
+//!   form per CSR, so undeclared CSRs and writes to read-only CSRs do not
+//!   decode and take the illegal-instruction trap ([`core_definition`]).
 //!
 //! See `docs/porting.md` for how this relates to the native interpreter.
 
+use crate::core_profile::{
+    CAUSE_BREAKPOINT, CAUSE_ECALL_M, CAUSE_ILLEGAL_INSTRUCTION, Core, MSTATUS_MIE, MSTATUS_MPIE,
+};
 use tailor_core::bit::Bit;
+use tailor_core::core_definition::{CoreDefinition, Trap, named_constant};
 use tailor_core::instruction_semantics::{
     Effect, Expr, Register, ValueName, add, and_expr, arithmetic_shift_right, concat, constant,
     equal, extract, field_is, fixed_register, immediate_field, logical_shift_right, mul, not_expr,
@@ -41,9 +52,18 @@ const PC_IDENTIFIER_WIDTH: u16 = 6;
 /// ABI stack pointer `x2`.
 pub const REG_SP: Register = Register(2);
 
-/// Supported encodings whose effects this specification does not define.
-/// They are excluded from [`isa`] rather than modelled as no-ops.
+/// Supported encodings whose effects the base specification does not
+/// define. They are excluded from [`isa`] rather than modelled as no-ops.
 pub const UNSUPPORTED_BY_SPEC: [&str; 2] = ["ecall", "ebreak"];
+
+/// Encodings of the forms table that `core` leaves undefined.
+pub fn unsupported_by_spec(core: &Core) -> &'static [&'static str] {
+    if core.machine_mode() {
+        &[]
+    } else {
+        &UNSUPPORTED_BY_SPEC
+    }
+}
 
 const OPCODE_LUI: &str = "0110111";
 const OPCODE_AUIPC: &str = "0010111";
@@ -55,6 +75,7 @@ const OPCODE_STORE: &str = "0100011";
 const OPCODE_OP_IMM: &str = "0010011";
 const OPCODE_OP: &str = "0110011";
 const OPCODE_MISC_MEM: &str = "0001111";
+const OPCODE_SYSTEM: &str = "1110011";
 
 const FUNCT7_BASE: &str = "0000000";
 const FUNCT7_ALT: &str = "0100000";
@@ -496,6 +517,180 @@ pub fn isa() -> ISA {
         },
         pc: pc_register(),
     }
+}
+
+fn one() -> Expr {
+    constant(1, 1)
+}
+
+/// Trap entry: save the PC, cause and value, stack MIE into MPIE, clear
+/// MIE and jump to the direct-mode `mtvec`. Hardware writes ignore the
+/// software write masks.
+fn trap_entry(core: &Core, cause: u32, tval: Expr) -> Vec<Effect> {
+    let csr = |name| core.control_register(core.named(name));
+    let status = csr("mstatus");
+    let stacked = or_expr(
+        and_expr(status.stored(), c32(!(MSTATUS_MIE | MSTATUS_MPIE))),
+        shift_left(and_expr(status.stored(), c32(MSTATUS_MIE)), c32(4)),
+    );
+    vec![
+        csr("mepc").write_raw(one(), pc()),
+        csr("mcause").write_raw(one(), c32(cause)),
+        csr("mtval").write_raw(one(), tval),
+        status.write_raw(one(), stacked),
+        write_pc_if(one(), and_expr(csr("mtvec").read(), c32(!3))),
+    ]
+}
+
+fn exact(name: &str, bits: &'static str, effects: Vec<Effect>) -> Instruction {
+    instruction(
+        name,
+        InstructionForm::new("base").fields([c(bits)]),
+        effects,
+    )
+}
+
+/// MRET: resume at `mepc`, MIE = MPIE, MPIE = 1. Only M-mode exists.
+fn mret(core: &Core) -> Instruction {
+    let csr = |name| core.control_register(core.named(name));
+    let status = csr("mstatus");
+    let restored = or_expr(
+        or_expr(
+            and_expr(status.stored(), c32(!MSTATUS_MIE)),
+            logical_shift_right(and_expr(status.stored(), c32(MSTATUS_MPIE)), c32(4)),
+        ),
+        c32(MSTATUS_MPIE),
+    );
+    exact(
+        "mret",
+        "00110000001000000000000001110011",
+        vec![
+            status.write_raw(one(), restored),
+            write_pc_if(one(), csr("mepc").read()),
+        ],
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CsrOp {
+    Write,
+    Set,
+    Clear,
+}
+
+/// One Zicsr instruction with a form per accessible CSR, named after it.
+///
+/// The CSR number is a named constant field, so effects select the CSR by
+/// value. The source is `rs1` or the 5-bit `zimm`. CSRRW/CSRRWI always
+/// write; CSRRS/CSRRC and their immediate forms write only for a nonzero
+/// source field and are the only legal accesses to a read-only CSR, whose
+/// forms fix that field to zero. The old value goes to `rd` (not `x0`).
+fn csr_instruction(
+    core: &Core,
+    name: &str,
+    funct3: &'static str,
+    immediate: bool,
+    op: CsrOp,
+) -> Instruction {
+    let source_field = if immediate { "zimm" } else { "rs1" };
+    let source = if immediate {
+        zero_extend(immediate_field("zimm"), 32)
+    } else {
+        x("rs1")
+    };
+    let mut result = Instruction::new(name, 32);
+    let mut read = c32(0);
+    for (i, csr) in core.csrs.iter().enumerate().rev() {
+        let control = core.control_register(i);
+        let selected = || field_is("csr", csr.address.into(), 12);
+        read = select(selected(), control.read(), read);
+        if csr.read_only && op == CsrOp::Write {
+            continue;
+        }
+        let source_bits = if csr.read_only {
+            named_constant(source_field, "00000")
+        } else if immediate {
+            imm("zimm", 5)
+        } else {
+            rs1()
+        };
+        result = result.form(InstructionForm::new(csr.name.clone()).fields([
+            named_constant("csr", &format!("{:012b}", csr.address)),
+            source_bits,
+            c(funct3),
+            rd(),
+            c(OPCODE_SYSTEM),
+        ]));
+        if csr.read_only {
+            continue;
+        }
+        let nonzero = not_expr(field_is(source_field, 0, 5));
+        let (guard, value) = match op {
+            CsrOp::Write => (selected(), source.clone()),
+            CsrOp::Set => (
+                and_expr(selected(), nonzero),
+                or_expr(control.read(), source.clone()),
+            ),
+            CsrOp::Clear => (
+                and_expr(selected(), nonzero),
+                and_expr(control.read(), not_expr(source.clone())),
+            ),
+        };
+        result = result.effect(control.write(guard, value));
+    }
+    // Forms were pushed last CSR first; restore declaration order.
+    result.forms.reverse();
+    result.effect(write_rd(read))
+}
+
+/// The core's CSRs, Zicsr, ECALL, EBREAK, MRET and illegal-instruction
+/// trap. Empty for the testbench profile, whose conventions are not ISA
+/// effects.
+pub fn core_definition(core: &Core) -> CoreDefinition {
+    if !core.machine_mode() {
+        return CoreDefinition {
+            name: "testbench".into(),
+            ..Default::default()
+        };
+    }
+    use CsrOp::*;
+    CoreDefinition {
+        name: "machine".into(),
+        registers: (0..core.csrs.len())
+            .map(|i| core.control_register(i))
+            .collect(),
+        instructions: vec![
+            exact(
+                "ecall",
+                "00000000000000000000000001110011",
+                trap_entry(core, CAUSE_ECALL_M, c32(0)),
+            ),
+            exact(
+                "ebreak",
+                "00000000000100000000000001110011",
+                trap_entry(core, CAUSE_BREAKPOINT, c32(0)),
+            ),
+            mret(core),
+            csr_instruction(core, "csrrw", "001", false, Write),
+            csr_instruction(core, "csrrs", "010", false, Set),
+            csr_instruction(core, "csrrc", "011", false, Clear),
+            csr_instruction(core, "csrrwi", "101", true, Write),
+            csr_instruction(core, "csrrsi", "110", true, Set),
+            csr_instruction(core, "csrrci", "111", true, Clear),
+        ],
+        traps: vec![Trap::new(
+            "illegal_instruction",
+            32,
+            trap_entry(core, CAUSE_ILLEGAL_INSTRUCTION, immediate_field("word")),
+        )],
+    }
+}
+
+/// [`isa`] extended by `core`. Equal to [`isa`] for the testbench profile.
+pub fn core_isa(core: &Core) -> ISA {
+    core_definition(core)
+        .apply(isa())
+        .expect("CSR identifiers lie outside the GPRs and PC")
 }
 
 /// Decodes a 32-bit word. Bit 31 is the first bit of each form.

@@ -15,6 +15,11 @@ pub struct Config {
     pub gcc: String,
     #[serde(default)]
     pub libc: Option<std::path::PathBuf>,
+    /// Implementation-defined behavior of the core (CSRs, traps). Absent
+    /// means the testbench profile, so existing configurations and saved
+    /// runs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<crate::core_profile::CoreConfig>,
 }
 
 fn default_extensions() -> Vec<String> {
@@ -30,6 +35,7 @@ impl Default for Config {
             extensions: default_extensions(),
             gcc: default_gcc(),
             libc: None,
+            core: None,
         }
     }
 }
@@ -46,7 +52,16 @@ impl Config {
         if let Some(path) = &self.libc {
             self.libc = Some(std::path::absolute(path)?);
         }
+        // Reject malformed CSR declarations before any work starts.
+        crate::core_profile::Core::new(self.core.as_ref())?;
         Ok(())
+    }
+
+    /// Whether the selected core defines Zicsr and MRET.
+    pub fn machine_mode(&self) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|c| c.profile == crate::core_profile::Profile::Machine)
     }
 
     pub fn has_m(&self) -> bool {
@@ -58,11 +73,11 @@ impl Config {
 }
 
 macro_rules! forms {
-    ($($op:ident $name:literal $mask:literal $bits:literal $layout:literal $m:literal;)*) => {
+    ($($op:ident $name:literal $mask:literal $bits:literal $layout:literal $ext:literal;)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Op { $($op),* }
         const TABLE: &[Encoding] = &[$(Encoding { op: Op::$op, name: $name,
-            mask: $mask, bits: $bits, fields: $layout, m: $m }),*];
+            mask: $mask, bits: $bits, fields: $layout, ext: $ext }),*];
     }
 }
 
@@ -72,59 +87,68 @@ struct Encoding {
     mask: u32,
     bits: u32,
     fields: &'static str,
-    m: bool,
+    /// `I`, `M`, or `Zicsr` (Zicsr and MRET, defined only by a machine-mode
+    /// core profile; see `core_profile.rs`).
+    ext: &'static str,
 }
 
 forms! {
-    Lui "lui" 0x7f 0x37 "rd uimm" false;
-    Auipc "auipc" 0x7f 0x17 "rd uimm" false;
-    Jal "jal" 0x7f 0x6f "rd jimm" false;
-    Jalr "jalr" 0x707f 0x67 "rd rs1 imm" false;
-    Beq "beq" 0x707f 0x63 "rs1 rs2 bimm" false;
-    Bne "bne" 0x707f 0x1063 "rs1 rs2 bimm" false;
-    Blt "blt" 0x707f 0x4063 "rs1 rs2 bimm" false;
-    Bge "bge" 0x707f 0x5063 "rs1 rs2 bimm" false;
-    Bltu "bltu" 0x707f 0x6063 "rs1 rs2 bimm" false;
-    Bgeu "bgeu" 0x707f 0x7063 "rs1 rs2 bimm" false;
-    Lb "lb" 0x707f 0x03 "rd rs1 imm" false;
-    Lh "lh" 0x707f 0x1003 "rd rs1 imm" false;
-    Lw "lw" 0x707f 0x2003 "rd rs1 imm" false;
-    Lbu "lbu" 0x707f 0x4003 "rd rs1 imm" false;
-    Lhu "lhu" 0x707f 0x5003 "rd rs1 imm" false;
-    Sb "sb" 0x707f 0x23 "rs1 rs2 simm" false;
-    Sh "sh" 0x707f 0x1023 "rs1 rs2 simm" false;
-    Sw "sw" 0x707f 0x2023 "rs1 rs2 simm" false;
-    Addi "addi" 0x707f 0x13 "rd rs1 imm" false;
-    Slti "slti" 0x707f 0x2013 "rd rs1 imm" false;
-    Sltiu "sltiu" 0x707f 0x3013 "rd rs1 imm" false;
-    Xori "xori" 0x707f 0x4013 "rd rs1 imm" false;
-    Ori "ori" 0x707f 0x6013 "rd rs1 imm" false;
-    Andi "andi" 0x707f 0x7013 "rd rs1 imm" false;
-    Slli "slli" 0xfe00707f 0x1013 "rd rs1 shamt" false;
-    Srli "srli" 0xfe00707f 0x5013 "rd rs1 shamt" false;
-    Srai "srai" 0xfe00707f 0x40005013 "rd rs1 shamt" false;
-    Add "add" 0xfe00707f 0x33 "rd rs1 rs2" false;
-    Sub "sub" 0xfe00707f 0x40000033 "rd rs1 rs2" false;
-    Sll "sll" 0xfe00707f 0x1033 "rd rs1 rs2" false;
-    Slt "slt" 0xfe00707f 0x2033 "rd rs1 rs2" false;
-    Sltu "sltu" 0xfe00707f 0x3033 "rd rs1 rs2" false;
-    Xor "xor" 0xfe00707f 0x4033 "rd rs1 rs2" false;
-    Srl "srl" 0xfe00707f 0x5033 "rd rs1 rs2" false;
-    Sra "sra" 0xfe00707f 0x40005033 "rd rs1 rs2" false;
-    Or "or" 0xfe00707f 0x6033 "rd rs1 rs2" false;
-    And "and" 0xfe00707f 0x7033 "rd rs1 rs2" false;
-    Fence "fence" 0xf00fffff 0x0f "pred succ" false;
-    FenceTso "fence_tso" 0xffffffff 0x8330000f "" false;
-    Ecall "ecall" 0xffffffff 0x00000073 "" false;
-    Ebreak "ebreak" 0xffffffff 0x00100073 "" false;
-    Mul "mul" 0xfe00707f 0x02000033 "rd rs1 rs2" true;
-    Mulh "mulh" 0xfe00707f 0x02001033 "rd rs1 rs2" true;
-    Mulhsu "mulhsu" 0xfe00707f 0x02002033 "rd rs1 rs2" true;
-    Mulhu "mulhu" 0xfe00707f 0x02003033 "rd rs1 rs2" true;
-    Div "div" 0xfe00707f 0x02004033 "rd rs1 rs2" true;
-    Divu "divu" 0xfe00707f 0x02005033 "rd rs1 rs2" true;
-    Rem "rem" 0xfe00707f 0x02006033 "rd rs1 rs2" true;
-    Remu "remu" 0xfe00707f 0x02007033 "rd rs1 rs2" true;
+    Lui "lui" 0x7f 0x37 "rd uimm" "I";
+    Auipc "auipc" 0x7f 0x17 "rd uimm" "I";
+    Jal "jal" 0x7f 0x6f "rd jimm" "I";
+    Jalr "jalr" 0x707f 0x67 "rd rs1 imm" "I";
+    Beq "beq" 0x707f 0x63 "rs1 rs2 bimm" "I";
+    Bne "bne" 0x707f 0x1063 "rs1 rs2 bimm" "I";
+    Blt "blt" 0x707f 0x4063 "rs1 rs2 bimm" "I";
+    Bge "bge" 0x707f 0x5063 "rs1 rs2 bimm" "I";
+    Bltu "bltu" 0x707f 0x6063 "rs1 rs2 bimm" "I";
+    Bgeu "bgeu" 0x707f 0x7063 "rs1 rs2 bimm" "I";
+    Lb "lb" 0x707f 0x03 "rd rs1 imm" "I";
+    Lh "lh" 0x707f 0x1003 "rd rs1 imm" "I";
+    Lw "lw" 0x707f 0x2003 "rd rs1 imm" "I";
+    Lbu "lbu" 0x707f 0x4003 "rd rs1 imm" "I";
+    Lhu "lhu" 0x707f 0x5003 "rd rs1 imm" "I";
+    Sb "sb" 0x707f 0x23 "rs1 rs2 simm" "I";
+    Sh "sh" 0x707f 0x1023 "rs1 rs2 simm" "I";
+    Sw "sw" 0x707f 0x2023 "rs1 rs2 simm" "I";
+    Addi "addi" 0x707f 0x13 "rd rs1 imm" "I";
+    Slti "slti" 0x707f 0x2013 "rd rs1 imm" "I";
+    Sltiu "sltiu" 0x707f 0x3013 "rd rs1 imm" "I";
+    Xori "xori" 0x707f 0x4013 "rd rs1 imm" "I";
+    Ori "ori" 0x707f 0x6013 "rd rs1 imm" "I";
+    Andi "andi" 0x707f 0x7013 "rd rs1 imm" "I";
+    Slli "slli" 0xfe00707f 0x1013 "rd rs1 shamt" "I";
+    Srli "srli" 0xfe00707f 0x5013 "rd rs1 shamt" "I";
+    Srai "srai" 0xfe00707f 0x40005013 "rd rs1 shamt" "I";
+    Add "add" 0xfe00707f 0x33 "rd rs1 rs2" "I";
+    Sub "sub" 0xfe00707f 0x40000033 "rd rs1 rs2" "I";
+    Sll "sll" 0xfe00707f 0x1033 "rd rs1 rs2" "I";
+    Slt "slt" 0xfe00707f 0x2033 "rd rs1 rs2" "I";
+    Sltu "sltu" 0xfe00707f 0x3033 "rd rs1 rs2" "I";
+    Xor "xor" 0xfe00707f 0x4033 "rd rs1 rs2" "I";
+    Srl "srl" 0xfe00707f 0x5033 "rd rs1 rs2" "I";
+    Sra "sra" 0xfe00707f 0x40005033 "rd rs1 rs2" "I";
+    Or "or" 0xfe00707f 0x6033 "rd rs1 rs2" "I";
+    And "and" 0xfe00707f 0x7033 "rd rs1 rs2" "I";
+    Fence "fence" 0xf00fffff 0x0f "pred succ" "I";
+    FenceTso "fence_tso" 0xffffffff 0x8330000f "" "I";
+    Ecall "ecall" 0xffffffff 0x00000073 "" "I";
+    Ebreak "ebreak" 0xffffffff 0x00100073 "" "I";
+    Mul "mul" 0xfe00707f 0x02000033 "rd rs1 rs2" "M";
+    Mulh "mulh" 0xfe00707f 0x02001033 "rd rs1 rs2" "M";
+    Mulhsu "mulhsu" 0xfe00707f 0x02002033 "rd rs1 rs2" "M";
+    Mulhu "mulhu" 0xfe00707f 0x02003033 "rd rs1 rs2" "M";
+    Div "div" 0xfe00707f 0x02004033 "rd rs1 rs2" "M";
+    Divu "divu" 0xfe00707f 0x02005033 "rd rs1 rs2" "M";
+    Rem "rem" 0xfe00707f 0x02006033 "rd rs1 rs2" "M";
+    Remu "remu" 0xfe00707f 0x02007033 "rd rs1 rs2" "M";
+    Csrrw "csrrw" 0x707f 0x1073 "rd rs1 csr" "Zicsr";
+    Csrrs "csrrs" 0x707f 0x2073 "rd rs1 csr" "Zicsr";
+    Csrrc "csrrc" 0x707f 0x3073 "rd rs1 csr" "Zicsr";
+    Csrrwi "csrrwi" 0x707f 0x5073 "rd zimm csr" "Zicsr";
+    Csrrsi "csrrsi" 0x707f 0x6073 "rd zimm csr" "Zicsr";
+    Csrrci "csrrci" 0x707f 0x7073 "rd zimm csr" "Zicsr";
+    Mret "mret" 0xffffffff 0x30200073 "" "Zicsr";
 }
 
 pub fn decode(word: u32) -> Option<Op> {
@@ -138,7 +162,21 @@ pub(crate) fn forms() -> impl Iterator<Item = (Op, &'static str, u32, u32)> {
 }
 
 pub fn m_op(op: Op) -> bool {
-    TABLE.iter().any(|e| e.op == op && e.m)
+    TABLE.iter().any(|e| e.op == op && e.ext == "M")
+}
+
+/// Zicsr and MRET: defined only by a machine-mode core profile.
+pub fn zicsr_op(op: Op) -> bool {
+    TABLE.iter().any(|e| e.op == op && e.ext == "Zicsr")
+}
+
+/// Whether the configuration includes the row of `e`.
+fn selected(config: &Config, e: &Encoding) -> bool {
+    match e.ext {
+        "M" => config.has_m(),
+        "Zicsr" => config.machine_mode(),
+        _ => true,
+    }
 }
 
 /// These immediate operations have a register form with identical semantics.
@@ -257,7 +295,7 @@ pub fn in_basis(word: u32) -> bool {
 pub fn build(config: &Config) -> Result<Isa> {
     let arithmetic: Vec<String> = TABLE
         .iter()
-        .filter(|e| e.m && config.has_m())
+        .filter(|e| e.ext == "M" && config.has_m())
         .map(|e| e.name.to_owned())
         .collect();
     let optional = ["fence", "fence_tso", "ecall", "ebreak"];
@@ -265,7 +303,8 @@ pub fn build(config: &Config) -> Result<Isa> {
     forms.extend(
         TABLE
             .iter()
-            .filter(|e| !e.m && !optional.contains(&e.name) && basis_mask(e.op).is_none())
+            .filter(|e| e.ext != "M" && selected(config, e))
+            .filter(|e| !optional.contains(&e.name) && basis_mask(e.op).is_none())
             .map(|e| e.name.to_owned()),
     );
     let mut scoped_forms = vec!["slli".into(), "srli".into(), "srai".into()];
@@ -307,7 +346,7 @@ pub fn build(config: &Config) -> Result<Isa> {
                 ],
                 anchor,
             },
-            fields: BTreeMap::from(
+            fields: BTreeMap::from_iter(
                 [
                     ("rd", "11:7"),
                     ("rs1", "19:15"),
@@ -322,11 +361,21 @@ pub fn build(config: &Config) -> Result<Isa> {
                     ("succ", "23:20"),
                     ("word", "31:0"),
                 ]
+                .into_iter()
+                // CSR fields exist only with the machine-mode rows, so the
+                // definition of a testbench configuration is unchanged.
+                .chain(
+                    config
+                        .machine_mode()
+                        .then_some([("csr", "31:20"), ("zimm", "19:15")])
+                        .into_iter()
+                        .flatten(),
+                )
                 .map(|(a, b)| (a.into(), b.into())),
             ),
             forms: TABLE
                 .iter()
-                .filter(|e| !e.m || config.has_m())
+                .filter(|e| selected(config, e))
                 .map(|e| {
                     (
                         e.name.into(),
@@ -385,4 +434,80 @@ pub fn imm_j(w: u32) -> u32 {
         ((w >> 31) << 20) | (w & 0xff000) | (((w >> 20) & 1) << 11) | (((w >> 21) & 0x3ff) << 1),
         21,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(base: &Config) -> Config {
+        Config {
+            core: Some(crate::core_profile::CoreConfig {
+                profile: crate::core_profile::Profile::Machine,
+                csrs: vec![],
+            }),
+            ..base.clone()
+        }
+    }
+
+    /// A configuration without a `core` section, or with the explicit
+    /// testbench profile, builds the same definition as before Zicsr rows
+    /// existed. The machine profile adds the Zicsr/MRET rows as search
+    /// forms that a policy can select or drop by name or by `csr` field.
+    #[test]
+    fn zicsr_forms_only_with_the_machine_profile() -> Result<()> {
+        let zicsr = [
+            "csrrw", "csrrs", "csrrc", "csrrwi", "csrrsi", "csrrci", "mret",
+        ];
+        for base in [
+            Config::default(),
+            Config {
+                extensions: vec!["I".into()],
+                ..Config::default()
+            },
+        ] {
+            let plain = build(&base)?;
+            let explicit = build(&Config {
+                core: Some(Default::default()),
+                ..base.clone()
+            })?;
+            assert_eq!(
+                serde_json::to_value(&plain.def)?,
+                serde_json::to_value(&explicit.def)?
+            );
+            assert!(
+                plain
+                    .def
+                    .forms
+                    .iter()
+                    .all(|f| !zicsr.contains(&f.0.as_str()))
+            );
+            assert!(!plain.def.fields.contains_key("csr"));
+            // Saved runs compare the serialized configuration.
+            assert!(serde_json::to_value(&base)?.get("core").is_none());
+
+            let mut full = build(&machine(&base))?;
+            for name in zicsr {
+                assert!(full.def.forms.iter().any(|f| f.0 == name), "{name}");
+                assert!(full.def.search.forms.iter().any(|f| f == name), "{name}");
+            }
+            // Dropping the Zicsr/MRET forms leaves as many legal words as
+            // the testbench profile.
+            let policy: Policy = serde_json::from_value(serde_json::json!({
+                "exclude": [{"form": "csr*"}, {"form": "mret"}]
+            }))?;
+            let without = full.restrict(&policy)?;
+            assert_eq!(full.b.count(without), plain.b.count(plain.base));
+            let mscratch: Policy = serde_json::from_value(serde_json::json!({
+                "exclude": [{"field": "csr", "eq": 0x340}]
+            }))?;
+            let narrowed = full.restrict(&mscratch)?;
+            assert!(full.b.test(full.base, 0x3403_12f3));
+            assert!(
+                !full.b.test(narrowed, 0x3403_12f3),
+                "csrrw x5, mscratch, x6"
+            );
+        }
+        Ok(())
+    }
 }

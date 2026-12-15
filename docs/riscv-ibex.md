@@ -31,7 +31,12 @@ cargo build --release --locked
 ```
 
 Put the compiler and extension choices in `target/ibex/target.json`.
-Omit `libc` when GCC already selects the correct newlib archive.
+Omit `libc` when GCC already selects the correct newlib archive. An
+optional `core` section selects implementation-defined behavior: the default
+`testbench` profile (used for every result here) or a `machine` profile with
+Zicsr, MRET, M-mode traps and custom CSRs. See
+[core-defined behavior](porting.md#core-defined-behavior). The Ibex binding
+and hardware proofs do not cover CSRs yet.
 
 ```json
 {"extensions":["I","M"],"gcc":"riscv32-unknown-elf-gcc","libc":"/path/to/libc.a"}
@@ -117,8 +122,8 @@ Spill elision uses `tailor_core::liveness` over the original image
 RV32IM definitions via `effect_analysis`; control comes from the encoding.
 x0 is untracked. JAL with a link is a call analyzed through its callee,
 JALR with a link is an indirect call, and other JALRs (returns), ECALL,
-EBREAK, undecodable words and edges leaving the text make every register
-live. No ABI is assumed. A scratch register dead on every successor of the
+EBREAK, MRET, Zicsr words, undecodable words and edges leaving the text
+make every register live. No ABI is assumed. A scratch register dead on every successor of the
 site is neither saved nor restored. An operand reloaded from its slot is
 still stored. This is sound because each stub only clobbers registers that
 the original program overwrites before reading, so other stubs see the same
