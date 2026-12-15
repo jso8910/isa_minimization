@@ -326,6 +326,9 @@ fn software(original: &Program, before: &machine::Run, after: &machine::Run) -> 
     })
 }
 
+/// Records which rewriter version and options produced a saved rewrite.
+const PROVENANCE: &str = "rewrite-provenance.json";
+
 struct Job<'a> {
     config: &'a Config,
     limit: u64,
@@ -398,6 +401,14 @@ impl Job<'_> {
             self.end,
         )?;
         write(&out.join("rewrite-witnesses.json"), &witnesses)?;
+        write(
+            &out.join(PROVENANCE),
+            &json!({
+                "rewriter_version": rewrite::REWRITER_VERSION,
+                "tailor_version": env!("CARGO_PKG_VERSION"),
+                "stoke_adapter": format!("{:?}", self.stoke_adapter),
+            }),
+        )?;
         let rewritten = Program::load(&result)?;
         let after = RiscvExecution::new(self.config)?.execute(&rewritten, self.limit, self.end)?;
         ensure!(
@@ -532,7 +543,29 @@ impl Job<'_> {
             fs::create_dir_all(&replay)?;
             let before = RiscvExecution::new(self.config)?
                 .execute_legal(&original, &isa.b, isa.base, self.limit, self.end)?;
-            let after = self.rewrite(
+            // Replay with the options recorded at rewrite time, so a different
+            // `--stoke-adapter` on the verify command line cannot cause a
+            // spurious mismatch.
+            let provenance: Option<Value> = out
+                .join(PROVENANCE)
+                .exists()
+                .then(|| read(&out.join(PROVENANCE)))
+                .transpose()?;
+            let saved_version = provenance
+                .as_ref()
+                .and_then(|p| p["rewriter_version"].as_u64());
+            let job = match provenance
+                .as_ref()
+                .and_then(|p| p["stoke_adapter"].as_str())
+            {
+                Some(name) => Job {
+                    stoke_adapter: clap::ValueEnum::from_str(name, true)
+                        .map_err(|e| anyhow::anyhow!("{PROVENANCE}: {e}"))?,
+                    ..*self
+                },
+                None => Job { ..*self },
+            };
+            let after = job.rewrite(
                 isa,
                 legal,
                 &original,
@@ -540,11 +573,48 @@ impl Job<'_> {
                 &replay,
                 Some(&read(&out.join("rewrite-witnesses.json"))?),
             )?;
-            ensure!(
-                fs::read(replay.join("application_rewritten.elf"))?
-                    == fs::read(out.join("application_rewritten.elf"))?,
-                "RV rewrite differs on replay"
-            );
+            if fs::read(replay.join("application_rewritten.elf"))?
+                != fs::read(out.join("application_rewritten.elf"))?
+            {
+                // The run is not verified. Still check the saved ELF's
+                // behavior directly so the report says whether the program
+                // itself is sound, separately from the stale/mismatched replay.
+                let saved_run =
+                    RiscvExecution::new(self.config)?.execute(&rewritten, self.limit, self.end)?;
+                let behaves = RiscvExecution::new(self.config)?.same(&before, &saved_run);
+                let stale = saved_version != Some(u64::from(rewrite::REWRITER_VERSION));
+                let result = json!({
+                    "software": false,
+                    "hardware_equivalence": false,
+                    "gate_replay": false,
+                    "rewrite_replay": if stale { "stale" } else { "mismatch" },
+                    "saved_rewriter_version": saved_version,
+                    "current_rewriter_version": rewrite::REWRITER_VERSION,
+                    "saved_rewrite_legal": true,
+                    "saved_rewrite_same_behavior": behaves,
+                });
+                write(&out.join("verification.json"), &result)?;
+                println!("{result}");
+                let found = saved_version.map_or(
+                    "no rewriter version (saved before provenance was recorded)".into(),
+                    |v| format!("rewriter version {v}"),
+                );
+                let check = format!(
+                    "Independently, the saved rewritten ELF is legal and {} the original's stdout, exit status and final data memory (not a replay; hardware not checked).",
+                    if behaves { "matches" } else { "does NOT match" }
+                );
+                if stale {
+                    anyhow::bail!(
+                        "RV rewrite replay is stale: {} records {found}, but this tool is rewriter version {}. Re-run optimize or rewrite to produce a verifiable run. {check}",
+                        out.display(),
+                        rewrite::REWRITER_VERSION
+                    );
+                }
+                anyhow::bail!(
+                    "RV rewrite differs on replay with the same rewriter version {}; this is a determinism bug. {check}",
+                    rewrite::REWRITER_VERSION
+                );
+            }
             ensure!(
                 saved["software"] == software(&original, &before, &after),
                 "RV software metrics differ on replay"

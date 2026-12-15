@@ -43,6 +43,16 @@ and hardware proofs do not cover CSRs yet.
 {"extensions":["I","M"],"gcc":"riscv32-unknown-elf-gcc","libc":"/path/to/libc.a"}
 ```
 
+Programs that use floating point or `<math.h>` (wikisort) also need newlib's
+`libm.a` and a soft-float libgcc for rv32im/ilp32. Name them with the optional
+`libm` and `libgcc` fields; `libgcc` replaces `-lgcc`. See
+[libraries for floating-point programs](porting.md#libraries-for-floating-point-programs).
+
+```json
+{"extensions":["I","M"],"libc":"/path/to/libc.a","libm":"/path/to/libm.a",
+ "libgcc":"/path/to/gcc/riscv64-unknown-elf/16.1.0/rv32im/ilp32/libgcc.a"}
+```
+
 The evaluated archive was built from newlib revision
 `9e09d6ed83cce4777a5950412647ccc603040409`. Configure it out of tree
 with `--target=riscv32-unknown-elf --disable-multilib --disable-libgloss
@@ -94,6 +104,23 @@ software sequences that preserve the live register file and use a private ABI
 stack frame. The integer division sequence handles signed overflow and
 division by zero. `rewrite-witnesses.json` records the STOKE replacements
 so verification can check the exact output independent of search timing.
+
+`rewrite-provenance.json` records the rewriter version
+(`rewrite::REWRITER_VERSION`, bumped whenever the emitted ELF can change for
+the same input and witnesses), the package version and the STOKE adapter.
+`verify` replays with the recorded adapter. If the replayed ELF differs from
+the saved one, verification fails. It reports `stale` when the saved version
+is different or missing (runs saved before provenance existed), and
+`mismatch`, a determinism bug, when the versions agree. In both cases it also
+runs the saved rewritten ELF and records in `verification.json` whether it is
+legal and matches the original's stdout, exit status and final data memory.
+That check is labelled separately and never makes the run count as verified.
+
+The loader accepts load segments only in board RAM (`0x10000..0x200000`), data
+only in `0x50000..0x7f000`, and code only at `0x10000` and `0x80000`; an error
+names the segment and its range. GNU ld emits a zero-size data `PT_LOAD` at
+address 0 when a program has no globals (primecount); it occupies no memory and
+is skipped.
 
 `optimize` searches with `search::explore` over per-field patterns, form
 toggles and presets (see [design](design.md)). The program's words seed the

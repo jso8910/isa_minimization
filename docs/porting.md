@@ -178,7 +178,21 @@ the ARM optimizer.
 
 ### Libraries for floating-point programs
 
-The RISC-V target config names one `libc` archive or linker script. Programs that call floating-point helpers or `<math.h>` also need libm and a soft-float libgcc for the selected ABI (rv32im/ilp32). A linker script with `GROUP(libc.a libm.a libgcc.a)` can be given as `libc`. [Ibex results](ibex-ga-embench.md#ai-rewrite-results) describes the wikisort case.
+The RISC-V target config has three optional archive fields, all linked in one
+`--start-group`/`--end-group` so they may reference each other:
+
+| Field | Default when absent | Use |
+| --- | --- | --- |
+| `libc` | `-lc` | RV32 newlib for the selected `-march`/ilp32 |
+| `libm` | not linked | newlib `libm.a` for `<math.h>` users |
+| `libgcc` | `-lgcc` | soft-float libgcc for rv32im/ilp32 when GCC's default multilib is hard-float |
+
+A named file that does not exist is rejected before GCC runs, naming the
+field. Absent `libm`/`libgcc` are not serialized, so existing configs and saved
+`target.json` files are unchanged. A linker script with
+`GROUP(libc.a libm.a libgcc.a)` given as `libc` still works.
+[Ibex results](ibex-ga-embench.md#ai-rewrite-results) describes the wikisort
+case; see [RISC-V on Ibex](riscv-ibex.md) for an example config.
 
 ## New ISA or extension
 

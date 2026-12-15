@@ -20,6 +20,14 @@ pub struct Config {
     pub gcc: String,
     #[serde(default)]
     pub libc: Option<std::path::PathBuf>,
+    /// Optional newlib `libm.a` for `<math.h>` users. Absent means no libm
+    /// is linked (the previous behavior), so existing configs are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libm: Option<std::path::PathBuf>,
+    /// Optional libgcc archive replacing `-lgcc`, e.g. the soft-float
+    /// rv32im/ilp32 multilib when GCC's default multilib uses hard float.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libgcc: Option<std::path::PathBuf>,
     /// Implementation-defined behavior of the core (CSRs, traps). Absent
     /// means the testbench profile, so existing configurations and saved
     /// runs are unchanged.
@@ -40,6 +48,8 @@ impl Default for Config {
             extensions: default_extensions(),
             gcc: default_gcc(),
             libc: None,
+            libm: None,
+            libgcc: None,
             core: None,
         }
     }
@@ -54,8 +64,10 @@ impl Config {
             "unsupported extensions {:?}; expected I or I+M",
             self.extensions
         );
-        if let Some(path) = &self.libc {
-            self.libc = Some(std::path::absolute(path)?);
+        for lib in [&mut self.libc, &mut self.libm, &mut self.libgcc] {
+            if let Some(path) = lib {
+                *path = std::path::absolute(&*path)?;
+            }
         }
         // Reject malformed CSR declarations before any work starts.
         crate::core_profile::Core::new(self.core.as_ref())?;
@@ -602,6 +614,26 @@ mod oracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `libm`/`libgcc` are optional: a config without them parses and
+    /// serializes exactly as before (saved `target.json` files still match),
+    /// and a config with them round-trips.
+    #[test]
+    fn optional_libraries_keep_old_configs_unchanged() -> Result<()> {
+        let old = serde_json::json!({"extensions":["I","M"],"gcc":"gcc","libc":"/l/libc.a"});
+        let config: Config = serde_json::from_value(old.clone())?;
+        assert_eq!(serde_json::to_value(&config)?, old);
+        let new = serde_json::json!({"extensions":["I","M"],"gcc":"gcc","libc":null,
+            "libm":"/l/libm.a","libgcc":"/l/libgcc.a"});
+        let config: Config = serde_json::from_value(new.clone())?;
+        assert_eq!(
+            config.libm.as_deref(),
+            Some(std::path::Path::new("/l/libm.a"))
+        );
+        assert_eq!(serde_json::to_value(&config)?, new);
+        assert!(serde_json::from_value::<Config>(serde_json::json!({"libs":[]})).is_err());
+        Ok(())
+    }
 
     fn machine(base: &Config) -> Config {
         Config {
