@@ -40,6 +40,11 @@ in the target crate. The engine's current instruction width is 32 bits. Reuse
 predicate decision trees. The target still owns flag, register and memory
 effects. See [fallback bases](fallback-basis.md).
 
+`tailor_core::capability` can check for alternative lowering paths in place of
+one fixed basis. No target uses it yet. Read its
+[soundness conditions](fallback-basis.md#checking-for-alternatives) before
+writing rules.
+
 ## New core, same ISA
 
 1. Elaborate to word-level Yosys JSON. Keep named decode, architectural
