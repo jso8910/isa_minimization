@@ -99,7 +99,8 @@ Limitations seen in these runs:
 
 - edn, picojpeg, ud and wikisort keep multiply at the 1.2× cap. Each had
   15 ABC timeouts on field and precision proofs, so no edit beyond the
-  legal baseline was certified.
+  legal baseline was certified. The reduction below fixes this for edn,
+  ud and wikisort; picojpeg has not been rerun.
 - primecount is missing from the Embench copy used here. The æSIP copy
   includes its own board support through a placeholder path and uses
   `CPU_MHZ`. After removing those includes and renaming the scale factor,
@@ -109,3 +110,42 @@ Limitations seen in these runs:
   `libc.a`, newlib `libm.a`, and the rv32im/ilp32 `libgcc.a` from a GCC
   16.1.0 riscv-tools install. The script is not committed because it
   names local paths.
+
+## Sequential reduction before PDR
+
+Diagnosis on the saved `edn` witnesses: the field-proof AIG had 1,378
+flops and 1,418 logic levels, about the same as the `md5sum` witness.
+The size of the cone was not the cause. On the same file, `fold; pdr -t`
+ran past 200 s (the in-run timeout) and past 15 minutes offline, while
+`fold; scorr; dc2; dretime -f; scorr; pdr -t` proved it in 18 s
+(1,001 flops, 128 levels). The saved `ud` field proof took 47 s, and two
+`md5sum` field proofs that had timed out took 18 and 20 s. These offline
+times come from six concurrent ABC jobs. TAILOR now applies this
+reduction to every taint and miter proof
+([pipeline support](pipeline-support.md)). After that, precision attempts
+still timed out because a 42 s phase cap left PDR about 15 s after the
+witness build. The caps are now 120 s per attempt and 180 s per phase,
+still limited to a quarter of the remaining time.
+
+Same command, budget, concurrency and thread count as above, rerun with
+the reduction and the larger caps. All four runs passed `verify`
+(software, hardware equivalence, gate replay). Cycles come from
+simulating the mapped netlist.
+
+| Workload | Before, Nangate | After, Nangate | After, SKY130 µm² | Cycles ratio | Optimize s |
+|---|---:|---:|---:|---:|---:|
+| edn | 31,716 (−0.2%) | 29,087 (−8.5%) | 143,012 (−8.7%) | 1.012 | 956 |
+| ud | 31,716 (−0.2%) | 31,628 (−0.5%) | 155,880 (−0.5%) | 1.031 | 966 |
+| wikisort | 31,716 (−0.2%) | 28,999 (−8.8%) | 142,492 (−9.1%) | 1.023 | 828 |
+| md5sum (control) | 25,300 (−20.4%) | 25,300 (−20.4%) | 121,986 (−22.1%) | 1.009 | 496 |
+
+Every field proof in these runs proved. Nine precision attempts were
+rejected and stay visible in the run logs. In 7, ABC found a violation of
+the conservative taint model and the two-copy miter fallback did not prove
+the edit. Two hit their timeout (edn finalist 2, attempt 2; ud finalist 2,
+attempt 0). A first rerun with the reduction but the old 42 s caps had
+every precision attempt time out for edn, ud and wikisort (3 each). It
+gave the same edn, wikisort and md5sum areas, and 31,638.306 for ud. ud
+keeps `mul`, `div` and `rem`, so the multiplier and divider stay. Its
+three proved precision edits give the small gain. picojpeg was not rerun.
+

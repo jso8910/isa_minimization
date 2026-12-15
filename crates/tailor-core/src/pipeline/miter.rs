@@ -3,7 +3,7 @@
 use super::{
     Binding, formal_aig, legality,
     netlist::{Bit, Design, Edit, substitute},
-    run,
+    prove_sequential, proved,
 };
 use crate::bdd::{Bdd, Id};
 use anyhow::{Result, bail, ensure};
@@ -186,15 +186,9 @@ pub fn certify(
         "tailor_miter",
         end,
     )?;
-    let report = run(
-        dir,
-        "abc",
-        &["-c", "read_aiger sequential.aig; fold; pdr"],
-        "proof.log",
-        end,
-    )?;
+    let report = prove_sequential(dir, "pdr", end)?;
     ensure!(
-        report.contains("Property proved.") && !report.contains("was asserted"),
+        proved(&report),
         "pipeline miter did not prove equivalence, see {}/proof.log",
         dir.display()
     );

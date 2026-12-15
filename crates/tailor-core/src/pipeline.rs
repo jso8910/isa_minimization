@@ -298,6 +298,42 @@ fn formal_aig(dir: &Path, files: &str, top: &str, end: Instant) -> Result<()> {
     Ok(())
 }
 
+/// Caps on single proof phases of one emission. Each includes building the
+/// witness AIG (about 10 s on Ibex) and mapping. With 42 s, Ibex precision
+/// proofs left PDR about 15 s and timed out while the optimizer finished
+/// hundreds of seconds inside its budget. The phases still take at most a
+/// fraction of the time left, so later finalists keep their share.
+const FIELD_GROUP_SECONDS: u64 = 90;
+const PRECISION_SECONDS: u64 = 180;
+const PRECISION_ATTEMPT_SECONDS: u64 = 120;
+
+/// Sound sequential reductions that ABC applies before PDR. Each step keeps
+/// the safety property from the same initial state:
+/// - `fold` turns the assumption outputs into a property that holds only
+///   while every constraint has held;
+/// - `scorr` merges signals whose equivalence it proves by induction from
+///   the initial state, so it never merges signals that can differ;
+/// - `dc2` is a combinational rewrite;
+/// - `dretime -f` retimes forward only, so the new initial state is computed
+///   exactly by evaluating the moved logic on the old initial state.
+///
+/// Without these, the Ibex witness kept ~1,380 flops and 1,418 logic
+/// levels. PDR then hit its timeout on every field proof that keeps the
+/// multiply path live. The reduced model has ~1,000 flops and ~130 levels.
+const REDUCE: &str = "scorr; dc2; dretime -f; scorr; print_stats";
+
+/// Prove that every assertion in `sequential.aig` holds in all reachable
+/// states. `engine` is the final ABC engine, normally a PDR variant.
+fn prove_sequential(dir: &Path, engine: &str, end: Instant) -> Result<String> {
+    let command = format!("read_aiger sequential.aig; fold; {REDUCE}; {engine}");
+    run(dir, "abc", &["-c", &command], "proof.log", end)
+}
+
+/// Whether an ABC report from `prove_sequential` proves the property.
+fn proved(report: &str) -> bool {
+    report.contains("Property proved.") && !report.contains("was asserted")
+}
+
 /// How an edit set was proved, as saved in `pipeline-proof.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -797,7 +833,8 @@ impl Model {
                         continue;
                     }
                     let trial = dir.join(format!("field-group-{i}"));
-                    let until = Instant::now() + Duration::from_secs((time / 5).min(25));
+                    let until =
+                        Instant::now() + Duration::from_secs((time / 5).min(FIELD_GROUP_SECONDS));
                     if let Some(trial) =
                         self.try_edits(&trial, bdd, legal, lib, &edits, selected.area, until)
                     {
@@ -808,7 +845,8 @@ impl Model {
         }
         let before_precision = selected.edits.len();
         if legal != self.base && remaining(end)? >= 45 {
-            let until = Instant::now() + Duration::from_secs((remaining(end)? / 4).min(42));
+            let until =
+                Instant::now() + Duration::from_secs((remaining(end)? / 4).min(PRECISION_SECONDS));
             self.try_precision(dir, bdd, legal, lib, &mut selected, until);
         }
         selected.precision += selected.edits.len() - before_precision;
@@ -912,7 +950,7 @@ impl Model {
             let mut proposed = selected.edits.clone();
             proposed.extend(group.into_iter().map(Edit::Tie));
             let trial = dir.join(format!("precision-attempt-{attempt}"));
-            let stop = Instant::now() + Duration::from_secs(time.min(42));
+            let stop = Instant::now() + Duration::from_secs(time.min(PRECISION_ATTEMPT_SECONDS));
             if let Some(trial) =
                 self.try_edits(&trial, bdd, legal, lib, &proposed, selected.area, stop)
             {

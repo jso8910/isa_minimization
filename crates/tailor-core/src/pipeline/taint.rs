@@ -5,7 +5,7 @@
 use super::{
     Binding, formal_aig, legality,
     netlist::{Bit, Cell, Design, Edit, Tie},
-    run,
+    prove_sequential, proved,
 };
 use crate::bdd::{Bdd, Id};
 use anyhow::{Result, ensure};
@@ -66,10 +66,9 @@ pub fn certify(
     } else {
         "pdr"
     };
-    let command = format!("read_aiger sequential.aig; fold; {tactic}");
-    let report = run(dir, "abc", &["-c", &command], "proof.log", end)?;
+    let report = prove_sequential(dir, tactic, end)?;
     ensure!(
-        report.contains("Property proved.") && !report.contains("was asserted"),
+        proved(&report),
         "pipeline proof did not certify the proposed edits, see {}/proof.log",
         dir.display()
     );
