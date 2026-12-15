@@ -152,6 +152,14 @@ impl Effects {
 
 /// Register effects for unconditional instructions. Callers must separately
 /// check eligibility for any restricted execution model.
+/// True when `w` behaves identically at any address: it neither reads nor
+/// writes PC and always continues with the next word. Block merging copies
+/// only such words out of the text (see docs/block-rewriting.md).
+pub fn relocatable(w: u32) -> bool {
+    let e = Effects::lift(0, w);
+    matches!(e.flow, Flow::Next) && (e.reads | e.kills | e.possible) & PC == 0
+}
+
 pub(super) fn unconditional_effects(w: u32) -> (u32, u32) {
     debug_assert_eq!(w >> 28, 14);
     let effects = Effects::lift(0, w);

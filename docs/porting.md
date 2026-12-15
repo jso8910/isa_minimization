@@ -81,6 +81,11 @@ The RISC-V port lifts its program this way in
 `targets/riscv/src/liveness.rs`, taking register effects from its
 definitions through `effect_analysis`; its fallback stubs skip spills of
 scratch registers dead after the site.
+The ARM port's block merge ([block-rewriting.md](block-rewriting.md)) is
+an example: it windows only inside one static block, and keeps every later
+site's own trampoline for entries the CFG cannot see. A port reusing it must
+also keep the private spill-slot convention of `Emit::slot`, which lets the
+merge drop a spill store right after the matching reload.
 
 ## New core, same ISA
 

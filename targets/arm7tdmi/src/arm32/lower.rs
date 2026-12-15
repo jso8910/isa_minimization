@@ -489,7 +489,7 @@ impl<'a> Emit<'a> {
         }
         self.words.extend(seq.into_iter().rev())
     }
-    fn slot(load: bool, d: u32, r: u32) -> u32 {
+    pub(crate) fn slot(load: bool, d: u32, r: u32) -> u32 {
         // Our board reserves private scratch below the current SP on this single-threaded
         // board. Leave room for a complete descending store-multiple.
         mem(load, false, d, 13, 128 + r * 4) & !(1 << 23)
