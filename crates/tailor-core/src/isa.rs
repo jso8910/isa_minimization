@@ -351,3 +351,208 @@ impl Binding {
         Ok(())
     }
 }
+
+/// One row of [`Definition::forms`] generated from one instruction of an
+/// [`ISA`](crate::isa_specification::ISA) specification by [`spec_forms`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecForm {
+    /// The instruction's name, which policies select with `{"form": ...}`.
+    pub name: String,
+    pub width: usize,
+    /// Bits fixed by unnamed constant fields. Bit 0 is the least
+    /// significant (last) bit of the encoding.
+    pub mask: u64,
+    pub bits: u64,
+    /// Policy fields of the form, in vocabulary order.
+    pub fields: Vec<String>,
+}
+
+impl SpecForm {
+    /// The `(name, mask, match, fields)` row of [`Definition::forms`].
+    pub fn row(&self) -> (String, String, String, String) {
+        let digits = self.width.div_ceil(4);
+        (
+            self.name.clone(),
+            format!("{:0digits$x}", self.mask),
+            format!("{:0digits$x}", self.bits),
+            self.fields.join(" "),
+        )
+    }
+}
+
+/// Generates policy forms and the policy field map from specification
+/// instructions, so decode and policy share one source of truth.
+///
+/// Each instruction becomes one policy form. Unnamed constant fields fix the
+/// form's mask and match bits. Named fields, including named constants such
+/// as a per-CSR `csr` number, are policy fields: a policy constrains them,
+/// so they stay free in the form. Every form of one instruction must give
+/// the same mask, match bits and field positions; the policy form is then
+/// the union of its forms, whatever constants the named fields hold.
+///
+/// `vocabulary` lists each policy field with the specification fields it
+/// concatenates, most significant value bit first (for example a branch
+/// offset split over several encoding fields). A policy field applies to a
+/// form that has all of its parts, and each named field of a form must be
+/// covered by exactly one applicable policy field. Form fields are listed
+/// in vocabulary order; field bit ranges come from the encoding positions.
+/// `when` predicates are not supported and are rejected.
+pub fn spec_forms(
+    instructions: &[crate::isa_specification::Instruction],
+    vocabulary: &[(&str, &[&str])],
+) -> Result<(Vec<SpecForm>, BTreeMap<String, String>)> {
+    let mut fields = BTreeMap::<String, String>::new();
+    let mut forms = vec![];
+    for instruction in instructions {
+        let mut generated: Option<(SpecForm, Vec<String>)> = None;
+        ensure!(
+            !instruction.forms.is_empty(),
+            "{} has no forms",
+            instruction.name
+        );
+        for form in &instruction.forms {
+            let context = || format!("{}.{}", instruction.name, form.name);
+            let (mask, bits, named) = spec_layout(form, instruction.width).with_context(context)?;
+            let mut covered = BTreeMap::<&str, usize>::new();
+            let mut names = vec![];
+            let mut ranges = vec![];
+            for (field, parts) in vocabulary {
+                if !parts.iter().all(|p| named.contains_key(*p)) {
+                    continue;
+                }
+                let positions: Vec<usize> = parts
+                    .iter()
+                    .flat_map(|p| named[*p].iter().copied())
+                    .collect();
+                for part in *parts {
+                    *covered.entry(part).or_default() += 1;
+                }
+                let range = bit_ranges(&positions);
+                if let Some(old) = fields.get(*field) {
+                    ensure!(
+                        *old == range,
+                        "{}: field {field} at {range}, elsewhere at {old}",
+                        context()
+                    );
+                }
+                fields.insert((*field).into(), range.clone());
+                names.push((*field).to_owned());
+                ranges.push(range);
+            }
+            for name in named.keys() {
+                ensure!(
+                    covered.get(name.as_str()) == Some(&1),
+                    "{}: field {name} must belong to exactly one policy field",
+                    context()
+                );
+            }
+            let next = SpecForm {
+                name: instruction.name.clone(),
+                width: instruction.width,
+                mask,
+                bits,
+                fields: names,
+            };
+            match &generated {
+                None => generated = Some((next, ranges)),
+                Some(first) => ensure!(
+                    *first == (next, ranges),
+                    "{}: forms of one instruction differ in fixed bits or fields",
+                    context()
+                ),
+            }
+        }
+        forms.push(generated.expect("forms are not empty").0);
+    }
+    Ok((forms, fields))
+}
+
+/// Fixed bits and named field positions (most significant first) of `form`.
+type Layout = (u64, u64, BTreeMap<String, Vec<usize>>);
+
+fn spec_layout(form: &crate::isa_specification::InstructionForm, width: usize) -> Result<Layout> {
+    use crate::bit::Bit;
+    use crate::isa_specification::Predicate;
+    ensure!(
+        matches!(form.when, Predicate::Always),
+        "conditional forms are not supported"
+    );
+    ensure!(
+        width <= 64,
+        "encodings wider than 64 bits are not supported"
+    );
+    let (mut mask, mut bits, mut named) = (0u64, 0u64, BTreeMap::<String, Vec<usize>>::new());
+    let mut next = width;
+    for field in &form.fields {
+        for bit in &field.pattern.bits {
+            ensure!(next > 0, "fields are wider than the instruction");
+            next -= 1;
+            match (&field.name, bit) {
+                (Some(name), _) => named.entry(name.clone()).or_default().push(next),
+                (None, Bit::High) => (mask, bits) = (mask | 1 << next, bits | 1 << next),
+                (None, Bit::Low) => mask |= 1 << next,
+                (None, other) => bail!("unnamed bit {next} is {other:?}, not a constant"),
+            }
+        }
+    }
+    ensure!(next == 0, "fields are narrower than the instruction");
+    Ok((mask, bits, named))
+}
+
+/// Positions, most significant value bit first, as `hi:lo` runs.
+fn bit_ranges(positions: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = vec![];
+    for &p in positions {
+        match runs.last_mut() {
+            Some((_, lo)) if *lo == p + 1 => *lo = p,
+            _ => runs.push((p, p)),
+        }
+    }
+    runs.iter()
+        .map(|&(hi, lo)| {
+            if hi == lo {
+                hi.to_string()
+            } else {
+                format!("{hi}:{lo}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(test)]
+mod spec_form_tests {
+    use super::*;
+    use crate::core_definition::named_constant;
+    use crate::isa_specification::{Instruction, InstructionField, InstructionForm, c};
+
+    #[test]
+    fn named_fields_are_policy_fields() -> Result<()> {
+        // A split offset, a named constant and an unnamed opcode.
+        let form = |sel: &str| {
+            InstructionForm::new(sel).fields([
+                named_constant("sel", sel),
+                InstructionField::variable("hi", 2),
+                c("01"),
+                InstructionField::variable("lo", 2),
+            ])
+        };
+        let op = Instruction::new("op", 8).form(form("00")).form(form("11"));
+        let vocabulary: &[(&str, &[&str])] = &[("sel", &["sel"]), ("off", &["lo", "hi"])];
+        let (forms, fields) = spec_forms(&[op], vocabulary)?;
+        assert_eq!(
+            forms[0].row(),
+            ("op".into(), "0c".into(), "04".into(), "sel off".into())
+        );
+        assert_eq!(fields["off"], "1:0,5:4");
+        assert_eq!(fields["sel"], "7:6");
+
+        // An uncovered field and differing forms are errors.
+        let op = Instruction::new("op", 8).form(form("00"));
+        assert!(spec_forms(&[op], &[("sel", &["sel"])]).is_err());
+        let other = InstructionForm::new("b").fields([c("11111111")]);
+        let op = Instruction::new("op", 8).form(form("00")).form(other);
+        assert!(spec_forms(&[op], vocabulary).is_err());
+        Ok(())
+    }
+}

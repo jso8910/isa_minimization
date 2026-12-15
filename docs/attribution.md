@@ -14,6 +14,7 @@
 - The archived assembly path at `a685009` used [Cygwin/newlib c2ccfae9](https://github.com/cygwin/cygwin/tree/c2ccfae99752ce1f52806efd1b06bbb2cc60b849) with the designer's local `libgloss/arm/crt0.S` edit for NO_MODE_STACK_INIT. The archived patch captures that change. See COPYING.NEWLIB and COPYING.LIBGLOSS. The precise build provenance of the copied assembly cache is unknown. The current GCC path links the installed newlib.
 
 - `crates/tailor-core/src/effect_analysis.rs` follows the method of `src/program_analysis.rs` in Jason Rosenzweig's TAILOR: collapse the decoded effects, skip false guards, and treat only constant-true guards as kills. The code is new. It reports unresolved registers as unknown instead of omitting them, and adds possible writes and memory accesses. The decode index in `isa_specification.rs` is original code written by Claude for this branch.
+- `spec_forms` in `crates/tailor-core/src/isa.rs`, which generates policy forms from an `ISA` specification, and the RISC-V vocabulary in `targets/riscv/src/isa.rs` are original code written by Claude. The encodings they reproduce are those of the earlier hand-written RISC-V forms table, which is kept as a test oracle.
 
 ## Pipeline support
 
