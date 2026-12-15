@@ -37,8 +37,11 @@ discovery. Return `(u64::MAX, usize::MAX)` when a policy leaves the program
 with no translation, and drop such candidates before measuring finalists.
 `search::explore` searches field patterns from the definition itself. It
 needs a viability closure instead of a basis and, optionally, the register
-fields to hold fixed. Implement `stoke::Problem` for target vocabulary, probes, and
-equivalence. To start `stoke::search_with` from existing code, also implement
+fields to hold fixed. For STOKE, either supply a `stoke_isa::Binding` (live-out
+registers, temporaries, `PcConvention`, cost per body length and a legality
+test) and call `stoke_isa::solve`, which derives everything else from the
+`ISA` (see [stoke-isa.md](stoke-isa.md)), or implement `stoke::Problem` for
+target vocabulary, probes, and equivalence. To start `stoke::search_with` from existing code, also implement
 `Problem::masks` for legal words that the vocabulary omits. Wrapping an architecture-specific toolchain or emulator belongs
 in the target crate. The engine's current instruction width is 32 bits. Reuse
 `tailor_core::lowering` for AND/NOT synthesis, additive identities and

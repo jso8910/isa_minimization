@@ -19,7 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-thread_local! { static ISA_DEF:ISA=isa(); }
+thread_local! {
+    static ISA_DEF: ISA = isa();
+    /// Spec-driven adapter state, kept across searches for its word cache.
+    static GENERIC: crate::stoke_isa::Context = crate::stoke_isa::Context::new(isa());
+}
 
 /// Input and output register masks for the supported, flag-independent subset.
 /// Recheck even serialized words before allowing the fast register evaluator.
@@ -301,6 +305,61 @@ pub fn solve(
     stoke::search(&mut problem, 2, steps, seed, end)
 }
 
+/// Live-out registers as the native proof sees them: the PC and flags
+/// (identifiers 15 and up) always, general registers when `live` says so.
+fn live_out(target: &ISA, live: u32) -> Vec<crate::isa_specification::ArchitecturalRegister> {
+    target
+        .registers
+        .iter()
+        .filter(|r| r.identifier >= 15 || live & (1 << r.identifier) != 0)
+        .copied()
+        .collect()
+}
+
+/// The same problem through the spec-driven adapter in `stoke_isa`. ARM
+/// supplies only live-out registers, the PC convention, the fetch cost and
+/// which words the rewriter can place (`eligible`, as recipes require).
+pub fn solve_generic(
+    source: &[u32],
+    live: u32,
+    allowed: &dyn Fn(u32) -> bool,
+    steps: usize,
+    seed: u64,
+    end: Instant,
+) -> stoke::Outcome {
+    generic(source, live, allowed, steps, seed, end)
+        .map(|(outcome, _)| outcome)
+        .unwrap_or_default()
+}
+
+/// `solve_generic` with the pool size, or why the source is unsupported.
+fn generic(
+    source: &[u32],
+    live: u32,
+    allowed: &dyn Fn(u32) -> bool,
+    steps: usize,
+    seed: u64,
+    end: Instant,
+) -> Result<(stoke::Outcome, crate::stoke_isa::PoolStats), crate::stoke_isa::Unsupported> {
+    if let Some(&w) = source.iter().find(|&&w| !eligible(w)) {
+        // The rewriter places only `eligible` words; report the first other.
+        return Err(crate::stoke_isa::Unsupported::OutOfScope(w));
+    }
+    GENERIC.with(|context| {
+        let legal = |w| eligible(w) && allowed(w);
+        let binding = crate::stoke_isa::Binding {
+            live_out: live_out(&context.isa, live),
+            scratch: 1,
+            pc: crate::evaluator::PcConvention::ARM,
+            cost: &|n| replacement_fetches(n),
+            legal: &legal,
+        };
+        let mut options = stoke::Options::new(2, steps, seed, end);
+        options.proof_limit = Some(Duration::from_millis(250));
+        crate::stoke_isa::solve(context, source, &binding, &options)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +380,139 @@ mod tests {
             0xe59f0000, 0xe12fff1e, 0xe0100092, 0xe1a0000f, 0xe1a00060, 0x12811001, 0xe0810191,
         ] {
             assert!(!eligible(w), "{w:08x}");
+        }
+    }
+
+    /// Data-processing opcode of a word, if it is one.
+    fn opcode(w: u32) -> Option<u32> {
+        (w >> 26 & 3 == 0 && w & 0x0fc000f0 != 0x90).then_some(w >> 21 & 15)
+    }
+
+    #[test]
+    fn generic_finds_reverse_subtract() {
+        // sub r0,r1,r2 with SUB excluded: rsb r0,r2,r1 is the one-word answer.
+        let end = Instant::now() + Duration::from_secs(20);
+        let src = dp(2, 0, 1, 2);
+        let out = solve_generic(&[src], 0x7fff, &|w| opcode(w) != Some(2), 4096, 7, end);
+        let best = out.best.expect("a proved body");
+        assert_eq!(best.len(), 1);
+        assert_eq!(opcode(best[0]), Some(3));
+        assert!(verified(src, &best, 0x7fff, end));
+    }
+
+    #[test]
+    fn generic_finds_add_of_complement() {
+        // sub r0,r1,#1 with SUB and RSB excluded. No single word works, but
+        // r1 + ~0 does: mvn r0,#0 then add r0,r1,r0.
+        let end = Instant::now() + Duration::from_secs(30);
+        let src = dp(2, 0, 1, 1 << 25 | 1);
+        let legal = |w| !matches!(opcode(w), Some(2 | 3));
+        let out = solve_generic(&[src], 0x7fff, &legal, 20000, 3, end);
+        let best = out.best.expect("a proved body");
+        assert!(best.len() <= 2 && best.iter().all(|&w| legal(w)));
+        assert!(verified(src, &best, 0x7fff, end));
+    }
+
+    #[test]
+    fn generic_never_returns_unproved_and_is_deterministic() {
+        let end = Instant::now() + Duration::from_secs(30);
+        // Only EOR is legal, so nothing computes r0 = r1 + r2.
+        let src = dp(4, 0, 1, 2);
+        let only_eor = |w| opcode(w) == Some(1);
+        let none = solve_generic(&[src], 0x7fff, &only_eor, 3000, 1, end);
+        assert!(none.best.is_none());
+        let run = || {
+            solve_generic(
+                &[0xe0070093],
+                0xffff & !(1 << 14),
+                &|w| w & 0x0fc000f0 != 0x90,
+                3000,
+                42,
+                end,
+            )
+        };
+        let (a, b) = (run(), run());
+        assert_eq!(a, b);
+        if let Some(body) = &a.best {
+            assert!(verified(0xe0070093, body, 0xffff & !(1 << 14), end));
+        }
+    }
+
+    /// Measured comparison of the two adapters. Run with
+    /// `cargo test --release -p tailor-arm7tdmi compare_adapters -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn compare_adapters() {
+        let dead = 0xffff & !(1 << 14);
+        // (source, live mask, excluded opcode or the multiply family).
+        let problems: Vec<(u32, u32, &dyn Fn(u32) -> bool)> = vec![
+            (0xe0070093, dead, &|w| w & 0x0fc000f0 != 0x90),
+            (dp(2, 0, 1, 2), 0x7fff, &|w| opcode(w) != Some(2)),
+            (dp(2, 0, 1, 1 << 25 | 1), 0x7fff, &|w| {
+                !matches!(opcode(w), Some(2 | 3))
+            }),
+            (dp(4, 3, 1, 2), 0x7fff, &|w| opcode(w) != Some(4)),
+            (dp(0, 3, 1, 2), 0x7fff, &|w| opcode(w) != Some(0)),
+            (dp(12, 3, 1, 2), 0x7fff, &|w| opcode(w) != Some(12)),
+            (dp(1, 3, 1, 2), 0x7fff, &|w| opcode(w) != Some(1)),
+            (dp(14, 3, 1, 2), 0x7fff, &|w| opcode(w) != Some(14)),
+            (dp(15, 3, 0, 2), 0x7fff, &|w| opcode(w) != Some(15)),
+            (dp(13, 3, 0, 2 | 4 << 7), 0x7fff, &|w| opcode(w) != Some(13)),
+            (dp(4, 3, 3, 1 << 25 | 8), 0x7fff, &|w| opcode(w) != Some(4)),
+            (dp(13, 3, 0, 1 << 25 | 0), 0x7fff, &|w| {
+                opcode(w) != Some(13)
+            }),
+            (dp(3, 3, 3, 1 << 25 | 0), 0x7fff, &|w| opcode(w) != Some(3)),
+            (dp(4, 3, 1, 1), dead, &|w| opcode(w) != Some(4)),
+        ];
+        // Five seeds per problem: one walk is too noisy to compare.
+        println!("source native(proved/5 best-cost) generic(proved/5 best-cost) pool");
+        let mut totals = [(0, 0usize, 0f64, 0u64); 2];
+        for (src, live, legal) in problems {
+            let mut row = vec![];
+            let mut pool = 0;
+            for (k, generic) in [false, true].into_iter().enumerate() {
+                let (mut proved, mut best) = (0, u64::MAX);
+                for seed in 0..5 {
+                    let start = Instant::now();
+                    let end = start + Duration::from_millis(500);
+                    let out = if generic {
+                        let (out, stats) =
+                            super::generic(&[src], live, legal, 4096, seed, end).unwrap();
+                        pool = stats.words;
+                        out
+                    } else {
+                        solve(&[src], live, legal, 4096, seed, end)
+                    };
+                    let t = &mut totals[k];
+                    t.2 += start.elapsed().as_secs_f64();
+                    t.1 += out.steps;
+                    if let Some(b) = &out.best {
+                        proved += 1;
+                        best = best.min(replacement_fetches(b.len()));
+                    }
+                }
+                totals[k].0 += proved;
+                if best != u64::MAX {
+                    totals[k].3 += best;
+                }
+                row.push(format!(
+                    "{proved}/5 {}",
+                    if best == u64::MAX {
+                        "-".into()
+                    } else {
+                        best.to_string()
+                    }
+                ));
+            }
+            println!("{src:08x} {} {} {pool}", row[0], row[1]);
+        }
+        for (name, (proved, steps, secs, _)) in ["native", "generic"].iter().zip(totals) {
+            println!(
+                "{name}: proved {proved}/70 runs, {steps} proposals, {:.1} ms, {:.2} us/proposal",
+                secs * 1e3,
+                secs * 1e6 / steps.max(1) as f64
+            );
         }
     }
 }
