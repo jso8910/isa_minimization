@@ -131,6 +131,12 @@ pub fn decode(word: u32) -> Option<Op> {
     TABLE.iter().find(|e| word & e.mask == e.bits).map(|e| e.op)
 }
 
+/// Every row of the forms table as (operation, mnemonic, mask, match bits).
+#[cfg(test)]
+pub(crate) fn forms() -> impl Iterator<Item = (Op, &'static str, u32, u32)> {
+    TABLE.iter().map(|e| (e.op, e.name, e.mask, e.bits))
+}
+
 pub fn m_op(op: Op) -> bool {
     TABLE.iter().any(|e| e.op == op && e.m)
 }
