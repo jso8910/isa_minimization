@@ -101,6 +101,62 @@ Its scalar board expects 32-bit `pc` and `bulkAddrResult`. Use
 named scalar connections. The legacy cell analysis uses Liberty functions
 of up to six inputs.
 
+## Deriving decode and accesses from a specification
+
+A target that describes its instructions as an `isa_specification::ISA` gets a
+decoder and register and memory access sets without writing them by hand.
+
+```rust
+let index = isa.decode_index();                // build once, borrows the ISA
+let found = index.find(&bits)?;                // most significant bit first
+let decoded = found.decode(&bits);
+let accesses = analyze_effects(&isa, &found.instruction.effects, &decoded);
+```
+
+`DecodeIndex` returns the same result as `ISA::decode`: the first instruction
+with exactly one matching form. An instruction with several matching forms is
+ambiguous and is skipped. The index tests fixed pattern bits and bits required
+by the form's predicate in a decision tree, then checks each remaining candidate
+in full. Predicates must stay positive conjunctions.
+
+`effect_analysis` folds the encoding's fields into each effect. Effects with a
+false guard and unused select arms vanish. `Accesses::Known` separates
+definite from possible writes and memory accesses. An effect with an unresolved
+guard is a possible write, so the old value stays live. Compute liveness as
+`read | (live_after - definitely_written)`. Operators such as `UnsignedDivide` and
+`UnsignedRemainder` only read their operands. A zero divisor has a defined
+result, so they add no trap or other side effect.
+
+`Accesses::Unknown` means that everything may be read or written and nothing is
+definitely overwritten. It results from a register number that depends on state,
+an undefined register, variable bits in a field, or a missing definition. Use
+the query methods, such as `may_read`, to get this behavior automatically.
+
+| Specification rule | Reason |
+|---|---|
+| Guard hardwired zero writes with `rd != 0` and select zero for reads of register zero | The analysis has no built-in zero register |
+| Declare every register with its identifier width and data width | An access with other widths is unknown, not partial |
+| Give instructions with different effects different names | `analyze` finds effects by name |
+| Write the PC in each control transfer | `may_write_pc` reports only PC writes stated as effects |
+
+The sets describe the specification only. A load whose result is discarded, such
+as a RISC-V load into `x0`, has no reported memory read. Keep it if the address
+could be a device register. ARM loads that leave the PC state, CPSR restoration,
+and other omissions in the definitions are omitted from the sets as well.
+
+`cargo test -p tailor-arm7tdmi derived_effects` compares the index with the
+linear scan and the derived sets with ARM's hand-written `flow.rs`. Each known
+difference has a named cause in the test. `flow.rs` still supplies liveness to
+the ARM optimizer.
+
+| Difference in `flow.rs` | Consequence |
+|---|---|
+| Reads Rm of immediate LSR #32, and Rn of AND or TST with a constant zero | Conservative |
+| Does not read C when a flag-setting logical form can copy it | Safe, because it does not kill the flags there |
+| Has no kill for a write of some but not all flags | Conservative |
+| Does not read or write the PC for B and BL | Control flow is tracked separately |
+| Kills the flags for an arithmetic S form that writes the PC | The definitions do not model CPSR restoration, and keep the flags |
+
 ## New ISA or extension
 
 The RV32 port is a small example. `isa.rs` defines forms and fields,
