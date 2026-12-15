@@ -479,6 +479,12 @@ impl Z3State {
             Expr::Mul(lhs, rhs) => {
                 Self::lower_expr(lhs, state).bvmul(&Self::lower_expr(rhs, state))
             }
+            Expr::UnsignedDivide(lhs, rhs) => {
+                Self::lower_expr(lhs, state).bvudiv(&Self::lower_expr(rhs, state))
+            }
+            Expr::UnsignedRemainder(lhs, rhs) => {
+                Self::lower_expr(lhs, state).bvurem(&Self::lower_expr(rhs, state))
+            }
             Expr::And(lhs, rhs) => {
                 Self::lower_expr(lhs, state).bvand(&Self::lower_expr(rhs, state))
             }
@@ -788,8 +794,7 @@ impl BitWord {
         }
     }
 
-    #[cfg(test)]
-    fn bool(value: bool) -> Self {
+    pub fn bool(value: bool) -> Self {
         Self::new(value as u128, 1)
     }
 }
@@ -804,11 +809,8 @@ pub struct MachineState {
     pub registers: HashMap<u128, BitWord>,
     /// Memory values keyed by `(byte_address, width_in_bits)`.
     ///
-    /// The `u128` is the concrete byte address produced by evaluating a memory
-    /// address expression. The `u16` is the access width, in bits, from the
-    /// corresponding memory read or write. Width is part of the key because the
-    /// evaluator looks up exactly the value requested by `ReadMemory`; when
-    /// callers need byte-level aliasing, they should lower wider accesses first.
+    /// Counterexamples and the evaluator store bytes, so the width is always 8.
+    /// Wider accesses are assembled little-endian.
     pub memory: HashMap<(u128, u16), BitWord>,
 }
 
@@ -933,479 +935,15 @@ fn instruction_effects<'a>(instruction: &DecodedInstruction, isa: &'a ISA) -> &'
 }
 
 #[cfg(test)]
-mod concrete {
-    use super::*;
-    use crate::instruction_semantics::*;
-    fn sign_bit(width: u16) -> u128 {
-        1u128 << (width - 1)
-    }
-
-    fn sign_extend_to_u128(value: u128, width: u16) -> u128 {
-        let value = value & bit_mask(width);
-        if value & sign_bit(width) == 0 {
-            value
-        } else {
-            value | !bit_mask(width)
-        }
-    }
-
-    fn signed_value(value: u128, width: u16) -> i128 {
-        sign_extend_to_u128(value, width) as i128
-    }
-
-    fn same_width(lhs: BitWord, rhs: BitWord) -> Option<u16> {
-        (lhs.width == rhs.width).then_some(lhs.width)
-    }
-
-    fn bool_word(value: bool) -> BitWord {
-        BitWord::bool(value)
-    }
-
-    pub fn evaluate_expr(expr: &Expr, state: &MachineState) -> Option<BitWord> {
-        match expr {
-            Expr::Const { value, width } => Some(BitWord::new(*value, *width)),
-            Expr::Operand(OperandRef::RegisterField(RegisterRef::Fixed {
-                register,
-                identifier_width,
-            })) => Some(BitWord::new(register.0 as u128, *identifier_width)),
-            Expr::Operand(_) | Expr::DerivedValue(_) => None,
-            Expr::ReadRegister { register, width } => {
-                let register = evaluate_expr(register, state)?;
-                let value = state.registers.get(&register.value)?;
-                (value.width == *width).then_some(*value)
-            }
-            Expr::ReadMemory { address, width } => {
-                let address = evaluate_expr(address, state)?;
-                read_concrete_memory(state, address, *width)
-            }
-            Expr::Add(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value.wrapping_add(rhs.value), width))
-            }
-            Expr::Sub(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value.wrapping_sub(rhs.value), width))
-            }
-            Expr::Mul(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value.wrapping_mul(rhs.value), width))
-            }
-            Expr::And(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value & rhs.value, width))
-            }
-            Expr::Or(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value | rhs.value, width))
-            }
-            Expr::Xor(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(BitWord::new(lhs.value ^ rhs.value, width))
-            }
-            Expr::Not(value) => {
-                let value = evaluate_expr(value, state)?;
-                Some(BitWord::new(!value.value, value.width))
-            }
-            Expr::ShiftLeft(value, amount) => {
-                let value = evaluate_expr(value, state)?;
-                let amount = evaluate_expr(amount, state)?;
-                let width = same_width(value, amount)?;
-                let shifted = if amount.value >= width as u128 {
-                    0
-                } else {
-                    value.value << amount.value as u32
-                };
-                Some(BitWord::new(shifted, width))
-            }
-            Expr::LogicalShiftRight(value, amount) => {
-                let value = evaluate_expr(value, state)?;
-                let amount = evaluate_expr(amount, state)?;
-                let width = same_width(value, amount)?;
-                let shifted = if amount.value >= width as u128 {
-                    0
-                } else {
-                    value.value >> amount.value as u32
-                };
-                Some(BitWord::new(shifted, width))
-            }
-            Expr::ArithmeticShiftRight(value, amount) => {
-                let value = evaluate_expr(value, state)?;
-                let amount = evaluate_expr(amount, state)?;
-                let width = same_width(value, amount)?;
-                let shifted = if amount.value >= width as u128 {
-                    if value.value & sign_bit(width) == 0 {
-                        0
-                    } else {
-                        bit_mask(width)
-                    }
-                } else {
-                    (sign_extend_to_u128(value.value, width) as i128 >> amount.value as u32) as u128
-                };
-                Some(BitWord::new(shifted, width))
-            }
-            Expr::RotateRight(value, amount) => {
-                let value = evaluate_expr(value, state)?;
-                let amount = evaluate_expr(amount, state)?;
-                let width = same_width(value, amount)?;
-                let shift = (amount.value % width as u128) as u32;
-                let rotated = if shift == 0 {
-                    value.value
-                } else {
-                    (value.value >> shift) | (value.value << (width as u32 - shift))
-                };
-                Some(BitWord::new(rotated, width))
-            }
-            Expr::Equal(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                same_width(lhs, rhs)?;
-                Some(bool_word(lhs.value == rhs.value))
-            }
-            Expr::UnsignedLessThan(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                same_width(lhs, rhs)?;
-                Some(bool_word(lhs.value < rhs.value))
-            }
-            Expr::SignedLessThan(lhs, rhs) => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let width = same_width(lhs, rhs)?;
-                Some(bool_word(
-                    signed_value(lhs.value, width) < signed_value(rhs.value, width),
-                ))
-            }
-            Expr::Extract { value, high, low } => {
-                let value = evaluate_expr(value, state)?;
-                if high < low || *high >= value.width {
-                    return None;
-                }
-                let width = high - low + 1;
-                Some(BitWord::new(value.value >> *low as u32, width))
-            }
-            Expr::Concat(values) => {
-                let mut width = 0u16;
-                let mut result = 0u128;
-                for value in values {
-                    let value = evaluate_expr(value, state)?;
-                    width = width.checked_add(value.width)?;
-                    if width > 128 {
-                        return None;
-                    }
-                    result = (result << value.width as u32) | value.value;
-                }
-                Some(BitWord::new(result, width))
-            }
-            Expr::ZeroExtend { value, to_width } => {
-                let value = evaluate_expr(value, state)?;
-                (value.width <= *to_width).then_some(BitWord::new(value.value, *to_width))
-            }
-            Expr::SignExtend { value, to_width } => {
-                let value = evaluate_expr(value, state)?;
-                if value.width > *to_width {
-                    return None;
-                }
-                Some(BitWord::new(
-                    sign_extend_to_u128(value.value, value.width),
-                    *to_width,
-                ))
-            }
-            Expr::CountOnes(value) => {
-                let value = evaluate_expr(value, state)?;
-                Some(BitWord::new(
-                    (value.value & bit_mask(value.width)).count_ones() as u128,
-                    value.width,
-                ))
-            }
-            Expr::AddCarryOut {
-                lhs,
-                rhs,
-                carry_in,
-                width,
-            } => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let carry_in = evaluate_expr(carry_in, state)?;
-                if lhs.width != *width || rhs.width != *width || carry_in.width != 1 {
-                    return None;
-                }
-                let carry = if *width == 128 {
-                    let (sum, carry1) = lhs.value.overflowing_add(rhs.value);
-                    let (_, carry2) = sum.overflowing_add(carry_in.value & 1);
-                    carry1 || carry2
-                } else {
-                    (lhs.value & bit_mask(*width))
-                        + (rhs.value & bit_mask(*width))
-                        + (carry_in.value & 1)
-                        > bit_mask(*width)
-                };
-                Some(bool_word(carry))
-            }
-            Expr::AddOverflow {
-                lhs,
-                rhs,
-                carry_in,
-                width,
-            } => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let carry_in = evaluate_expr(carry_in, state)?;
-                if lhs.width != *width || rhs.width != *width || carry_in.width != 1 {
-                    return None;
-                }
-                let result = lhs
-                    .value
-                    .wrapping_add(rhs.value)
-                    .wrapping_add(carry_in.value & 1)
-                    & bit_mask(*width);
-                Some(bool_word(
-                    (!(lhs.value ^ rhs.value) & (lhs.value ^ result) & sign_bit(*width)) != 0,
-                ))
-            }
-            Expr::SubCarryOut {
-                lhs,
-                rhs,
-                borrow_in,
-                width,
-            } => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let borrow_in = evaluate_expr(borrow_in, state)?;
-                if lhs.width != *width || rhs.width != *width || borrow_in.width != 1 {
-                    return None;
-                }
-                let lhs = lhs.value & bit_mask(*width);
-                let rhs = rhs.value & bit_mask(*width);
-                let (diff, borrow1) = lhs.overflowing_sub(rhs);
-                let (_, borrow2) = diff.overflowing_sub(borrow_in.value & 1);
-                Some(bool_word(!(borrow1 || borrow2)))
-            }
-            Expr::SubOverflow {
-                lhs,
-                rhs,
-                borrow_in,
-                width,
-            } => {
-                let lhs = evaluate_expr(lhs, state)?;
-                let rhs = evaluate_expr(rhs, state)?;
-                let borrow_in = evaluate_expr(borrow_in, state)?;
-                if lhs.width != *width || rhs.width != *width || borrow_in.width != 1 {
-                    return None;
-                }
-                let result = lhs
-                    .value
-                    .wrapping_sub(rhs.value)
-                    .wrapping_sub(borrow_in.value & 1)
-                    & bit_mask(*width);
-                Some(bool_word(
-                    ((lhs.value ^ rhs.value) & (lhs.value ^ result) & sign_bit(*width)) != 0,
-                ))
-            }
-            Expr::Select {
-                condition,
-                when_true,
-                when_false,
-            } => {
-                let condition = evaluate_expr(condition, state)?;
-                let when_true = evaluate_expr(when_true, state)?;
-                let when_false = evaluate_expr(when_false, state)?;
-                if condition.width != 1 || when_true.width != when_false.width {
-                    return None;
-                }
-                Some(if condition.value & 1 != 0 {
-                    when_true
-                } else {
-                    when_false
-                })
-            }
-        }
-    }
-
-    fn read_concrete_memory(state: &MachineState, address: BitWord, width: u16) -> Option<BitWord> {
-        if let Some(value) = state.memory.get(&(address.value, width)) {
-            return Some(*value);
-        }
-        if width == 8 || width % 8 != 0 {
-            return None;
-        }
-
-        let mut value = 0u128;
-        for byte_index in 0..(width / 8) {
-            let byte_address = (address.value + u128::from(byte_index)) & bit_mask(address.width);
-            let byte = state.memory.get(&(byte_address, 8))?;
-            if byte.width != 8 {
-                return None;
-            }
-            value |= (byte.value & 0xff) << u32::from(byte_index * 8);
-        }
-        Some(BitWord::new(value, width))
-    }
-
-    pub fn execute_program_concrete(
-        instructions: &Program,
-        isa: &ISA,
-        state: &MachineState,
-    ) -> MachineState {
-        ConcreteProgram::from_program(instructions, isa).execute(state)
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct ConcreteProgram {
-        instructions: Vec<Vec<Effect>>,
-    }
-
-    impl ConcreteProgram {
-        pub fn from_program(instructions: &Program, isa: &ISA) -> Self {
-            Self {
-                instructions: instructions
-                    .iter_instructions()
-                    .map(|instruction| {
-                        instruction_effects(instruction, isa)
-                            .iter()
-                            .cloned()
-                            .map(|effect| {
-                                collapse_effect_for_concrete_execution(effect, instruction)
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            }
-        }
-
-        pub fn execute(&self, state: &MachineState) -> MachineState {
-            let mut current_state = state.clone();
-
-            for instruction_effects in &self.instructions {
-                let mut register_writes = Vec::new();
-                let mut memory_writes = Vec::new();
-
-                for effect in instruction_effects.iter() {
-                    match effect {
-                        Effect::WriteRegister {
-                            guard,
-                            register,
-                            value,
-                        } => {
-                            if evaluate_expr(&guard, &current_state)
-                                .is_none_or(|guard| guard.value == 0)
-                            {
-                                continue;
-                            }
-
-                            if let (Some(register), Some(value)) = (
-                                evaluate_expr(&register, &current_state),
-                                evaluate_expr(&value, &current_state),
-                            ) {
-                                register_writes.push((register.value, value));
-                            }
-                        }
-                        Effect::WriteMemory {
-                            guard,
-                            address,
-                            value,
-                            width,
-                        } => {
-                            if evaluate_expr(&guard, &current_state)
-                                .is_none_or(|guard| guard.value == 0)
-                            {
-                                continue;
-                            }
-
-                            if let (Some(address), Some(value)) = (
-                                evaluate_expr(&address, &current_state),
-                                evaluate_expr(&value, &current_state),
-                            ) {
-                                collect_concrete_memory_writes(
-                                    &mut memory_writes,
-                                    address,
-                                    value,
-                                    *width,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                for (register, value) in register_writes {
-                    current_state.registers.insert(register, value);
-                }
-                for (key, value) in memory_writes {
-                    current_state.memory.insert(key, value);
-                }
-            }
-
-            current_state
-        }
-    }
-
-    fn collapse_effect_for_concrete_execution(
-        effect: Effect,
-        instruction: &DecodedInstruction,
-    ) -> Effect {
-        match effect {
-            Effect::WriteRegister {
-                guard,
-                register,
-                value,
-            } => Effect::WriteRegister {
-                guard: guard.collapse(instruction),
-                register: register.collapse(instruction),
-                value: value.collapse(instruction),
-            },
-            Effect::WriteMemory {
-                guard,
-                address,
-                value,
-                width,
-            } => Effect::WriteMemory {
-                guard: guard.collapse(instruction),
-                address: address.collapse(instruction),
-                value: value.collapse(instruction),
-                width,
-            },
-        }
-    }
-
-    fn collect_concrete_memory_writes(
-        writes: &mut Vec<((u128, u16), BitWord)>,
-        address: BitWord,
-        value: BitWord,
-        width: u16,
-    ) {
-        if width == 8 {
-            writes.push(((address.value, 8), BitWord::new(value.value, 8)));
-            return;
-        }
-
-        assert_eq!(width % 8, 0, "Memory write width must be byte-aligned");
-        for byte_index in 0..(width / 8) {
-            let byte_address = (address.value + u128::from(byte_index)) & bit_mask(address.width);
-            let byte_value = (value.value >> u32::from(byte_index * 8)) & 0xff;
-            writes.push(((byte_address, 8), BitWord::new(byte_value, 8)));
-        }
-    }
-}
-#[cfg(test)]
 mod tests {
-    use super::concrete::execute_program_concrete;
     use super::*;
     use crate::{
+        evaluator::{self, PreparedInstruction},
         instruction_semantics::*,
         isa_specification::{Instruction, InstructionForm, StackPointer},
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use z3::ast::Ast;
 
     fn decoded(name: &str) -> DecodedInstruction {
         DecodedInstruction {
@@ -1413,6 +951,204 @@ mod tests {
             form: InstructionForm::new(format!("{name}_form")),
             bits: Vec::new(),
             fields: Vec::new(),
+        }
+    }
+
+    /// Runs straight-line code. A counterexample must define every location used.
+    fn execute_program_concrete(
+        program: &Program,
+        isa: &ISA,
+        state: &MachineState,
+    ) -> MachineState {
+        let mut state = state.clone();
+        for instruction in program.iter_instructions() {
+            PreparedInstruction::new(instruction, isa)
+                .and_then(|instruction| instruction.execute(&mut state))
+                .unwrap_or_else(|error| panic!("{}: {error}", instruction.name));
+        }
+        state
+    }
+
+    /// Lowers a ground expression and lets Z3 reduce it to a literal.
+    fn z3_value(expr: &Expr, state: &Z3State) -> BitWord {
+        let value = Z3State::lower_expr(expr, state).simplify();
+        BitWord::new(
+            z3_bv_to_u128(&value).unwrap_or_else(|| panic!("{expr:?} gave {value}")),
+            value.get_size() as u16,
+        )
+    }
+
+    /// Every non-leaf operator applied to the same operands.
+    fn operator_cases(a: &Expr, b: &Expr, flag: &Expr, width: u16) -> Vec<Expr> {
+        let (a, b, flag) = (|| a.clone(), || b.clone(), || flag.clone());
+        let mut cases = vec![
+            add(a(), b()),
+            sub(a(), b()),
+            mul(a(), b()),
+            unsigned_divide(a(), b()),
+            unsigned_remainder(a(), b()),
+            riscv_signed_divide(a(), b(), width),
+            riscv_signed_remainder(a(), b(), width),
+            and_expr(a(), b()),
+            or_expr(a(), b()),
+            xor_expr(a(), b()),
+            not_expr(a()),
+            shift_left(a(), b()),
+            logical_shift_right(a(), b()),
+            arithmetic_shift_right(a(), b()),
+            rotate_right(a(), b()),
+            equal(a(), b()),
+            unsigned_less_than(a(), b()),
+            signed_less_than(a(), b()),
+            extract(a(), width - 1, width / 2),
+            extract(a(), width / 2, 0),
+            zero_extend(a(), 128),
+            sign_extend(a(), 128),
+            count_ones(a()),
+            add_carry_out(a(), b(), flag(), width),
+            add_overflow(a(), b(), flag(), width),
+            sub_carry_out(a(), b(), flag(), width),
+            sub_overflow(a(), b(), flag(), width),
+            select(flag(), a(), b()),
+        ];
+        if width <= 64 {
+            cases.push(concat([a(), b()]));
+        }
+        cases
+    }
+
+    #[test]
+    fn evaluator_matches_z3_on_every_operator() {
+        let mut rng = StdRng::seed_from_u64(0x6e7a_2026);
+        let state = Z3State::new();
+        let concrete = MachineState::default();
+        let mut compared = 0;
+        for width in [1, 2, 7, 8, 32, 64, 127, 128] {
+            let mask = bit_mask(width);
+            let sign = 1 << (width - 1);
+            let mut values = vec![
+                0,
+                1,
+                sign - 1,
+                sign,
+                mask - 1,
+                mask,
+                u128::from(width) & mask,
+            ];
+            values.sort_unstable();
+            values.dedup();
+            let mut pairs: Vec<(u128, u128)> = values
+                .iter()
+                .flat_map(|&a| values.iter().map(move |&b| (a, b)))
+                .collect();
+            for _ in 0..24 {
+                let (a, b) = (rng.random::<u128>() & mask, rng.random::<u128>() & mask);
+                // Small second operands exercise in-range shifts and quotients.
+                pairs.extend([(a, b), (a, b % u128::from(width))]);
+            }
+            for (a, b) in pairs {
+                for flag in [false, true] {
+                    let operands = (constant(a, width), constant(b, width));
+                    for expr in operator_cases(&operands.0, &operands.1, &bool_const(flag), width) {
+                        assert_eq!(
+                            evaluator::evaluate(&expr, &concrete),
+                            Ok(z3_value(&expr, &state)),
+                            "{expr:?}"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 20_000, "only {compared} comparisons");
+    }
+
+    /// Division must also agree when Z3 has to reason symbolically.
+    #[test]
+    fn z3_proves_division_rules_for_all_inputs() {
+        with_z3_config(&Z3Config::new(), || {
+            let state = Z3State::new();
+            let (a, b) = (read_register(reg(0), 8), read_register(reg(1), 8));
+            let [x, y] = [&a, &b].map(|value| Z3State::lower_expr(value, &state));
+            let lower = |expr: Expr| Z3State::lower_expr(&expr, &state);
+            let zero = y.eq(BV::from_u64(0, 8));
+            // bvsdiv differs from RISC-V only for a zero divisor.
+            let quotient = zero.ite(&BV::from_u64(0xff, 8), &x.bvsdiv(&y));
+            let solver = Solver::new();
+            solver.assert(&Bool::or(&[
+                &lower(riscv_signed_divide(a.clone(), b.clone(), 8)).ne(&quotient),
+                &lower(riscv_signed_remainder(a, b, 8)).ne(&x.bvsrem(&y)),
+            ]));
+            assert_eq!(solver.check(), SatResult::Unsat);
+        });
+    }
+
+    /// Covers state reads, guards and simultaneous commits in both models.
+    #[test]
+    fn evaluator_matches_z3_on_instruction_effects() {
+        let mut rng = StdRng::seed_from_u64(0x57a7e);
+        let r = |id| read_register(reg(id), 32);
+        // Four overlapping word addresses, including two that wrap to zero.
+        let address = |id| or_expr(zero_extend(extract(r(id), 2, 0), 8), constant(0xf8, 8));
+        let isa = test_isa(
+            (0..4).map(|id| test_arch_register(id, 8, 32)).collect(),
+            vec![isa_instruction(
+                "MIX",
+                vec![
+                    Effect::write_register(reg(0), read_memory(address(1), 32)),
+                    Effect::write_register_if(
+                        signed_less_than(r(0), r(1)),
+                        reg(1),
+                        unsigned_divide(r(2), r(0)),
+                    ),
+                    Effect::write_register(
+                        // The destination depends on state.
+                        add(constant(2, 8), zero_extend(extract(r(3), 0, 0), 8)),
+                        sign_extend(read_memory(address(2), 16), 32),
+                    ),
+                    Effect::write_memory_if(
+                        unsigned_less_than(r(2), r(3)),
+                        address(3),
+                        xor_expr(r(0), r(2)),
+                        32,
+                    ),
+                ],
+            )],
+        );
+        let program = decoded_sequence(&["MIX"; 4]);
+        for _ in 0..64 {
+            let mut concrete = MachineState::default();
+            let mut initial = Vec::new();
+            for id in 0..4 {
+                let value = rng.random::<u32>().into();
+                concrete.registers.insert(id, BitWord::new(value, 32));
+                initial.push(Effect::write_register(reg(id as u8), constant(value, 32)));
+            }
+            for byte in (0..8).chain(0xf8..0x100) {
+                let value = rng.random::<u8>().into();
+                concrete.memory.insert((byte, 8), BitWord::new(value, 8));
+                initial.push(Effect::write_memory(
+                    constant(byte, 8),
+                    constant(value, 8),
+                    8,
+                ));
+            }
+            let mut symbolic = Z3State::new();
+            for effect in &initial {
+                let before = symbolic.clone();
+                symbolic.apply_collapsed_effect(effect, &before);
+            }
+            let manager = Z3EquivalenceManager::from_instructions(&program, &program, &isa);
+            let (symbolic, _) =
+                manager.execute_program_observing(&symbolic, &program, Z3ObservationSide::Left);
+            let concrete = execute_program_concrete(&program, &isa, &concrete);
+            for (&id, &value) in &concrete.registers {
+                assert_eq!(value, z3_value(&r(id as u8), &symbolic));
+            }
+            for (&(byte, _), &value) in &concrete.memory {
+                let read = read_memory(constant(byte, 8), 8);
+                assert_eq!(value, z3_value(&read, &symbolic));
+            }
         }
     }
 

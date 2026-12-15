@@ -79,6 +79,18 @@ pub enum Expr {
     /// around multiplication when a fixed architectural width matters.
     Mul(Box<Expr>, Box<Expr>),
 
+    /// Unsigned quotient, truncated toward zero.
+    ///
+    /// A zero divisor yields all ones, as in SMT-LIB `bvudiv` and RISC-V
+    /// `DIVU`. An ISA with another rule must `Select` around it.
+    UnsignedDivide(Box<Expr>, Box<Expr>),
+
+    /// Unsigned remainder.
+    ///
+    /// A zero divisor yields the dividend, as in SMT-LIB `bvurem` and RISC-V
+    /// `REMU`.
+    UnsignedRemainder(Box<Expr>, Box<Expr>),
+
     /// Bitwise AND. Also used for boolean conjunction on 1-bit expressions.
     And(Box<Expr>, Box<Expr>),
 
@@ -385,7 +397,7 @@ impl Expr {
     }
 
     /// Interprets the low `width` bits of `value` as a signed integer.
-    fn signed_value(value: u128, width: u16) -> i128 {
+    pub(crate) fn signed_value(value: u128, width: u16) -> i128 {
         Self::sign_extend_to_u128(value, width) as i128
     }
 
@@ -401,7 +413,7 @@ impl Expr {
     }
 
     /// Evaluates sign extension after validating that it does not shrink.
-    fn sign_extend_const(value: u128, from_width: u16, to_width: u16) -> u128 {
+    pub(crate) fn sign_extend_const(value: u128, from_width: u16, to_width: u16) -> u128 {
         if from_width > to_width {
             panic!(
                 "Sign extend to_width must be at least value width, but got width = {from_width} and to_width = {to_width}"
@@ -417,8 +429,21 @@ impl Expr {
         }
     }
 
+    /// Evaluates unsigned division. A zero divisor yields all ones.
+    pub(crate) fn unsigned_divide_const(lhs: u128, rhs: u128, width: u16) -> u128 {
+        Self::canonical(lhs, width)
+            .checked_div(Self::canonical(rhs, width))
+            .unwrap_or(Self::bit_mask(width))
+    }
+
+    /// Evaluates unsigned remainder. A zero divisor yields the dividend.
+    pub(crate) fn unsigned_remainder_const(lhs: u128, rhs: u128, width: u16) -> u128 {
+        let lhs = Self::canonical(lhs, width);
+        lhs.checked_rem(Self::canonical(rhs, width)).unwrap_or(lhs)
+    }
+
     /// Evaluates a logical left shift, returning zero for oversized amounts.
-    fn shift_left_const(value: u128, amount: u128, width: u16) -> u128 {
+    pub(crate) fn shift_left_const(value: u128, amount: u128, width: u16) -> u128 {
         if amount >= width as u128 {
             0
         } else {
@@ -427,7 +452,7 @@ impl Expr {
     }
 
     /// Evaluates a logical right shift, returning zero for oversized amounts.
-    fn logical_shift_right_const(value: u128, amount: u128, width: u16) -> u128 {
+    pub(crate) fn logical_shift_right_const(value: u128, amount: u128, width: u16) -> u128 {
         if amount >= width as u128 {
             0
         } else {
@@ -436,7 +461,7 @@ impl Expr {
     }
 
     /// Evaluates an arithmetic right shift with sign fill.
-    fn arithmetic_shift_right_const(value: u128, amount: u128, width: u16) -> u128 {
+    pub(crate) fn arithmetic_shift_right_const(value: u128, amount: u128, width: u16) -> u128 {
         let value = Self::canonical(value, width);
         let negative = value & Self::sign_bit(width) != 0;
         if amount >= width as u128 {
@@ -447,7 +472,7 @@ impl Expr {
     }
 
     /// Evaluates rotate-right with the amount reduced modulo `width`.
-    fn rotate_right_const(value: u128, amount: u128, width: u16) -> u128 {
+    pub(crate) fn rotate_right_const(value: u128, amount: u128, width: u16) -> u128 {
         let value = Self::canonical(value, width);
         let shift = (amount % width as u128) as u32;
         if shift == 0 {
@@ -458,7 +483,7 @@ impl Expr {
     }
 
     /// Evaluates unsigned carry-out from `lhs + rhs + carry_in`.
-    fn add_carry_out_const(lhs: u128, rhs: u128, carry_in: u128, width: u16) -> bool {
+    pub(crate) fn add_carry_out_const(lhs: u128, rhs: u128, carry_in: u128, width: u16) -> bool {
         let lhs = Self::canonical(lhs, width);
         let rhs = Self::canonical(rhs, width);
         let carry_in = Self::canonical(carry_in, 1);
@@ -472,7 +497,7 @@ impl Expr {
     }
 
     /// Evaluates architectural subtraction carry, meaning “no borrow.”
-    fn sub_carry_out_const(lhs: u128, rhs: u128, borrow_in: u128, width: u16) -> bool {
+    pub(crate) fn sub_carry_out_const(lhs: u128, rhs: u128, borrow_in: u128, width: u16) -> bool {
         let lhs = Self::canonical(lhs, width);
         let rhs = Self::canonical(rhs, width);
         let borrow_in = Self::canonical(borrow_in, 1);
@@ -482,7 +507,7 @@ impl Expr {
     }
 
     /// Evaluates signed overflow from `lhs + rhs + carry_in`.
-    fn add_overflow_const(lhs: u128, rhs: u128, carry_in: u128, width: u16) -> bool {
+    pub(crate) fn add_overflow_const(lhs: u128, rhs: u128, carry_in: u128, width: u16) -> bool {
         let lhs = Self::canonical(lhs, width);
         let rhs = Self::canonical(rhs, width);
         let carry_in = Self::canonical(carry_in, 1);
@@ -491,7 +516,7 @@ impl Expr {
     }
 
     /// Evaluates signed overflow from `lhs - rhs - borrow_in`.
-    fn sub_overflow_const(lhs: u128, rhs: u128, borrow_in: u128, width: u16) -> bool {
+    pub(crate) fn sub_overflow_const(lhs: u128, rhs: u128, borrow_in: u128, width: u16) -> bool {
         let lhs = Self::canonical(lhs, width);
         let rhs = Self::canonical(rhs, width);
         let borrow_in = Self::canonical(borrow_in, 1);
@@ -702,6 +727,8 @@ impl Expr {
             Expr::Add(lhs, rhs)
             | Expr::Sub(lhs, rhs)
             | Expr::Mul(lhs, rhs)
+            | Expr::UnsignedDivide(lhs, rhs)
+            | Expr::UnsignedRemainder(lhs, rhs)
             | Expr::And(lhs, rhs)
             | Expr::Or(lhs, rhs)
             | Expr::Xor(lhs, rhs)
@@ -934,6 +961,8 @@ impl Expr {
             Expr::Add(lhs, rhs)
             | Expr::Sub(lhs, rhs)
             | Expr::Mul(lhs, rhs)
+            | Expr::UnsignedDivide(lhs, rhs)
+            | Expr::UnsignedRemainder(lhs, rhs)
             | Expr::And(lhs, rhs)
             | Expr::Or(lhs, rhs)
             | Expr::Xor(lhs, rhs)
@@ -1008,6 +1037,8 @@ impl Expr {
             Expr::Add(lhs, rhs) => add(map(*lhs), map(*rhs)),
             Expr::Sub(lhs, rhs) => sub(map(*lhs), map(*rhs)),
             Expr::Mul(lhs, rhs) => mul(map(*lhs), map(*rhs)),
+            Expr::UnsignedDivide(lhs, rhs) => unsigned_divide(map(*lhs), map(*rhs)),
+            Expr::UnsignedRemainder(lhs, rhs) => unsigned_remainder(map(*lhs), map(*rhs)),
             Expr::And(lhs, rhs) => and_expr(map(*lhs), map(*rhs)),
             Expr::Or(lhs, rhs) => or_expr(map(*lhs), map(*rhs)),
             Expr::Xor(lhs, rhs) => xor_expr(map(*lhs), map(*rhs)),
@@ -1531,6 +1562,9 @@ impl Expr {
             Expr::Mul(lhs, rhs) => {
                 Self::canonicalize_assoc_comm_op(AssocCommOp::Mul, *lhs, *rhs).canonicalize_mul()
             }
+            divide @ (Expr::UnsignedDivide(..) | Expr::UnsignedRemainder(..)) => {
+                divide.map_children(Expr::canonicalize)
+            }
             Expr::And(lhs, rhs) => Self::canonicalize_assoc_comm_op(AssocCommOp::And, *lhs, *rhs),
             Expr::Or(lhs, rhs) => {
                 Self::canonicalize_assoc_comm_op(AssocCommOp::Or, *lhs, *rhs).lower_operators()
@@ -1752,6 +1786,24 @@ impl Expr {
             Expr::Mul(op1, op2) => {
                 Self::collapse_assoc_comm_op(instruction, *op1, *op2, AssocCommOp::Mul)
             }
+            Expr::UnsignedDivide(op1, op2) => Self::collapse_binary_op(
+                instruction,
+                *op1,
+                *op2,
+                Expr::UnsignedDivide,
+                |lhs, rhs, width| {
+                    Self::const_bits(Self::unsigned_divide_const(lhs, rhs, width), width)
+                },
+            ),
+            Expr::UnsignedRemainder(op1, op2) => Self::collapse_binary_op(
+                instruction,
+                *op1,
+                *op2,
+                Expr::UnsignedRemainder,
+                |lhs, rhs, width| {
+                    Self::const_bits(Self::unsigned_remainder_const(lhs, rhs, width), width)
+                },
+            ),
             Expr::And(op1, op2) => {
                 Self::collapse_assoc_comm_op(instruction, *op1, *op2, AssocCommOp::And)
             }
@@ -2257,6 +2309,56 @@ pub fn mul(lhs: Expr, rhs: Expr) -> Expr {
     Expr::Mul(Box::new(lhs), Box::new(rhs))
 }
 
+/// Constructs unsigned division. A zero divisor yields all ones.
+pub fn unsigned_divide(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::UnsignedDivide(Box::new(lhs), Box::new(rhs))
+}
+
+/// Constructs unsigned remainder. A zero divisor yields the dividend.
+pub fn unsigned_remainder(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::UnsignedRemainder(Box::new(lhs), Box::new(rhs))
+}
+
+/// Reports whether `value`, interpreted as two's complement, is negative.
+fn is_negative(value: Expr, width: u16) -> Expr {
+    extract(value, width - 1, width - 1)
+}
+
+fn negate_if(condition: Expr, value: Expr, width: u16) -> Expr {
+    select(condition, sub(constant(0, width), value.clone()), value)
+}
+
+/// Magnitude as an unsigned value. The minimum integer maps to itself.
+fn magnitude(value: Expr, width: u16) -> Expr {
+    negate_if(is_negative(value.clone(), width), value, width)
+}
+
+/// Constructs RISC-V `DIV`, rounding toward zero.
+///
+/// Dividing by zero yields -1 and minimum / -1 yields the minimum. The zero
+/// case is explicit because SMT-LIB `bvsdiv` gives +1 for a negative dividend.
+pub fn riscv_signed_divide(lhs: Expr, rhs: Expr, width: u16) -> Expr {
+    let signs_differ = xor_expr(
+        is_negative(lhs.clone(), width),
+        is_negative(rhs.clone(), width),
+    );
+    let quotient = unsigned_divide(magnitude(lhs, width), magnitude(rhs.clone(), width));
+    select(
+        equal(rhs, constant(0, width)),
+        not_expr(constant(0, width)),
+        negate_if(signs_differ, quotient, width),
+    )
+}
+
+/// Constructs RISC-V `REM`, whose nonzero result takes the dividend's sign.
+///
+/// A zero divisor yields the dividend and minimum % -1 yields zero. Both follow
+/// from `UnsignedRemainder` on the magnitudes.
+pub fn riscv_signed_remainder(lhs: Expr, rhs: Expr, width: u16) -> Expr {
+    let remainder = unsigned_remainder(magnitude(lhs.clone(), width), magnitude(rhs, width));
+    negate_if(is_negative(lhs, width), remainder, width)
+}
+
 /// Constructs bitwise AND, or Boolean conjunction for 1-bit operands.
 pub fn and_expr(lhs: Expr, rhs: Expr) -> Expr {
     Expr::And(Box::new(lhs), Box::new(rhs))
@@ -2512,6 +2614,8 @@ mod tests {
             | Expr::SignExtend { value, .. } => assert_operator_reduced(value),
             Expr::Add(lhs, rhs)
             | Expr::Mul(lhs, rhs)
+            | Expr::UnsignedDivide(lhs, rhs)
+            | Expr::UnsignedRemainder(lhs, rhs)
             | Expr::And(lhs, rhs)
             | Expr::ShiftLeft(lhs, rhs)
             | Expr::LogicalShiftRight(lhs, rhs)
@@ -3740,6 +3844,77 @@ mod tests {
                 let canonical = expression.canonicalize();
                 assert_operator_reduced(&canonical);
                 assert_eq!(canonical.collapse(&instruction), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn division_folds_canonicalizes_and_substitutes() {
+        let instruction = empty_instruction();
+        for (lhs, rhs, quotient, remainder) in [
+            (0xff, 0x10, 0xf, 0xf),
+            (7, 0, 0xff, 7),
+            (0, 0, 0xff, 0),
+            (3, 9, 0, 3),
+        ] {
+            let (lhs, rhs) = (constant(lhs, 8), constant(rhs, 8));
+            assert_eq!(
+                unsigned_divide(lhs.clone(), rhs.clone()).collapse(&instruction),
+                constant(quotient, 8)
+            );
+            assert_eq!(
+                unsigned_remainder(lhs, rhs).collapse(&instruction),
+                constant(remainder, 8)
+            );
+        }
+        // x / x is not one when x is zero, so it must survive canonicalization.
+        let x = read_fixed_register(Register(1), 4, 8);
+        let ratio = unsigned_divide(x.clone(), x.clone());
+        assert_eq!(ratio.clone().canonicalize(), ratio);
+        assert_eq!(ratio.expr_width(), Some(8));
+        let previous = [Effect::write_register(
+            fixed_register(Register(1), 4),
+            constant(6, 8),
+        )];
+        assert_eq!(
+            unsigned_remainder(constant(20, 8), x)
+                .substitute(&previous)
+                .canonicalize()
+                .collapse(&instruction),
+            constant(2, 8)
+        );
+    }
+
+    #[test]
+    fn riscv_signed_division_matches_every_four_bit_case() {
+        let instruction = empty_instruction();
+        for lhs in -8i32..8 {
+            for rhs in -8i32..8 {
+                // Host i32 arithmetic has no overflow here. Truncation then
+                // gives the RISC-V result for -8 / -1.
+                let expected = if rhs == 0 {
+                    (-1, lhs)
+                } else {
+                    (lhs / rhs, lhs % rhs)
+                };
+                let word = |value: i32| constant(value as u128 & 15, 4);
+                for (actual, expected) in [
+                    (
+                        riscv_signed_divide(word(lhs), word(rhs), 4),
+                        word(expected.0),
+                    ),
+                    (
+                        riscv_signed_remainder(word(lhs), word(rhs), 4),
+                        word(expected.1),
+                    ),
+                ] {
+                    assert_eq!(
+                        actual.clone().collapse(&instruction),
+                        expected,
+                        "{lhs}, {rhs}"
+                    );
+                    assert_eq!(actual.canonicalize().collapse(&instruction), expected);
+                }
             }
         }
     }

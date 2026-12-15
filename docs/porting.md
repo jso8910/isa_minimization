@@ -124,6 +124,12 @@ and fetch model and an ELF scanner that can identify instruction
 boundaries. Adding an extension of the same width usually changes the
 target crate's profile, encodings, effects and lowerings.
 
+To check an interpreter against semantics written as `isa_specification`
+effects, run both on the same states with the
+[strict evaluator](evaluator.md). Implement its `State` trait for the target's
+registers and memory, and choose a `PcConvention`. Expressions include unsigned
+division and helpers for the RISC-V signed forms.
+
 See [ARM ISA coverage](isa.md),
 [pipeline specialization](pipeline-support.md) and
 [the RISC-V guide](riscv-ibex.md) for each runtime contract.
